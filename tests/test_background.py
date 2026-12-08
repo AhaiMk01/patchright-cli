@@ -362,7 +362,7 @@ async def test_attached_isolated_session_lazily_resolves_browser_context_id(stat
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("reason", ["no_pages", "missing_id", "lookup_error"])
-async def test_attached_isolated_without_browser_context_id_fails_loudly_and_rolls_back(state, reason):
+async def test_attached_isolated_without_browser_context_id_fails_loudly_without_promoting(state, reason):
     rig = _cdp_context(
         pages=[] if reason == "no_pages" else None,
         context_id=None,
@@ -394,9 +394,7 @@ async def test_attached_isolated_without_browser_context_id_fails_loudly_and_rol
 @pytest.mark.asyncio
 @pytest.mark.parametrize("kind", ["host", "isolated"])
 @pytest.mark.parametrize("already_background", [False, True])
-async def test_attached_background_failure_fails_loudly_and_rolls_back_only_new_promotion(
-    state, kind, already_background
-):
+async def test_attached_background_failure_preserves_existing_background_state(state, kind, already_background):
     rig = _cdp_context(
         context_id="iso-ctx-err" if kind == "isolated" else None,
         create_error=RuntimeError("Target.createTarget unsupported"),
@@ -558,15 +556,119 @@ async def test_cdp_detach_failure_after_target_creation_preserves_host_page_owne
 
 
 @pytest.mark.asyncio
-async def test_new_background_page_closes_created_target_when_expect_page_fails():
-    rig = _cdp_context(expect_error=TimeoutError("page never arrived"))
+@pytest.mark.parametrize("expect_error", [TimeoutError("page never arrived"), asyncio.CancelledError("cancelled")])
+async def test_new_background_page_closes_created_target_when_expect_page_fails(expect_error):
+    rig = _cdp_context(expect_error=expect_error)
 
-    with pytest.raises(TimeoutError, match="page never arrived"):
+    with pytest.raises(type(expect_error)):
         await background.new_background_page(rig.context)
 
     assert len(rig.create_calls) == 1
     assert rig.close_calls == [{"targetId": rig.create_calls[0]["url"]}]
     rig.browser_cdps[0].detach.assert_awaited_once()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("mode", ["policy_only", "existing_tab"])
+async def test_isolated_promotion_validates_browser_context_id_before_enabling_background(state, mode):
+    rig = _cdp_context(context_id=None)
+    session = daemon.Session("work", rig.context, list(rig.context.pages), browser=rig.browser, is_attached=True)
+    if mode == "existing_tab":
+        session.tabs["side"] = daemon.Tab("side", rig.context.pages[0])
+    state.sessions["work"] = session
+
+    options = {"session": "work", **({"tab": "side"} if mode == "existing_tab" else {})}
+    failed = await daemon.handle_command(state, {"command": "background-open", "options": options})
+
+    assert failed["success"] is False
+    assert "browserContextId" in failed["output"]
+    assert session.background is False
+
+    follow_up = await daemon.handle_command(
+        state,
+        {"command": "open", "options": {"session": "work", "tab": "fresh"}},
+    )
+    assert follow_up["success"], follow_up
+    rig.context.new_page.assert_awaited_once()
+
+
+@pytest.mark.asyncio
+async def test_policy_only_background_open_caches_isolated_context_id_for_later_empty_context(state):
+    rig = _cdp_context(context_id="cached-on-promote")
+    session = daemon.Session("work", rig.context, list(rig.context.pages), browser=rig.browser, is_attached=True)
+    state.sessions["work"] = session
+
+    promoted = await daemon.handle_command(state, {"command": "background-open", "options": {"session": "work"}})
+    assert promoted["success"], promoted
+    assert session.background is True
+    assert session.browser_context_id == "cached-on-promote"
+
+    rig.context.pages = []
+    opened = await daemon.handle_command(
+        state,
+        {"command": "open", "options": {"session": "work", "tab": "later"}},
+    )
+    assert opened["success"], opened
+    assert rig.create_calls[-1]["browserContextId"] == "cached-on-promote"
+    assert rig.create_calls[-1]["newWindow"] is True
+    rig.context.new_page.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("first_failure", ["closed", "cdp_error"])
+async def test_browser_context_id_falls_back_to_next_live_page(first_failure):
+    first = MagicMock(url="about:blank#first")
+    first.is_closed.return_value = first_failure == "closed"
+    second = MagicMock(url="about:blank#second")
+    second.is_closed.return_value = False
+    context = MagicMock()
+    context.pages = [first, second]
+    cdps = []
+
+    async def new_page_cdp(page):
+        if page is first:
+            raise RuntimeError("target crashed")
+        cdp = SimpleNamespace(
+            send=AsyncMock(return_value={"targetInfo": {"browserContextId": "live-ctx"}}),
+            detach=AsyncMock(),
+        )
+        cdps.append(cdp)
+        return cdp
+
+    context.new_cdp_session = AsyncMock(side_effect=new_page_cdp)
+
+    assert await background.browser_context_id(context) == "live-ctx"
+    assert len(cdps) == 1
+    cdps[0].detach.assert_awaited_once()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("default_headless,flag_headless", [(True, False), (False, True)])
+async def test_attached_background_open_ignores_headless_default_and_flag(state, default_headless, flag_headless):
+    state.default_headless = default_headless
+    rig = _cdp_context()
+    session = daemon.Session(
+        "work",
+        rig.context,
+        list(rig.context.pages),
+        browser=rig.browser,
+        is_attached=True,
+        uses_host_context=True,
+    )
+    state.sessions["work"] = session
+
+    options = {"session": "work", "tab": "side", **({"headless": True} if flag_headless else {})}
+    reply = await daemon.handle_command(
+        state,
+        {"command": "background-open", "args": ["https://example.com/"], "options": options},
+    )
+
+    assert reply["success"], reply
+    assert "Note:" not in reply["output"]
+    assert session.background is True
+    assert len(rig.create_calls) == 1
+    assert rig.create_calls[0]["background"] is True
+    rig.context.new_page.assert_not_awaited()
 
 
 @pytest.mark.asyncio

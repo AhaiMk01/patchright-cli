@@ -657,23 +657,29 @@ class Session:
     def is_isolated_attached(self) -> bool:
         return self.is_attached and not self.uses_host_context
 
+    async def ensure_background_context_id(self) -> str | None:
+        if not self.is_isolated_attached:
+            return None
+        lookup_error = None
+        if self.browser_context_id is None:
+            try:
+                self.browser_context_id = await browser_context_id(self.context)
+            except Exception as exc:
+                lookup_error = exc
+        if self.browser_context_id is None:
+            raise RuntimeError(
+                "Cannot open a background tab in an isolated attached context: "
+                "could not determine its browserContextId. Drop --background to open in the foreground."
+            ) from lookup_error
+        return self.browser_context_id
+
     async def new_page(self, *, background: bool | None = None):
         """Open a Page in this Session's context and record it as ours."""
         use_background = self.background if background is None else background
         if use_background:
-            if self.is_isolated_attached:
-                lookup_error = None
-                if self.browser_context_id is None:
-                    try:
-                        self.browser_context_id = await browser_context_id(self.context)
-                    except Exception as exc:
-                        lookup_error = exc
-                if self.browser_context_id is None:
-                    raise RuntimeError(
-                        "Cannot open a background tab in an isolated attached context: "
-                        "could not determine its browserContextId. Drop --background to open in the foreground."
-                    ) from lookup_error
-                page = await new_background_page(self.context, browser_context_id=self.browser_context_id)
+            bc_id = await self.ensure_background_context_id()
+            if bc_id is not None:
+                page = await new_background_page(self.context, browser_context_id=bc_id)
             else:
                 page = await new_background_page(self.context)
         else:
@@ -1364,6 +1370,7 @@ class DaemonState:
                         )
                 # A headless Session has no window, so there is nothing to keep out of focus.
                 if background and promote_background and not existing.headless:
+                    await existing.ensure_background_context_id()
                     existing.background = True
                 return existing
 
@@ -4879,6 +4886,8 @@ async def _run_command(state: DaemonState, msg: dict) -> dict:
                 if url:
                     await session.check_navigation(url, _web_only(options))
                 tab_background = True if (want_background and not session.headless) else None
+                if tab_background:
+                    await session.ensure_background_context_id()
                 tab = await session.open_tab(tab_name, background=tab_background)
                 if tab_background:
                     session.background = True

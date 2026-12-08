@@ -93,17 +93,24 @@ async def launch_background(chromium, profile: str, options: dict):
 
 
 async def browser_context_id(context, page=None) -> str | None:
-    if page is None:
-        if not context.pages:
-            return None
-        page = context.pages[0]
-    cdp = await context.new_cdp_session(page)
-    try:
-        info = await cdp.send("Target.getTargetInfo")
-        return (info.get("targetInfo") or {}).get("browserContextId") or None
-    finally:
-        with contextlib.suppress(Exception):
-            await cdp.detach()
+    candidates = [page] if page is not None else [p for p in list(context.pages) if not p.is_closed()]
+    last_error: Exception | None = None
+    for candidate in candidates:
+        try:
+            cdp = await context.new_cdp_session(candidate)
+            try:
+                info = await cdp.send("Target.getTargetInfo")
+                bc_id = (info.get("targetInfo") or {}).get("browserContextId") or None
+                if bc_id is not None:
+                    return bc_id
+            finally:
+                with contextlib.suppress(Exception):
+                    await cdp.detach()
+        except Exception as exc:
+            last_error = exc
+    if last_error is not None:
+        raise last_error
+    return None
 
 
 async def new_background_page(context, *, browser_context_id: str | None = None):
