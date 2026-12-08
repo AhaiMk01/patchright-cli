@@ -1,4 +1,5 @@
 import asyncio
+import contextlib
 import secrets
 from pathlib import Path
 
@@ -101,7 +102,8 @@ async def browser_context_id(context, page=None) -> str | None:
         info = await cdp.send("Target.getTargetInfo")
         return (info.get("targetInfo") or {}).get("browserContextId") or None
     finally:
-        await cdp.detach()
+        with contextlib.suppress(Exception):
+            await cdp.detach()
 
 
 async def new_background_page(context, *, browser_context_id: str | None = None):
@@ -113,9 +115,17 @@ async def new_background_page(context, *, browser_context_id: str | None = None)
     if browser_context_id is not None:
         params["browserContextId"] = browser_context_id
     cdp = await browser.new_browser_cdp_session()
+    target_id: str | None = None
+    page = None
     try:
-        async with context.expect_page(predicate=lambda page: page.url == correlation_url) as opened:
-            await cdp.send("Target.createTarget", params)
-        return await opened.value
+        async with context.expect_page(predicate=lambda candidate: candidate.url == correlation_url) as opened:
+            created = await cdp.send("Target.createTarget", params)
+            target_id = (created or {}).get("targetId")
+        page = await opened.value
+        return page
     finally:
-        await cdp.detach()
+        if page is None and target_id is not None:
+            with contextlib.suppress(Exception):
+                await cdp.send("Target.closeTarget", {"targetId": target_id})
+        with contextlib.suppress(Exception):
+            await cdp.detach()

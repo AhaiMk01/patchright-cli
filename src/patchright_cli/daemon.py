@@ -543,7 +543,7 @@ class Session:
         _ACTIVE_TAB.set((self, tab))
         return tab
 
-    async def open_tab(self, name: str) -> Tab:
+    async def open_tab(self, name: str, *, background: bool | None = None) -> Tab:
         """Return the named tab, giving it a fresh page on first use."""
         existing = self.tabs.get(name)
         if existing is not None and not existing.gone:
@@ -552,7 +552,7 @@ class Session:
         # close outside, a tab-select) stands.
         self._opening_named += 1
         try:
-            page = await self.new_page()
+            page = await self.new_page(background=background)
         finally:
             self._opening_named -= 1
         tab = Tab(name, page)
@@ -657,9 +657,10 @@ class Session:
     def is_isolated_attached(self) -> bool:
         return self.is_attached and not self.uses_host_context
 
-    async def new_page(self):
+    async def new_page(self, *, background: bool | None = None):
         """Open a Page in this Session's context and record it as ours."""
-        if self.background:
+        use_background = self.background if background is None else background
+        if use_background:
             if self.is_isolated_attached:
                 lookup_error = None
                 if self.browser_context_id is None:
@@ -1313,6 +1314,7 @@ class DaemonState:
         web_only: bool = False,
         webmcp: bool = False,
         background: bool = False,
+        promote_background: bool = True,
     ) -> Session:
         if background and cdp_endpoint:
             raise ValueError("Background launch cannot use --cdp; attach first, then run open --background.")
@@ -1361,7 +1363,7 @@ class DaemonState:
                             f"Session '{name}' runs with {current.flags}. `close` it first to use {guard.flags}."
                         )
                 # A headless Session has no window, so there is nothing to keep out of focus.
-                if background and not existing.headless:
+                if background and promote_background and not existing.headless:
                     existing.background = True
                 return existing
 
@@ -4835,8 +4837,8 @@ async def _run_command(state: DaemonState, msg: dict) -> dict:
             if options.get("headed"):
                 headless = False
             named_tab = tab_name != DEFAULT_TAB
+            want_background = bool(options.get("background"))
             prior = state.sessions.get(session_name)
-            was_background = prior.background if prior is not None and not _is_stale(prior) else False
             session = await state.get_or_create_session(
                 session_name,
                 headless=headless,
@@ -4858,7 +4860,8 @@ async def _run_command(state: DaemonState, msg: dict) -> dict:
                 block_networks=options.get("block-networks"),
                 web_only=_web_only(options),
                 webmcp=bool(options.get("webmcp")),
-                background=bool(options.get("background")),
+                background=want_background,
+                promote_background=not named_tab,
             )
             # A stale Session under this name was replaced, not reused.
             existed = session is prior
@@ -4873,14 +4876,12 @@ async def _run_command(state: DaemonState, msg: dict) -> dict:
                     # Nobody asked for the default tab, so it must not keep the
                     # session alive once the named tabs are all closed.
                     session.default_in_use = False
-                try:
-                    if url:
-                        await session.check_navigation(url, _web_only(options))
-                    tab = await session.open_tab(tab_name)
-                except BaseException:
-                    if existed and not was_background:
-                        session.background = False
-                    raise
+                if url:
+                    await session.check_navigation(url, _web_only(options))
+                tab_background = True if (want_background and not session.headless) else None
+                tab = await session.open_tab(tab_name, background=tab_background)
+                if tab_background:
+                    session.background = True
                 if url:
                     await session.goto(tab.page, url, _web_only(options))
             else:

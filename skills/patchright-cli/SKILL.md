@@ -128,7 +128,7 @@ open [url]                    # Launch browser (optionally navigate)
 open --profile=work           # Run on a named profile (cookies with an expiry and storage persist; one session at a time)
 open --headless               # Headless mode
 open --background             # Headed, but the window and its new tabs do not take desktop focus
-                              # (also opens tabs in the background on an attached session); ignored with a note when headless
+                              # (also opens tabs in the background on an attached session); ignored with a note on launched headless sessions
 attach --cdp=<url>            # Attach to existing Chrome via CDP (fresh, isolated context)
 attach --cdp=<url> --context=host  # Use the Host Context: the browser's own logins, cookies, storage
 close                         # Close the whole session: every tab, and the browser; refused on --context=host -- use detach
