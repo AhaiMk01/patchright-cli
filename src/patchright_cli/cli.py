@@ -735,7 +735,8 @@ COMMAND_SPECS: dict[str, dict] = {
         "flags": {
             "block-networks": "Refuse navigation to link-local|private addresses (default: allow all)",
             "headed": "Force a headed window on a daemon started with --headless (default: off)",
-            "background": "Open a headed browser and its new tabs without taking desktop focus; "
+            "background": "Open a headed browser and its new tabs without taking desktop focus "
+            "(also opens tabs in the background on an attached session); "
             "ignored with a note when the browser is headless (default: off)",
             "webmcp": "Launch Chrome with WebMCP on, for webmcp-list/webmcp-call; exposes "
             "document.modelContext, which stock Chrome lacks (default: off)",
