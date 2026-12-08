@@ -91,17 +91,31 @@ async def launch_background(chromium, profile: str, options: dict):
         raise
 
 
-async def new_background_page(context):
+async def browser_context_id(context, page=None) -> str | None:
+    if page is None:
+        if not context.pages:
+            return None
+        page = context.pages[0]
+    cdp = await context.new_cdp_session(page)
+    try:
+        info = await cdp.send("Target.getTargetInfo")
+        return (info.get("targetInfo") or {}).get("browserContextId") or None
+    finally:
+        await cdp.detach()
+
+
+async def new_background_page(context, *, browser_context_id: str | None = None):
     correlation_url = f"about:blank#patchright-{secrets.token_hex(12)}"
     browser = context.browser
     if browser is None:
-        raise RuntimeError("Background pages require Patchright >=1.64.4 with a persistent-context Browser")
+        raise RuntimeError("Background pages require Patchright >=1.64.4 with a Browser")
+    params = {"url": correlation_url, "background": True, "newWindow": not context.pages}
+    if browser_context_id is not None:
+        params["browserContextId"] = browser_context_id
     cdp = await browser.new_browser_cdp_session()
     try:
         async with context.expect_page(predicate=lambda page: page.url == correlation_url) as opened:
-            await cdp.send(
-                "Target.createTarget", {"url": correlation_url, "background": True, "newWindow": not context.pages}
-            )
+            await cdp.send("Target.createTarget", params)
         return await opened.value
     finally:
         await cdp.detach()
