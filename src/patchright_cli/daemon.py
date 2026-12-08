@@ -28,7 +28,7 @@ from pathlib import Path
 from urllib.parse import unquote, urlparse
 
 from patchright_cli import daemon_pid, protocol, snapshot_text, values
-from patchright_cli.background import launch_background, new_background_page
+from patchright_cli.background import browser_context_id, launch_background, new_background_page
 from patchright_cli.debugger import SessionDebugger
 from patchright_cli.protocol import DEFAULT_PICK_WAIT, DEFAULT_PORT, read_daemon_token, token_path
 from patchright_cli.snapshot import EMPTY_SNAPSHOT, ai_snapshot, is_target_closed, probe_ref, save_snapshot
@@ -120,6 +120,7 @@ class Session:
         uses_host_context: bool = False,
         cdp_endpoint: str | None = None,
         host_key: str | None = None,
+        browser_context_id: str | None = None,
     ):
         self.name = name
         self.context = context
@@ -133,6 +134,7 @@ class Session:
         # and storage belong to the Host, so this Session may only Detach from
         # it, never Close it.
         self.uses_host_context = uses_host_context
+        self.browser_context_id = browser_context_id
         self.pages: list = pages or []
         # Pages this Session opened itself (plus popups they spawned). In a Host
         # Context these are the only Pages we may close; every other Page could
@@ -541,7 +543,7 @@ class Session:
         _ACTIVE_TAB.set((self, tab))
         return tab
 
-    async def open_tab(self, name: str) -> Tab:
+    async def open_tab(self, name: str, *, background: bool | None = None) -> Tab:
         """Return the named tab, giving it a fresh page on first use."""
         existing = self.tabs.get(name)
         if existing is not None and not existing.gone:
@@ -550,7 +552,7 @@ class Session:
         # close outside, a tab-select) stands.
         self._opening_named += 1
         try:
-            page = await self.new_page()
+            page = await self.new_page(background=background)
         finally:
             self._opening_named -= 1
         tab = Tab(name, page)
@@ -651,9 +653,37 @@ class Session:
             self.current_tab -= 1
         self.current_tab = max(0, min(self.current_tab, len(self.pages) - 1))
 
-    async def new_page(self):
+    @property
+    def is_isolated_attached(self) -> bool:
+        return self.is_attached and not self.uses_host_context
+
+    async def ensure_background_context_id(self) -> str | None:
+        if not self.is_isolated_attached:
+            return None
+        lookup_error = None
+        if self.browser_context_id is None:
+            try:
+                self.browser_context_id = await browser_context_id(self.context)
+            except Exception as exc:
+                lookup_error = exc
+        if self.browser_context_id is None:
+            raise RuntimeError(
+                "Cannot open a background tab in an isolated attached context: "
+                "could not determine its browserContextId. Drop --background to open in the foreground."
+            ) from lookup_error
+        return self.browser_context_id
+
+    async def new_page(self, *, background: bool | None = None):
         """Open a Page in this Session's context and record it as ours."""
-        page = await new_background_page(self.context) if self.background else await self.context.new_page()
+        use_background = self.background if background is None else background
+        if use_background:
+            bc_id = await self.ensure_background_context_id()
+            if bc_id is not None:
+                page = await new_background_page(self.context, browser_context_id=bc_id)
+            else:
+                page = await new_background_page(self.context)
+        else:
+            page = await self.context.new_page()
         self.own_pages.add(page)
         if page in self._crashed:
             # It crashed before it was ours, so the crash handler could not close it.
@@ -1290,9 +1320,10 @@ class DaemonState:
         web_only: bool = False,
         webmcp: bool = False,
         background: bool = False,
+        promote_background: bool = True,
     ) -> Session:
         if background and cdp_endpoint:
-            raise ValueError("Background opening cannot use an attached browser; choose an owned headed session.")
+            raise ValueError("Background launch cannot use --cdp; attach first, then run open --background.")
         if context_mode not in CDP_CONTEXT_MODES:
             raise ValueError(f"Invalid --context={context_mode!r}; expected one of: {', '.join(CDP_CONTEXT_MODES)}.")
         use_host = bool(cdp_endpoint) and context_mode == "host"
@@ -1312,11 +1343,6 @@ class DaemonState:
             if _is_stale(existing):
                 await self._drop_stale(name, existing, notices)
             else:
-                if background and (existing.is_attached or existing.uses_host_context):
-                    raise ValueError(
-                        f"Session '{name}' is attached; background opening requires an owned headed session. "
-                        "Use another session name."
-                    )
                 if cdp_endpoint:
                     _check_reattach(existing, cdp_endpoint, use_host)
                 elif (
@@ -1343,7 +1369,8 @@ class DaemonState:
                             f"Session '{name}' runs with {current.flags}. `close` it first to use {guard.flags}."
                         )
                 # A headless Session has no window, so there is nothing to keep out of focus.
-                if background and not existing.headless:
+                if background and promote_background and not existing.headless:
+                    await existing.ensure_background_context_id()
                     existing.background = True
                 return existing
 
@@ -1434,7 +1461,14 @@ class DaemonState:
                         )
                     context = attached_browser.contexts[0]
                 else:
-                    context = await attached_browser.new_context(**context_options)
+                    # Match _launch(): Playwright's default 1280x720 viewport restores a
+                    # minimized isolated-context window even when Target.createTarget passes background=True.
+                    iso_options = (
+                        {**context_options, "no_viewport": True}
+                        if "viewport" not in context_options
+                        else context_options
+                    )
+                    context = await attached_browser.new_context(**iso_options)
             else:
                 context = await self._launch(
                     chosen, use_headless, proxy, context_options, webmcp=webmcp, background=background
@@ -1447,6 +1481,10 @@ class DaemonState:
                 page = await new_background_page(context) if background else await context.new_page()
                 created_pages.append(page)
                 pages = [page]
+            bc_id = None
+            if cdp_endpoint and not use_host:
+                with contextlib.suppress(Exception):
+                    bc_id = await browser_context_id(context, pages[0])
             if url:
                 await _guarded_goto(guard, pages[0], url)
 
@@ -1459,6 +1497,7 @@ class DaemonState:
                 uses_host_context=use_host,
                 cdp_endpoint=cdp_endpoint,
                 host_key=host_key,
+                browser_context_id=bc_id,
             )
             for created in created_pages:
                 session.own_pages.add(created)
@@ -4805,6 +4844,7 @@ async def _run_command(state: DaemonState, msg: dict) -> dict:
             if options.get("headed"):
                 headless = False
             named_tab = tab_name != DEFAULT_TAB
+            want_background = bool(options.get("background"))
             prior = state.sessions.get(session_name)
             session = await state.get_or_create_session(
                 session_name,
@@ -4827,7 +4867,8 @@ async def _run_command(state: DaemonState, msg: dict) -> dict:
                 block_networks=options.get("block-networks"),
                 web_only=_web_only(options),
                 webmcp=bool(options.get("webmcp")),
-                background=bool(options.get("background")),
+                background=want_background,
+                promote_background=not named_tab,
             )
             # A stale Session under this name was replaced, not reused.
             existed = session is prior
@@ -4844,7 +4885,12 @@ async def _run_command(state: DaemonState, msg: dict) -> dict:
                     session.default_in_use = False
                 if url:
                     await session.check_navigation(url, _web_only(options))
-                tab = await session.open_tab(tab_name)
+                tab_background = True if (want_background and not session.headless) else None
+                if tab_background:
+                    await session.ensure_background_context_id()
+                tab = await session.open_tab(tab_name, background=tab_background)
+                if tab_background:
+                    session.background = True
                 if url:
                     await session.goto(tab.page, url, _web_only(options))
             else:

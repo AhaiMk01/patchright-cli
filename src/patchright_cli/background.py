@@ -1,4 +1,5 @@
 import asyncio
+import contextlib
 import secrets
 from pathlib import Path
 
@@ -91,17 +92,47 @@ async def launch_background(chromium, profile: str, options: dict):
         raise
 
 
-async def new_background_page(context):
+async def browser_context_id(context, page=None) -> str | None:
+    candidates = [page] if page is not None else [p for p in list(context.pages) if not p.is_closed()]
+    last_error: Exception | None = None
+    for candidate in candidates:
+        try:
+            cdp = await context.new_cdp_session(candidate)
+            try:
+                info = await cdp.send("Target.getTargetInfo")
+                bc_id = (info.get("targetInfo") or {}).get("browserContextId") or None
+                if bc_id is not None:
+                    return bc_id
+            finally:
+                with contextlib.suppress(Exception):
+                    await cdp.detach()
+        except Exception as exc:
+            last_error = exc
+    if last_error is not None:
+        raise last_error
+    return None
+
+
+async def new_background_page(context, *, browser_context_id: str | None = None):
     correlation_url = f"about:blank#patchright-{secrets.token_hex(12)}"
     browser = context.browser
     if browser is None:
-        raise RuntimeError("Background pages require Patchright >=1.64.4 with a persistent-context Browser")
+        raise RuntimeError("Background pages require Patchright >=1.64.4 with a Browser")
+    params = {"url": correlation_url, "background": True, "newWindow": not context.pages}
+    if browser_context_id is not None:
+        params["browserContextId"] = browser_context_id
     cdp = await browser.new_browser_cdp_session()
+    target_id: str | None = None
+    page = None
     try:
-        async with context.expect_page(predicate=lambda page: page.url == correlation_url) as opened:
-            await cdp.send(
-                "Target.createTarget", {"url": correlation_url, "background": True, "newWindow": not context.pages}
-            )
-        return await opened.value
+        async with context.expect_page(predicate=lambda candidate: candidate.url == correlation_url) as opened:
+            created = await cdp.send("Target.createTarget", params)
+            target_id = (created or {}).get("targetId")
+        page = await opened.value
+        return page
     finally:
-        await cdp.detach()
+        if page is None and target_id is not None:
+            with contextlib.suppress(Exception):
+                await cdp.send("Target.closeTarget", {"targetId": target_id})
+        with contextlib.suppress(Exception):
+            await cdp.detach()

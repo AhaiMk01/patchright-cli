@@ -128,24 +128,547 @@ async def test_owned_headed_session_promotes_without_replacing_tabs(state, monke
     session.context.close.assert_not_awaited()
 
 
+def _cdp_context(
+    pages=None, *, context_id=None, create_error=None, lookup_error=None, detach_error=None, expect_error=None
+):
+    create_calls: list[dict] = []
+    close_calls: list[dict] = []
+    browser_cdps: list[SimpleNamespace] = []
+    page_cdps: list[SimpleNamespace] = []
+    pending: list = []
+
+    def _make_page(url="about:blank"):
+        page = MagicMock(url=url)
+        page.is_closed.return_value = False
+        page.goto = AsyncMock()
+        page.close = AsyncMock()
+        page.emulate_media = AsyncMock()
+        return page
+
+    context = MagicMock()
+    context.pages = list(pages) if pages is not None else [_make_page()]
+    context.close = AsyncMock()
+    context.new_page = AsyncMock(side_effect=lambda: _make_page("about:blank#fg"))
+
+    class ExpectedPage:
+        def __init__(self, predicate):
+            self.predicate = predicate
+            self.value = asyncio.get_running_loop().create_future()
+
+        async def __aenter__(self):
+            pending.append(self)
+            return self
+
+        async def __aexit__(self, *exc):
+            pending.remove(self)
+            if expect_error is not None and exc[0] is None:
+                raise expect_error
+
+    context.expect_page.side_effect = lambda predicate: ExpectedPage(predicate)
+
+    async def browser_send(method, params=None):
+        if method == "Target.closeTarget":
+            close_calls.append(dict(params or {}))
+            return {"success": True}
+        assert method == "Target.createTarget"
+        create_calls.append(dict(params or {}))
+        if create_error is not None:
+            raise create_error
+        await asyncio.sleep(0)
+        if expect_error is None:
+            page = _make_page(params["url"])
+            context.pages.append(page)
+            for expected in list(pending):
+                if expected.predicate(page):
+                    expected.value.set_result(page)
+        return {"targetId": params["url"]}
+
+    async def new_browser_cdp():
+        cdp = SimpleNamespace(send=AsyncMock(side_effect=browser_send), detach=AsyncMock(side_effect=detach_error))
+        browser_cdps.append(cdp)
+        return cdp
+
+    async def new_page_cdp(page):
+        if lookup_error is not None:
+            raise lookup_error
+        target_info = {"browserContextId": context_id} if context_id is not None else {}
+
+        async def page_send(method, params=None):
+            assert method == "Target.getTargetInfo"
+            return {"targetInfo": target_info}
+
+        cdp = SimpleNamespace(send=AsyncMock(side_effect=page_send), detach=AsyncMock(side_effect=detach_error))
+        page_cdps.append(cdp)
+        return cdp
+
+    browser = MagicMock()
+    browser.contexts = [context]
+    browser.is_connected.return_value = True
+    browser.close = AsyncMock()
+    browser.new_browser_cdp_session = AsyncMock(side_effect=new_browser_cdp)
+    browser.new_context = AsyncMock(return_value=context)
+
+    context.browser = browser
+    context.new_cdp_session = AsyncMock(side_effect=new_page_cdp)
+    return SimpleNamespace(
+        context=context,
+        browser=browser,
+        create_calls=create_calls,
+        close_calls=close_calls,
+        browser_cdps=browser_cdps,
+        page_cdps=page_cdps,
+    )
+
+
 @pytest.mark.asyncio
-@pytest.mark.parametrize("kind", ["attached", "host"])
-async def test_incompatible_existing_session_is_preserved(state, kind):
-    context = _context()
-    session = daemon.Session("work", context, list(context.pages))
-    session.is_attached = kind in ("attached", "host")
-    session.uses_host_context = kind == "host"
+async def test_browser_context_id_reads_and_detaches_page_cdp():
+    rig = _cdp_context(context_id="ctx-123")
+    assert await background.browser_context_id(rig.context) == "ctx-123"
+    assert len(rig.page_cdps) == 1
+    rig.page_cdps[0].detach.assert_awaited_once()
+
+    explicit_page = rig.context.pages[0]
+    rig.context.pages = []
+    assert await background.browser_context_id(rig.context, explicit_page) == "ctx-123"
+    assert len(rig.page_cdps) == 2
+    rig.page_cdps[1].detach.assert_awaited_once()
+
+    assert await background.browser_context_id(rig.context) is None
+    assert len(rig.page_cdps) == 2
+
+    no_id = _cdp_context(context_id=None)
+    assert await background.browser_context_id(no_id.context) is None
+    no_id.page_cdps[0].detach.assert_awaited_once()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("bc_id", [None, "ctx-42"])
+@pytest.mark.parametrize("empty", [False, True])
+async def test_new_background_page_passes_browser_context_id_when_given(bc_id, empty):
+    rig = _cdp_context(pages=[] if empty else None)
+    kwargs = {"browser_context_id": bc_id} if bc_id is not None else {}
+
+    page = await background.new_background_page(rig.context, **kwargs)
+
+    assert len(rig.create_calls) == 1
+    params = rig.create_calls[0]
+    assert params["url"] == page.url
+    assert params["background"] is True
+    assert params["newWindow"] is empty
+    if bc_id is None:
+        assert "browserContextId" not in params
+    else:
+        assert params["browserContextId"] == bc_id
+    rig.browser_cdps[0].detach.assert_awaited_once()
+    rig.context.new_page.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_background_launch_rejects_cdp_endpoint(state):
+    with pytest.raises(ValueError, match="attach first"):
+        await state.get_or_create_session("work", cdp_endpoint="http://127.0.0.1:9222", background=True)
+
+
+@pytest.mark.asyncio
+async def test_attached_host_session_opens_named_tab_in_background(state, monkeypatch):
+    rig = _cdp_context()
+    state.playwright.chromium.connect_over_cdp = AsyncMock(return_value=rig.browser)
+    monkeypatch.setattr(daemon, "_resolve_host_key", AsyncMock(return_value="host-1"))
+    session = await state.get_or_create_session("work", cdp_endpoint="http://127.0.0.1:9222", context_mode="host")
+    rig.context.new_page.reset_mock()
+
+    reply = await daemon.handle_command(
+        state,
+        {
+            "command": "background-open",
+            "args": ["https://example.com/"],
+            "options": {"session": "work", "tab": "side"},
+        },
+    )
+
+    assert reply["success"], reply
+    assert "Note:" not in reply["output"]
+    assert session.background is True
+    assert len(rig.create_calls) == 1
+    assert rig.create_calls[0]["background"] is True
+    assert rig.create_calls[0]["newWindow"] is False
+    assert "browserContextId" not in rig.create_calls[0]
+    rig.context.new_page.assert_not_awaited()
+    tab_page = session.tabs["side"].page
+    assert tab_page in session.own_pages
+    assert session.may_close_page(tab_page) is True
+    tab_page.goto.assert_awaited_once_with("https://example.com/")
+
+
+@pytest.mark.asyncio
+async def test_attached_isolated_session_opens_named_tab_in_background_and_caches_context_id(state):
+    rig = _cdp_context(pages=[], context_id="iso-ctx-1")
+    state.playwright.chromium.connect_over_cdp = AsyncMock(return_value=rig.browser)
+    session = await state.get_or_create_session("work", cdp_endpoint="http://127.0.0.1:9222")
+    assert session.browser_context_id == "iso-ctx-1"
+    rig.context.pages = list(session.pages)
+    rig.context.new_page.reset_mock()
+
+    first = await daemon.handle_command(
+        state,
+        {
+            "command": "background-open",
+            "args": ["https://example.com/a"],
+            "options": {"session": "work", "tab": "t1"},
+        },
+    )
+    assert first["success"], first
+    assert rig.create_calls[-1]["background"] is True
+    assert rig.create_calls[-1]["newWindow"] is False
+    assert rig.create_calls[-1]["browserContextId"] == "iso-ctx-1"
+
+    rig.context.pages = []
+    second = await daemon.handle_command(
+        state,
+        {
+            "command": "background-open",
+            "args": ["https://example.com/b"],
+            "options": {"session": "work", "tab": "t2"},
+        },
+    )
+    assert second["success"], second
+    assert rig.create_calls[-1]["background"] is True
+    assert rig.create_calls[-1]["newWindow"] is True
+    assert rig.create_calls[-1]["browserContextId"] == "iso-ctx-1"
+    rig.context.new_page.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_attached_isolated_session_lazily_resolves_browser_context_id(state):
+    rig = _cdp_context(context_id="lazy-ctx-9")
+    session = daemon.Session("work", rig.context, list(rig.context.pages), browser=rig.browser, is_attached=True)
     state.sessions["work"] = session
-    original_pages = list(session.pages)
 
-    with pytest.raises(ValueError, match="attached"):
-        await state.get_or_create_session("work", background=True)
+    reply = await daemon.handle_command(
+        state,
+        {
+            "command": "background-open",
+            "args": ["https://example.com/"],
+            "options": {"session": "work", "tab": "side"},
+        },
+    )
 
-    assert state.sessions["work"] is session
-    assert session.pages == original_pages
+    assert reply["success"], reply
+    assert session.browser_context_id == "lazy-ctx-9"
+    assert rig.create_calls[0]["browserContextId"] == "lazy-ctx-9"
+    assert rig.create_calls[0]["background"] is True
+    rig.context.new_page.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("reason", ["no_pages", "missing_id", "lookup_error"])
+async def test_attached_isolated_without_browser_context_id_fails_loudly_without_promoting(state, reason):
+    rig = _cdp_context(
+        pages=[] if reason == "no_pages" else None,
+        context_id=None,
+        lookup_error=RuntimeError("cdp unavailable") if reason == "lookup_error" else None,
+    )
+    session = daemon.Session("work", rig.context, list(rig.context.pages), browser=rig.browser, is_attached=True)
+    state.sessions["work"] = session
+
+    failed = await daemon.handle_command(
+        state,
+        {"command": "background-open", "options": {"session": "work", "tab": "side"}},
+    )
+
+    assert failed["success"] is False
+    assert "browserContextId" in failed["output"]
+    assert rig.create_calls == []
+    rig.context.new_page.assert_not_awaited()
     assert session.background is False
-    context.close.assert_not_awaited()
+
+    retry = await daemon.handle_command(
+        state,
+        {"command": "open", "options": {"session": "work", "tab": "side"}},
+    )
+    assert retry["success"], retry
+    assert "side" in session.tabs
+    rig.context.new_page.assert_awaited_once()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("kind", ["host", "isolated"])
+@pytest.mark.parametrize("already_background", [False, True])
+async def test_attached_background_failure_preserves_existing_background_state(state, kind, already_background):
+    rig = _cdp_context(
+        context_id="iso-ctx-err" if kind == "isolated" else None,
+        create_error=RuntimeError("Target.createTarget unsupported"),
+    )
+    session = daemon.Session(
+        "work",
+        rig.context,
+        list(rig.context.pages),
+        browser=rig.browser,
+        is_attached=True,
+        uses_host_context=kind == "host",
+        browser_context_id="iso-ctx-err" if kind == "isolated" else None,
+    )
+    session.background = already_background
+    state.sessions["work"] = session
+
+    failed = await daemon.handle_command(
+        state,
+        {"command": "background-open", "options": {"session": "work", "tab": "side"}},
+    )
+
+    assert failed["success"] is False
+    assert "Target.createTarget unsupported" in failed["output"]
+    rig.context.new_page.assert_not_awaited()
+    assert session.background is already_background
+
+    if not already_background:
+        retry = await daemon.handle_command(
+            state,
+            {"command": "open", "options": {"session": "work", "tab": "side"}},
+        )
+        assert retry["success"], retry
+        rig.context.new_page.assert_awaited_once()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("kind", ["host", "isolated"])
+async def test_background_open_promotes_existing_attached_session_without_tab_or_url(state, kind):
+    rig = _cdp_context(context_id="iso-ctx-2" if kind == "isolated" else None)
+    session = daemon.Session(
+        "work",
+        rig.context,
+        list(rig.context.pages),
+        browser=rig.browser,
+        is_attached=True,
+        uses_host_context=kind == "host",
+        browser_context_id="iso-ctx-2" if kind == "isolated" else None,
+    )
+    state.sessions["work"] = session
+
+    reply = await daemon.handle_command(state, {"command": "background-open", "options": {"session": "work"}})
+
+    assert reply == {
+        "success": True,
+        "output": "Session 'work' uses background page creation.",
+        "data": {"background": True},
+    }
+    assert session.background is True
+    rig.context.new_page.assert_not_awaited()
     state._launch.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_failed_concurrent_named_open_does_not_clear_promoted_background(state, monkeypatch):
+    rig = _cdp_context()
+    session = daemon.Session(
+        "work",
+        rig.context,
+        list(rig.context.pages),
+        browser=rig.browser,
+        is_attached=True,
+        uses_host_context=True,
+    )
+    state.sessions["work"] = session
+
+    release_bad = asyncio.Event()
+    bad_started = asyncio.Event()
+    original_check = session.check_navigation
+
+    async def gated_check(url, web_only=False):
+        if "bad" in url:
+            bad_started.set()
+            await release_bad.wait()
+            raise ValueError("Blocked by guard.")
+        return await original_check(url, web_only)
+
+    monkeypatch.setattr(session, "check_navigation", gated_check)
+
+    bad_task = asyncio.create_task(
+        daemon.handle_command(
+            state,
+            {
+                "command": "background-open",
+                "args": ["https://bad.example/"],
+                "options": {"session": "work", "tab": "bad"},
+            },
+        )
+    )
+    await bad_started.wait()
+
+    good_reply = await daemon.handle_command(
+        state,
+        {
+            "command": "background-open",
+            "args": ["https://good.example/"],
+            "options": {"session": "work", "tab": "good"},
+        },
+    )
+    assert good_reply["success"], good_reply
+
+    release_bad.set()
+    bad_reply = await bad_task
+    assert bad_reply["success"] is False
+    assert session.background is True
+
+    later_reply = await daemon.handle_command(
+        state,
+        {
+            "command": "open",
+            "args": ["https://later.example/"],
+            "options": {"session": "work", "tab": "later"},
+        },
+    )
+    assert later_reply["success"], later_reply
+    assert len(rig.create_calls) == 2
+    rig.context.new_page.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_cdp_detach_failure_after_target_creation_preserves_host_page_ownership(state):
+    rig = _cdp_context(detach_error=RuntimeError("cdp detach failed"))
+    session = daemon.Session(
+        "work",
+        rig.context,
+        list(rig.context.pages),
+        browser=rig.browser,
+        is_attached=True,
+        uses_host_context=True,
+    )
+    state.sessions["work"] = session
+
+    reply = await daemon.handle_command(
+        state,
+        {
+            "command": "background-open",
+            "args": ["https://example.com/"],
+            "options": {"session": "work", "tab": "side"},
+        },
+    )
+
+    assert reply["success"], reply
+    tab_page = session.tabs["side"].page
+    assert tab_page in session.own_pages
+    assert session.may_close_page(tab_page) is True
+    rig.browser_cdps[0].detach.assert_awaited_once()
+
+    await session.detach()
+    tab_page.close.assert_awaited_once()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("expect_error", [TimeoutError("page never arrived"), asyncio.CancelledError("cancelled")])
+async def test_new_background_page_closes_created_target_when_expect_page_fails(expect_error):
+    rig = _cdp_context(expect_error=expect_error)
+
+    with pytest.raises(type(expect_error)):
+        await background.new_background_page(rig.context)
+
+    assert len(rig.create_calls) == 1
+    assert rig.close_calls == [{"targetId": rig.create_calls[0]["url"]}]
+    rig.browser_cdps[0].detach.assert_awaited_once()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("mode", ["policy_only", "existing_tab"])
+async def test_isolated_promotion_validates_browser_context_id_before_enabling_background(state, mode):
+    rig = _cdp_context(context_id=None)
+    session = daemon.Session("work", rig.context, list(rig.context.pages), browser=rig.browser, is_attached=True)
+    if mode == "existing_tab":
+        session.tabs["side"] = daemon.Tab("side", rig.context.pages[0])
+    state.sessions["work"] = session
+
+    options = {"session": "work", **({"tab": "side"} if mode == "existing_tab" else {})}
+    failed = await daemon.handle_command(state, {"command": "background-open", "options": options})
+
+    assert failed["success"] is False
+    assert "browserContextId" in failed["output"]
+    assert session.background is False
+
+    follow_up = await daemon.handle_command(
+        state,
+        {"command": "open", "options": {"session": "work", "tab": "fresh"}},
+    )
+    assert follow_up["success"], follow_up
+    rig.context.new_page.assert_awaited_once()
+
+
+@pytest.mark.asyncio
+async def test_policy_only_background_open_caches_isolated_context_id_for_later_empty_context(state):
+    rig = _cdp_context(context_id="cached-on-promote")
+    session = daemon.Session("work", rig.context, list(rig.context.pages), browser=rig.browser, is_attached=True)
+    state.sessions["work"] = session
+
+    promoted = await daemon.handle_command(state, {"command": "background-open", "options": {"session": "work"}})
+    assert promoted["success"], promoted
+    assert session.background is True
+    assert session.browser_context_id == "cached-on-promote"
+
+    rig.context.pages = []
+    opened = await daemon.handle_command(
+        state,
+        {"command": "open", "options": {"session": "work", "tab": "later"}},
+    )
+    assert opened["success"], opened
+    assert rig.create_calls[-1]["browserContextId"] == "cached-on-promote"
+    assert rig.create_calls[-1]["newWindow"] is True
+    rig.context.new_page.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("first_failure", ["closed", "cdp_error"])
+async def test_browser_context_id_falls_back_to_next_live_page(first_failure):
+    first = MagicMock(url="about:blank#first")
+    first.is_closed.return_value = first_failure == "closed"
+    second = MagicMock(url="about:blank#second")
+    second.is_closed.return_value = False
+    context = MagicMock()
+    context.pages = [first, second]
+    cdps = []
+
+    async def new_page_cdp(page):
+        if page is first:
+            raise RuntimeError("target crashed")
+        cdp = SimpleNamespace(
+            send=AsyncMock(return_value={"targetInfo": {"browserContextId": "live-ctx"}}),
+            detach=AsyncMock(),
+        )
+        cdps.append(cdp)
+        return cdp
+
+    context.new_cdp_session = AsyncMock(side_effect=new_page_cdp)
+
+    assert await background.browser_context_id(context) == "live-ctx"
+    assert len(cdps) == 1
+    cdps[0].detach.assert_awaited_once()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("default_headless,flag_headless", [(True, False), (False, True)])
+async def test_attached_background_open_ignores_headless_default_and_flag(state, default_headless, flag_headless):
+    state.default_headless = default_headless
+    rig = _cdp_context()
+    session = daemon.Session(
+        "work",
+        rig.context,
+        list(rig.context.pages),
+        browser=rig.browser,
+        is_attached=True,
+        uses_host_context=True,
+    )
+    state.sessions["work"] = session
+
+    options = {"session": "work", "tab": "side", **({"headless": True} if flag_headless else {})}
+    reply = await daemon.handle_command(
+        state,
+        {"command": "background-open", "args": ["https://example.com/"], "options": options},
+    )
+
+    assert reply["success"], reply
+    assert "Note:" not in reply["output"]
+    assert session.background is True
+    assert len(rig.create_calls) == 1
+    assert rig.create_calls[0]["background"] is True
+    rig.context.new_page.assert_not_awaited()
 
 
 @pytest.mark.asyncio

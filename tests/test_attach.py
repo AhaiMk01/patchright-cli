@@ -80,9 +80,19 @@ async def test_attach_defaults_to_a_new_isolated_context():
 
     session = await state.get_or_create_session("s", cdp_endpoint="http://cdp")
 
-    browser.new_context.assert_awaited_once()
+    browser.new_context.assert_awaited_once_with(no_viewport=True)
     assert session.context is not host
     assert session.uses_host_context is False
+
+
+@pytest.mark.asyncio
+async def test_attach_isolated_context_omits_no_viewport_when_viewport_is_given():
+    host = _fake_context([_fake_page()])
+    state, browser = _state_with_browser([host])
+
+    await state.get_or_create_session("s", cdp_endpoint="http://cdp", viewport={"width": 800, "height": 600})
+
+    browser.new_context.assert_awaited_once_with(viewport={"width": 800, "height": 600})
 
 
 @pytest.mark.asyncio
