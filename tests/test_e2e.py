@@ -1010,7 +1010,8 @@ LINKS_PAGE = """<title>links</title>
 <a href="/blank" target="report">report</a><br>
 <a href="/plain" onclick="event.preventDefault(); window.open('/blank')">opener</a><br>
 <a href="/plain" onauxclick="event.preventDefault()">middle</a><br>
-<a href="/hang">hang</a><br>
+<a href="/hang" onclick="setTimeout(() => { document.querySelector('iframe').src = '/other' }, 100)">hang</a><br>
+<a href="#" onclick="document.querySelector('iframe').src = '/slow'; setTimeout(() => window.open('/quick'), 300)">delayed</a><br>
 <a href="/204">nothing</a><br>
 <a href="file:///secret">secret</a><br>
 <a href="/blank" target="_blank"><span id="host"></span></a>
@@ -1021,12 +1022,34 @@ LINKS_PAGE = """<title>links</title>
 """
 
 
+class Requests(list):
+    """The paths a test site was asked for."""
+
+    def wait_for(self, path, timeout=5):
+        deadline = time.monotonic() + timeout
+        while path not in self and time.monotonic() < deadline:
+            time.sleep(0.02)
+        return path in self
+
+
 @pytest.fixture(scope="module")
-def links_site():
+def _links_requests():
+    return Requests()
+
+
+@pytest.fixture
+def links_requests(_links_requests):
+    _links_requests.clear()
+    return _links_requests
+
+
+@pytest.fixture(scope="module")
+def links_site(_links_requests):
     """A page of links. `/slow` and `/blank` answer after a second, `/slow` loads an image as slow, `/hang` takes 8."""
 
     class Handler(SimpleHTTPRequestHandler):
         def do_GET(self):
+            _links_requests.append(self.path)
             if self.path in ("/slow", "/blank", "/image"):
                 time.sleep(1)
             if self.path == "/hang":
@@ -1071,6 +1094,7 @@ class TestLinkClicks:
     def try_click(self, name, *args, **options):
         tab = {"tab": options["tab"]} if "tab" in options else {}
         found = self.run("find", role="link", name=name, exact=True, **tab)
+        assert found.get("data"), found
         return self.run("click", found["data"][0]["ref"], *args, **options)
 
     def click(self, name, *args, **options):
@@ -1146,15 +1170,61 @@ class TestLinkClicks:
         assert self.title() == "quick"
         assert self.title(tab="inbox") == "links"
 
-    def test_two_callers_on_one_page_each_get_their_own_links_tab(self):
-        slow = {}
-        ref = self.run("find", role="link", name="blank", exact=True)["data"][0]["ref"]
-        first = threading.Thread(target=lambda: slow.update(self.run("click", ref)))
-        first.start()
-        time.sleep(0.4)
-        assert re.search(rf"^- \[\d\] {self.site}/quick$", self.click("quick"), re.M)
-        first.join()
+    @contextlib.contextmanager
+    def clicking(self, name, **options):
+        """Click a link on another thread. Yields the dict that holds the reply once this block ends."""
+        reply = {}
+        ref = self.run("find", role="link", name=name, exact=True)["data"][0]["ref"]
+        worker = threading.Thread(target=lambda: reply.update(self.run("click", ref, **options)))
+        worker.start()
+        try:
+            yield reply
+        finally:
+            worker.join()
+
+    def test_two_callers_on_one_page_each_get_their_own_links_tab(self, links_requests):
+        with self.clicking("blank") as slow:
+            assert links_requests.wait_for("/blank")
+            quick = self.click("quick")
+        assert re.search(rf"^- \[\d\] {self.site}/quick$", quick, re.M), quick
         assert re.search(rf"^- \[\d\] {self.site}/blank$", slow["output"], re.M), slow
+
+    def test_a_covered_link_holds_up_no_other_link(self):
+        cover = """(() => {
+          const link = [...document.links].find(a => a.textContent === 'plain').getBoundingClientRect();
+          const cover = document.body.appendChild(document.createElement('div'));
+          cover.id = 'cover';
+          cover.style = `position:absolute;left:0;width:200px;top:${link.top + scrollY}px;height:${link.height}px`;
+        })()"""
+        reply = self.run("eval", cover)
+        assert reply["success"] is True, reply
+        with self.clicking("plain", modifiers="ControlOrMeta") as covered:
+            time.sleep(0.5)
+            started = time.monotonic()
+            self.click("handled")
+            took = time.monotonic() - started
+            self.run("eval", "document.querySelector('#cover').remove()")
+        assert took < 2
+        assert f"- [1] {self.site}/plain" in covered["output"]
+
+    def test_a_link_on_a_page_behind_another_tab_works(self):
+        self.run("open", f"{self.site}/other", tab="front")
+        assert f"Page URL: {self.site}/plain" in self.click("plain")
+
+    def test_the_reply_names_a_tab_that_opens_while_the_click_still_waits(self):
+        assert f"- [1] {self.site}/quick" in self.click("delayed")
+
+    def test_a_named_tabs_late_link_leaves_the_default_tab_alone(self):
+        self.run("open", self.site, tab="inbox")
+        reply = self.try_click("blank", tab="inbox", **{"timeout-navigation": 200})
+        assert reply["success"] is False
+        deadline = time.monotonic() + 5
+        while "/blank" not in self.tabs() and time.monotonic() < deadline:
+            time.sleep(0.1)
+        assert "/blank" in self.tabs()
+        self.run("eval", "document.title = 'mine'")
+        assert self.title() == "mine"
+        assert self.title(tab="inbox") == "links"
 
     @pytest.mark.parametrize("name", ["shadow", "vector"])
     def test_a_link_around_a_shadow_root_or_in_a_drawing_is_a_link(self, name):
@@ -1199,8 +1269,7 @@ class TestLinkClicks:
         assert self.title() == "links"
 
     def test_the_navigation_timeout_covers_a_server_that_never_answers(self):
-        # Another frame's page arriving is no answer to the click.
-        self.run("eval", "void setTimeout(() => { document.querySelector('iframe').src = '/other' }, 200)")
+        # The link also sends a frame to a page that answers, which is no answer to the click.
         started = time.monotonic()
         reply = self.try_click("hang", **{"timeout-navigation": 600})
         assert time.monotonic() - started < 3
