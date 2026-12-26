@@ -713,3 +713,50 @@ async def test_adopt_refuses_a_page_that_a_default_command_is_working_on():
     assert refused["success"] is False and "default tab" in refused["output"]
     release.set()
     assert (await running)["success"] is True
+
+
+@pytest.mark.asyncio
+async def test_adopt_refuses_a_page_whose_default_command_still_runs_after_a_popup_took_over():
+    state, session, (mine,) = await _state("https://mine.test")
+    release = asyncio.Event()
+
+    async def slow_reload():
+        await release.wait()
+
+    mine.reload = slow_reload
+    running = asyncio.ensure_future(_run(state, "reload"))
+    await asyncio.sleep(0)
+    await _popup(session, mine)
+    assert (await _run(state, "adopt", ["0"], tab="work"))["success"] is False
+    release.set()
+    await running
+    assert (await _run(state, "adopt", ["0"], tab="work"))["success"] is True
+
+
+@pytest.mark.asyncio
+async def test_adopt_refuses_a_tab_that_tab_new_is_still_loading():
+    state, session, _ = await _state("https://launch.test")
+    session.default_in_use = False
+    new, release = _Page("https://new.test"), asyncio.Event()
+
+    async def slow_goto(*_args, **_kwargs):
+        await release.wait()
+
+    new.goto = slow_goto
+    _opens(session, new)
+    running = asyncio.ensure_future(_run(state, "tab-new", ["https://new.test"]))
+    for _ in range(5):
+        await asyncio.sleep(0)
+    assert session.pages[1] is new
+    assert (await _run(state, "adopt", ["1"], tab="work"))["success"] is False
+    release.set()
+    assert (await running)["success"] is True
+
+
+@pytest.mark.asyncio
+async def test_a_named_tab_that_failed_to_open_changes_nothing_for_the_default_tab():
+    state, session, _ = await _state("https://mine.test")
+    session.context.new_page = AsyncMock(side_effect=RuntimeError("no page"))
+    assert (await _run(state, "open", tab="inbox"))["success"] is False
+    await _popup(session, None, "https://by-hand.test")
+    assert (await _run(state, "title"))["output"] == "https://by-hand.test"

@@ -174,8 +174,9 @@ class Session:
         # New pages whose owner is still being looked up. A popup waits here for
         # its opener's, since it inherits it.
         self._placing: dict[object, asyncio.Event] = {}
-        # How many commands are running in the default tab right now.
-        self._default_commands = 0
+        # The page of each command running in the default tab right now. The
+        # default tab can move on to a popup before the command ends.
+        self._default_command_pages: list = []
         self.link_clicks = LinkClicks()
         # A renderer crash leaves page.is_closed() False, so crashes are remembered here.
         self._crashed: weakref.WeakSet = weakref.WeakSet()
@@ -329,7 +330,10 @@ class Session:
                 # A page without an opener: one that a command or a person
                 # opened, or a popup whose opener closed before it loaded. The
                 # last may be a named tab's, so it is not taken for the default's.
-                named = self._had_named_tabs if opener is None else opener in self._named_callers_pages
+                if opener is None:
+                    named = self._had_named_tabs or bool(self._opening_names)
+                else:
+                    named = opener in self._named_callers_pages
             if named:
                 self._named_callers_pages.add(page)
         self._placed(page)
@@ -670,7 +674,6 @@ class Session:
             return existing
         # Leaves the default tab's page alone: whatever it does meanwhile (a
         # close outside, a tab-select) stands.
-        self._had_named_tabs = True
         self._opening_names.append(name)
         try:
             page = await self.new_page(background=background)
@@ -679,6 +682,7 @@ class Session:
             if not self._opening_names:
                 self._arriving_pages.clear()
         self._arriving_pages.discard(page)
+        self._had_named_tabs = True
         tab = Tab(name, page)
         if self._is_dead(page):
             tab.gone = True
@@ -750,18 +754,17 @@ class Session:
         return (len(named) + others, 0) if self.default_in_use else (len(named), others)
 
     @contextlib.contextmanager
-    def default_tab_command(self):
-        """Hold the default tab's page for a command that works on it, until the command ends."""
-        self._default_commands += 1
+    def default_tab_command(self, page):
+        """Hold `page` for a command that works on it in the default tab, until the command ends."""
+        self._default_command_pages.append(page)
         try:
             yield
         finally:
-            self._default_commands -= 1
+            self._default_command_pages.remove(page)
 
-    @property
-    def default_tab_busy(self) -> bool:
-        """Whether anyone works in the default tab, or a command is running there."""
-        return self.default_in_use or self._default_commands > 0
+    def default_tab_needs(self, page) -> bool:
+        """Whether the default tab's callers work on `page`, or one of their commands still runs there."""
+        return page in self._default_command_pages or (page is self._default_page and self.default_in_use)
 
     def note_default_tab_use(self, succeeded: bool, pageless: bool) -> None:
         """Record that a command just worked in the default tab, if it really did.
@@ -3173,9 +3176,10 @@ async def cmd_tab_new(session: Session, page, args: list, options: dict, cwd: st
     await session.check_navigation(url, _web_only(options))
     new_page = await session.new_page()
     session.select_page(new_page)
-    if url and url != "about:blank":
-        await session.goto(new_page, url, _web_only(options))
-    return await _page_info(session, cwd)
+    with session.default_tab_command(new_page):
+        if url and url != "about:blank":
+            await session.goto(new_page, url, _web_only(options))
+        return await _page_info(session, cwd)
 
 
 def _still_opening_reply(idx: int) -> dict:
@@ -4976,7 +4980,7 @@ async def _adopt(session: Session, name: str, idx: int, cwd: str | None) -> dict
     owner = session.named_owner(page)
     if owner is not None:
         return refuse(f"Tab {idx} is already the named tab '{owner}'.\nhelp: run `--tab={owner} <command>` to use it")
-    if page is session._default_page and session.default_tab_busy:
+    if session.default_tab_needs(page):
         return refuse(
             f"Tab {idx} is the default tab's page, which callers without --tab work on.\n"
             "help: move the default tab off it first, with `tab-select <index>` or `tab-new`"
@@ -5475,7 +5479,7 @@ async def _run_command(state: DaemonState, msg: dict) -> dict:
             return _no_page_reply()
 
         in_default_tab = tab_name == DEFAULT_TAB and cmd in _PAGE_COMMANDS
-        with session.default_tab_command() if in_default_tab else contextlib.nullcontext():
+        with session.default_tab_command(page) if in_default_tab else contextlib.nullcontext():
             if page is not None:
                 await _apply_timeouts(page, options)
                 await _draw_action_callout(session, page, cmd, args)
