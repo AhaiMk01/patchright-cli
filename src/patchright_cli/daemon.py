@@ -11,6 +11,7 @@ import contextlib
 import contextvars
 import hmac
 import ipaddress
+import itertools
 import json
 import logging
 import os
@@ -67,6 +68,8 @@ def register(name: str):
 
 
 DEFAULT_TAB = "default"
+
+MAX_LOG_ENTRIES = 1000
 # `attach --context=`: "new" creates an Isolated Context inside the Host's
 # Chrome; "host" uses the Host Context (see GLOSSARY.md).
 CDP_CONTEXT_MODES = ("new", "host")
@@ -167,6 +170,7 @@ class Session:
         self.default_in_use: bool = True
         self.console_messages: list[dict] = []
         self.network_log: list[dict] = []
+        self._request_ids = itertools.count()
         self._pending_dialog_action: tuple | None = None
         # Media features set by `set-color-scheme` and friends, as emulate_media
         # keyword arguments. emulate_media is per Page, so every Page this
@@ -384,6 +388,7 @@ class Session:
                 "timestamp": event.get("timestamp", time.time() * 1000),
             }
         )
+        del self.console_messages[:-MAX_LOG_ENTRIES]
 
     def _is_host_page(self, page) -> bool:
         """A Page of the Host's own browsing: in a Host Context, one this Session did not open."""
@@ -394,9 +399,10 @@ class Session:
         # their cookies, auth headers and form posts.
         if page is not None and self._is_host_page(page):
             return
+        request_id = next(self._request_ids)
         try:
             entry = {
-                "id": len(self.network_log),
+                "id": request_id,
                 "method": req.method,
                 "url": req.url,
                 "resource": req.resource_type,
@@ -407,7 +413,7 @@ class Session:
             }
         except Exception:
             entry = {
-                "id": len(self.network_log),
+                "id": request_id,
                 "method": getattr(req, "method", "?"),
                 "url": getattr(req, "url", "?"),
                 "resource": getattr(req, "resource_type", "?"),
@@ -417,6 +423,7 @@ class Session:
                 "_request": req,
             }
         self.network_log.append(entry)
+        del self.network_log[:-MAX_LOG_ENTRIES]
 
     async def _on_response(self, resp):
         try:
@@ -1485,9 +1492,6 @@ class DaemonState:
             if cdp_endpoint and not use_host:
                 with contextlib.suppress(Exception):
                     bc_id = await browser_context_id(context, pages[0])
-            if url:
-                await _guarded_goto(guard, pages[0], url)
-
             session = Session(
                 name,
                 context,
@@ -1508,6 +1512,8 @@ class DaemonState:
             session.background = background and not cdp_endpoint
             session.headless = use_headless and not cdp_endpoint
             await session.setup_listeners()
+            if url:
+                await _guarded_goto(guard, pages[0], url)
         except BaseException:
             if attached_browser is not None:
                 await _disconnect_quietly(attached_browser)

@@ -339,6 +339,9 @@ highlight <ref>               # Persistent overlay on element [--style=CSS]
 highlight <ref> --hide        # Remove overlay; `highlight --hide` clears all
 ```
 
+A request keeps its `#<id>` for the whole session, also after `network --clear`. A
+session keeps its latest 1000 requests and its latest 1000 console messages.
+
 The first `console` call starts CDP Runtime capture across this session's existing
 and future pages, including popups. Earlier messages are unavailable: call it
 before reproducing an issue, then again to read messages. Capture makes CDP
