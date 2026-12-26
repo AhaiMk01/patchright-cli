@@ -952,8 +952,8 @@ COMMAND_SPECS: dict[str, dict] = {
         "usage": "cookie-list",
         "summary": "List cookies",
         "flags": {
-            "domain": "Only cookies for this domain (default: all)",
-            "path": "Only cookies for this path (default: all)",
+            "domain": "Only cookies for this domain and its subdomains (default: all)",
+            "path": "Only cookies for this path and the paths under it (default: all)",
         },
         "examples": ["cookie-list", "cookie-list --domain=example.com"],
     },

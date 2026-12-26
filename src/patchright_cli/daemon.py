@@ -2949,6 +2949,18 @@ async def cmd_tab_select(
 # -- Cookies -----------------------------------------------------------------
 
 
+def _domain_covers(wanted: str, domain: str) -> bool:
+    """Whether `domain` is `wanted` or one of its subdomains."""
+    wanted, domain = wanted.lower().lstrip("."), domain.lower().lstrip(".")
+    return domain == wanted or domain.endswith(f".{wanted}")
+
+
+def _path_covers(wanted: str, path: str) -> bool:
+    """Whether `path` is `wanted` or lies under it."""
+    wanted = wanted.rstrip("/")
+    return path.rstrip("/") == wanted or path.startswith(f"{wanted}/")
+
+
 @register("cookie-list")
 async def cmd_cookie_list(
     session: Session, page, args: list, options: dict, cwd: str | None, state: DaemonState
@@ -2956,10 +2968,10 @@ async def cmd_cookie_list(
     cookies = await session.context.cookies()
     domain = options.get("domain")
     if domain:
-        cookies = [c for c in cookies if domain in c.get("domain", "")]
+        cookies = [c for c in cookies if _domain_covers(domain, c.get("domain", ""))]
     path_filter = options.get("path")
     if path_filter:
-        cookies = [c for c in cookies if path_filter in c.get("path", "")]
+        cookies = [c for c in cookies if _path_covers(path_filter, c.get("path", ""))]
     data = [{"name": c.get("name"), "domain": c.get("domain"), "expires": c.get("expires")} for c in cookies]
     if not cookies:
         filters = "".join(f" --{k}={v}" for k, v in (("domain", domain), ("path", path_filter)) if v)

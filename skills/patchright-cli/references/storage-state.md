@@ -6,8 +6,8 @@
 
 ```bash
 patchright-cli cookie-list                              # All cookies
-patchright-cli cookie-list --domain=example.com         # Filter by domain
-patchright-cli cookie-list --path=/api                  # Filter by path
+patchright-cli cookie-list --domain=example.com         # example.com and its subdomains
+patchright-cli cookie-list --path=/api                  # /api and the paths under it
 patchright-cli cookie-get session_id                    # Get a specific cookie by name
 ```
 
