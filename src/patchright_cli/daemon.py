@@ -162,10 +162,10 @@ class Session:
         # otherwise slide onto a neighbour, and the next command would run on
         # someone else's tab. Cleared only by select_page.
         self._current_gone = False
-        # Names of the tabs being opened right now, and the pages that arrived
-        # meanwhile and may be theirs. Such a page is in `pages`, but `tabs`
-        # does not name its owner yet.
-        self._opening_names: list[str] = []
+        # The tabs that commands are opening right now, by name (DEFAULT_TAB for
+        # `tab-new`), and the pages that arrived meanwhile and may be theirs.
+        # Such a page is in `pages`, but no command holds it yet.
+        self._opening: list[str] = []
         self._arriving_pages: weakref.WeakSet = weakref.WeakSet()
         # Named tabs' pages, and the popups that came from them. The default
         # tab never moves to one of these on its own.
@@ -324,14 +324,14 @@ class Session:
             self.own_pages.add(page)
         tracked = page in self.pages
         if not tracked:
-            if opener is None and self._opening_names:
+            if opener is None and self._opening:
                 self._arriving_pages.add(page)
             if named is None:
                 # A page without an opener: one that a command or a person
                 # opened, or a popup whose opener closed before it loaded. The
                 # last may be a named tab's, so it is not taken for the default's.
                 if opener is None:
-                    named = self._had_named_tabs or bool(self._opening_names)
+                    named = self._had_named_tabs or self._named_tab_opening
                 else:
                     named = opener in self._named_callers_pages
             if named:
@@ -674,33 +674,52 @@ class Session:
             return existing
         # Leaves the default tab's page alone: whatever it does meanwhile (a
         # close outside, a tab-select) stands.
-        self._opening_names.append(name)
+        async with self._opening_page(name, background=background) as page:
+            self._had_named_tabs = True
+            tab = Tab(name, page)
+            if self._is_dead(page):
+                tab.gone = True
+            elif page not in self.pages:
+                self.pages.append(page)
+            self.tabs[name] = tab
+            self._named_callers_pages.add(page)
+        return tab
+
+    async def open_default_page(self):
+        """Open a page and make it the default tab's."""
+        async with self._opening_page(DEFAULT_TAB) as page:
+            self.select_page(page)
+        return page
+
+    @contextlib.asynccontextmanager
+    async def _opening_page(self, name: str, *, background: bool | None = None):
+        """Open a page for the tab `name`, and keep it from other commands until the block has given it to that tab."""
+        self._opening.append(name)
         try:
             page = await self.new_page(background=background)
+            self._arriving_pages.discard(page)
+            yield page
         finally:
-            self._opening_names.remove(name)
-            if not self._opening_names:
+            self._opening.remove(name)
+            if not self._opening:
                 self._arriving_pages.clear()
-        self._arriving_pages.discard(page)
-        self._had_named_tabs = True
-        tab = Tab(name, page)
-        if self._is_dead(page):
-            tab.gone = True
-        elif page not in self.pages:
-            self.pages.append(page)
-        self.tabs[name] = tab
-        self._named_callers_pages.add(page)
-        return tab
+            if not self._had_named_tabs and not self._named_tab_opening:
+                # Every named tab failed to open, so what arrived meanwhile was not one's.
+                self._named_callers_pages.clear()
+
+    @property
+    def _named_tab_opening(self) -> bool:
+        return any(name != DEFAULT_TAB for name in self._opening)
 
     def named_owner(self, page) -> str | None:
         """The name of the named tab that `page` belongs to, if any."""
         return next((name for name, tab in self.tabs.items() if tab.page is page), None)
 
     def is_opening(self, name: str) -> bool:
-        return name in self._opening_names
+        return name in self._opening
 
     def may_be_opening(self, page) -> bool:
-        """Whether `page` may belong to a named tab that is still being opened."""
+        """Whether `page` may belong to a tab that a command is still opening."""
         return page in self._arriving_pages
 
     def adopt_page(self, name: str, page) -> None:
@@ -764,7 +783,8 @@ class Session:
 
     def default_tab_needs(self, page) -> bool:
         """Whether the default tab's callers work on `page`, or one of their commands still runs there."""
-        return page in self._default_command_pages or (page is self._default_page and self.default_in_use)
+        held = self._default_command_pages
+        return page in held or (page is self._default_page and (self.default_in_use or bool(held)))
 
     def note_default_tab_use(self, succeeded: bool, pageless: bool) -> None:
         """Record that a command just worked in the default tab, if it really did.
@@ -3174,8 +3194,7 @@ async def cmd_tab_list(session: Session, page, args: list, options: dict, cwd: s
 async def cmd_tab_new(session: Session, page, args: list, options: dict, cwd: str | None, state: DaemonState) -> dict:
     url = args[0] if args else "about:blank"
     await session.check_navigation(url, _web_only(options))
-    new_page = await session.new_page()
-    session.select_page(new_page)
+    new_page = await session.open_default_page()
     with session.default_tab_command(new_page):
         if url and url != "about:blank":
             await session.goto(new_page, url, _web_only(options))
@@ -3185,7 +3204,7 @@ async def cmd_tab_new(session: Session, page, args: list, options: dict, cwd: st
 def _still_opening_reply(idx: int) -> dict:
     return {
         "success": False,
-        "output": f"Tab {idx} may belong to a named tab that is still opening.\nhelp: run `tab-list`, then try again",
+        "output": f"Tab {idx} may belong to a tab that is still opening.\nhelp: run `tab-list`, then try again",
     }
 
 
@@ -3272,8 +3291,9 @@ async def cmd_tab_select(
             ),
         }
     session.select_page(target)
-    await target.bring_to_front()
-    return await _page_info(session, cwd)
+    with session.default_tab_command(target):
+        await target.bring_to_front()
+        return await _page_info(session, cwd)
 
 
 # -- Cookies -----------------------------------------------------------------
