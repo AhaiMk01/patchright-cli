@@ -334,6 +334,7 @@ patchright-cli tab-list
 patchright-cli tab-new [url]
 patchright-cli tab-select <index>
 patchright-cli tab-close [index]
+patchright-cli --tab=<new-name> adopt <index>  # Name an open tab, e.g. one a click opened
 ```
 
 ### State Persistence

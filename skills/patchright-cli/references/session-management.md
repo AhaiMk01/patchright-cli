@@ -152,7 +152,20 @@ someone else's page.
 Named tabs are pinned to their own page, so `tab-select` and popups cannot move
 them; `tab-select` addressed to a named tab is refused rather than silently
 moving somebody else's page. The default tab still follows the index-based
-`tab-select`.
+`tab-select`, and the popups of its own page. A popup that came from a named tab
+stays unnamed and does not move the default tab.
+
+`--tab=<new-name> adopt <index>` gives an open unnamed tab a name, so its caller
+can work in it. The page is not loaded again, so what the click sent (the
+`Referer`, for example) stays true. It refuses a name in use, another named tab,
+the Host's tabs, and the default tab's page while someone works in the default
+tab.
+
+```bash
+patchright-cli --tab orders click e12          # "### New tab ... [2] https://..."
+patchright-cli --tab order-detail adopt 2      # work in it under its own name
+patchright-cli --tab order-detail close
+```
 
 ## Concurrent sessions
 

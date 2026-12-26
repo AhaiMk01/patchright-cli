@@ -166,6 +166,9 @@ class Session:
         # context's page event like any other; they must not become the
         # default tab's page.
         self._opening_named = 0
+        # Named tabs' pages, and the popups that came from them. A popup of one
+        # of these is not the default caller's.
+        self._named_callers_pages: weakref.WeakSet = weakref.WeakSet()
         self.link_clicks = LinkClicks()
         # A renderer crash leaves page.is_closed() False, so crashes are remembered here.
         self._crashed: weakref.WeakSet = weakref.WeakSet()
@@ -295,13 +298,12 @@ class Session:
         return None, None
 
     async def _take_in_page(self, page, link: LinkClick | None, named: bool | None) -> None:
-        if self.uses_host_context and page not in self.own_pages:
-            try:
-                opener = await page.opener()
-            except Exception:
-                opener = None
-            if opener is not None and opener in self.own_pages:
-                self.own_pages.add(page)
+        try:
+            opener = await page.opener()
+        except Exception:
+            opener = None
+        if self.uses_host_context and opener is not None and opener in self.own_pages:
+            self.own_pages.add(page)
         self._claim_requests(page)
         if self._is_dead(page):
             if page in self._crashed and self.may_close_page(page):
@@ -314,7 +316,10 @@ class Session:
             # would put the default caller on someone else's tab.
             # A tab the Host opened is not the default caller's either.
             if named is None:
-                named = self._opening_named > 0
+                # A page that a command opens has no opener.
+                named = self._opening_named > 0 if opener is None else opener in self._named_callers_pages
+            if named:
+                self._named_callers_pages.add(page)
             if self._current_gone or named or self._is_host_page(page):
                 self.pages.append(page)
             else:
@@ -545,8 +550,10 @@ class Session:
     @property
     def page(self):
         pinned = self.active_tab.page
-        if pinned is not None:
-            return pinned
+        return pinned if pinned is not None else self._default_page
+
+    @property
+    def _default_page(self):
         if self._current_gone or not self.pages:
             return None
         idx = max(0, min(self.current_tab, len(self.pages) - 1))
@@ -645,7 +652,16 @@ class Session:
         elif page not in self.pages:
             self.pages.append(page)
         self.tabs[name] = tab
+        self._named_callers_pages.add(page)
         return tab
+
+    def adopt_page(self, name: str, page) -> None:
+        """Make `page`, which no named tab owns, the named tab `name`."""
+        was_default = page is self._default_page
+        self.tabs[name] = Tab(name, page)
+        self._named_callers_pages.add(page)
+        if was_default:
+            self._move_default_near(self.pages.index(page))
 
     async def close_tab(self, name: str) -> bool:
         """Close one named tab's page. Returns whether any tab is still in use.
@@ -711,6 +727,8 @@ class Session:
             self.pages.append(page)
         self.current_tab = self.pages.index(page)
         self._current_gone = False
+        if all(tab.page is not page for tab in self.tabs.values()):
+            self._named_callers_pages.discard(page)
 
     def _forget_page(self, page, *, outside: bool = False) -> None:
         """Stop tracking `page`. Every removal goes through here; idempotent.
@@ -730,11 +748,10 @@ class Session:
         removed_index = self.pages.index(page)
         self.pages.remove(page)
         if removed_index == self.current_tab and not self._current_gone:
-            successor = None if outside else self._unnamed_page_near(removed_index)
-            if successor is None:
+            if outside:
                 self._current_gone = True
             else:
-                self.current_tab = self.pages.index(successor)
+                self._move_default_near(removed_index)
         # Follow the page current_tab pointed at. Clamping alone silently
         # reassigns the default caller to its neighbour when an earlier page
         # is the one that went.
@@ -742,15 +759,16 @@ class Session:
             self.current_tab -= 1
         self.current_tab = max(0, min(self.current_tab, len(self.pages) - 1))
 
-    def _unnamed_page_near(self, index: int):
-        """The first page from `index` on that no named tab owns, else the last one before it."""
-        if self._opening_named:
-            # One of the pages may belong to a tab that is not in `tabs` yet.
-            return None
+    def _move_default_near(self, index: int) -> None:
+        """Move the default tab to the first page from `index` on that no named tab owns, else the last before it."""
         named = [tab.page for tab in self.tabs.values()]
-        after = (p for p in self.pages[index:] if p not in named)
-        before = (p for p in reversed(self.pages[:index]) if p not in named)
-        return next(itertools.chain(after, before), None)
+        candidates = itertools.chain(range(index, len(self.pages)), range(index - 1, -1, -1))
+        successor = next((i for i in candidates if self.pages[i] not in named), None)
+        # While a named tab opens, one of the pages may be its own, not in `tabs` yet.
+        if successor is None or self._opening_named:
+            self._current_gone = True
+        else:
+            self.current_tab = successor
 
     @property
     def is_isolated_attached(self) -> bool:
@@ -2227,7 +2245,11 @@ def _new_tab_lines(session: Session, opener, opened) -> list[str]:
     if session.page is opened and opener in session.pages:
         lines.append(f"- You are now on it; run `tab-select {session.pages.index(opener)}` to go back")
     else:
-        lines.append("- This tab stays on its page; run `goto <url>` to open the link here")
+        adopt = f", or `--tab=<new-name> adopt {session.pages.index(opened)}` to work in the new tab"
+        lines.append(
+            "- This tab stays on its page; run `goto <url>` to open the link here"
+            + ("" if session._is_host_page(opened) else adopt)
+        )
     return lines
 
 
@@ -3149,7 +3171,8 @@ async def cmd_tab_select(
             "success": False,
             "output": (
                 f"tab-select does not apply to tab '{session.active_tab.name}', which is pinned to its own page. "
-                f"Drop --tab to drive the index-based tabs."
+                f"Drop --tab to drive the index-based tabs, or run `--tab=<new-name> adopt <index>` "
+                f"to work in an unnamed tab."
             ),
         }
     idx = int(args[0])
@@ -4843,6 +4866,36 @@ def _no_page_reply() -> dict:
     }
 
 
+async def _adopt(session: Session, name: str, idx: int, cwd: str | None) -> dict:
+    """`--tab=<new-name> adopt <index>`: turn an open tab nobody named into a named tab, as it is."""
+
+    def refuse(output: str, **extra) -> dict:
+        return {"success": False, "output": output, **extra}
+
+    if name == DEFAULT_TAB:
+        return refuse(f"adopt needs a name for the tab.\nhelp: run `--tab=<new-name> adopt {idx}`", exit_code=2)
+    taken = session.tabs.get(name)
+    if taken is not None and not taken.gone:
+        return refuse(f"Tab '{name}' is already open.\nhelp: run `--tab=<new-name> adopt {idx}` with a new name")
+    if not (0 <= idx < len(session.pages)):
+        return refuse(f"Invalid tab index: {idx}")
+    page = session.pages[idx]
+    if session._is_host_page(page):
+        return refuse(f"Tab {idx} belongs to the Host; adopt only takes tabs this session opened.")
+    owner = next((n for n, tab in session.tabs.items() if tab.page is page), None)
+    if owner is not None:
+        return refuse(f"Tab {idx} is already the named tab '{owner}'.\nhelp: run `--tab={owner} <command>` to use it")
+    if page is session._default_page and session.default_in_use:
+        return refuse(
+            f"Tab {idx} is the default tab's page, which callers without --tab work on.\n"
+            "help: move the default tab off it first, with `tab-select <index>` or `tab-new`"
+        )
+    session.adopt_page(name, page)
+    session.activate_tab(name)
+    session.push_history(page.url)
+    return await _page_info(session, cwd)
+
+
 def _gone_reply() -> dict:
     """The default tab's page closed or crashed, and no page took its place."""
     return {
@@ -5300,6 +5353,9 @@ async def _run_command(state: DaemonState, msg: dict) -> dict:
             if target.uses_host_context:
                 return {"success": True, "output": f"Detached from '{session_name}' (Host Context left untouched)."}
             return {"success": True, "output": f"Detached from '{session_name}' (external browser kept running)."}
+
+        if cmd == "adopt":
+            return await _adopt(session, tab_name, int(args[0]), cwd)
 
         handler = COMMAND_HANDLERS.get(cmd)
         if handler is None:

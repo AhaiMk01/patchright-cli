@@ -1020,6 +1020,8 @@ LINKS_PAGE = """<title>links</title>
 <script>host.attachShadow({mode: "open"}).innerHTML = "<button>shadow</button>"</script>
 <svg width="99" height="20"><a xlink:href="/blank" target="_blank"><text y="15">vector</text></a></svg>
 <button onclick="history.pushState(0, '', '/state')">push</button>
+<button onclick="window.open('/popup')">window</button>
+<button onclick="window.open('/popup', '_blank', 'noopener')">detached</button>
 <iframe src="/frame"></iframe>
 """
 
@@ -1192,6 +1194,32 @@ class TestLinkClicks:
         assert self.title(tab="inbox") == "links"
         self.run("tab-new", f"{self.site}/plain")
         assert self.title() == "plain"
+
+    @pytest.mark.parametrize("name", ["window", "detached"])
+    def test_a_window_from_a_button_moves_only_the_tab_that_clicked(self, name):
+        self.run("open", f"{self.site}/plain", tab="other")
+        self.run("open", self.site, tab="inbox")
+        for tab, title in ({"tab": "inbox"}, "links"), ({}, "popup"):
+            before = len(self.tabs())
+            ref = self.run("find", role="button", name=name, exact=True, **tab)["data"][0]["ref"]
+            assert self.run("click", ref, **tab)["success"] is True
+            deadline = time.monotonic() + 5
+            while len(self.tabs()) == before and time.monotonic() < deadline:
+                time.sleep(0.05)
+            assert len(self.tabs()) == before + 1
+            assert self.title() == title
+
+    def test_adopt_works_in_the_tab_a_click_opened_as_it_loaded(self, links_requests):
+        self.run("open", self.site, tab="inbox")
+        output = self.click("quick", tab="inbox")
+        assert "`--tab=<new-name> adopt 2`" in output
+        assert self.run("adopt", "2", tab="report")["success"] is True
+        referer = self.run("eval", "document.querySelector('p').textContent", tab="report")["output"]
+        assert json.loads(referer) == f"{self.site}/"
+        assert links_requests.count("/quick") == 1
+        assert [self.title(), self.title(tab="inbox")] == ["links", "links"]
+        assert self.run("close", tab="report")["success"] is True
+        assert self.tabs() == ["/", "/"]
 
     def ref_in_snapshot(self, name):
         """The ref of a link, also of one in the iframe, where `find` does not look."""
