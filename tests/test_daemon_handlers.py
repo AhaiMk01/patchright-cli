@@ -8,6 +8,7 @@ from unittest.mock import AsyncMock, MagicMock, patch
 import pytest
 
 from patchright_cli.daemon import DaemonState, Session, handle_command
+from patchright_cli.link_click import LinkClicks
 from tests.ref_helpers import use_link, use_refs
 
 
@@ -23,9 +24,7 @@ def mock_state():
 @pytest.fixture
 def mock_session():
     session = MagicMock(spec=Session)
-    session.link_tabs = {}
-    session.link_turns = {}
-    session.link_tab_turn = asyncio.Lock()
+    session.link_clicks = LinkClicks()
     session.take_downloads = MagicMock(return_value=[])
     session.name = "default"
     session.pages = []
@@ -208,6 +207,18 @@ async def test_a_link_records_its_own_page_when_the_default_tab_moved_meanwhile(
     locator.click.side_effect = click
     await _run_action(mock_state, "click", ["e1"], {})
     mock_session.push_history.assert_called_once_with("https://example.com/next")
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("followed", "url"), [(True, "https://example.com/tab"), (False, "https://example.com")])
+async def test_a_links_new_tab_enters_the_history_of_the_tab_that_moved_to_it(mock_state, mock_session, followed, url):
+    mock_state.sessions = {"default": mock_session}
+    _action_locator(mock_session, href="https://example.com/tab")
+    opened = MagicMock(url="https://example.com/tab")
+    link = MagicMock(followed=followed, run=AsyncMock(return_value=opened))
+    with patch("patchright_cli.daemon.LinkClick", return_value=link):
+        await _run_action(mock_state, "click", ["e1"], {})
+    mock_session.push_history.assert_called_once_with(url)
 
 
 @pytest.mark.asyncio
