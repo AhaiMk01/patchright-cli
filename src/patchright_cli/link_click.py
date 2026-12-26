@@ -11,7 +11,7 @@ import asyncio
 import contextlib
 import weakref
 
-# How long a click waits for the one before it. That one may have to wait itself: for its link to be uncovered,
+# How long a click waits in all for those before it. That one may have to wait itself: for its link to be uncovered,
 # in the debugger, or for a page that hangs.
 TURN_SECONDS = 1
 
@@ -26,9 +26,10 @@ class _Turn:
         self._free = asyncio.Event()
         self._free.set()
 
-    async def take(self, click: LinkClick) -> None:
+    async def take(self, click: LinkClick, deadline: float) -> None:
+        """Take the turn once it is free, or at `deadline` (event loop time) whoever has it."""
         with contextlib.suppress(TimeoutError):
-            async with asyncio.timeout(TURN_SECONDS):
+            async with asyncio.timeout_at(deadline):
                 while not self._free.is_set():
                     await self._free.wait()
         self._free.clear()
@@ -71,6 +72,12 @@ class LinkClicks:
             self.late.discard(target_id)
             return None, True
         return None, None
+
+    async def forget_closed(self, cdp) -> None:
+        """Drop the late tabs that closed before their page arrived. Nothing reports those."""
+        if late := set(self.late):
+            targets = (await cdp.send("Target.getTargets"))["targetInfos"]
+            self.late -= late - {target["targetId"] for target in targets}
 
 
 class LinkClick:
@@ -118,10 +125,13 @@ class LinkClick:
             self.page.on(event, handler)
         try:
             clicked = await self._watch(frame)
+            deadline = asyncio.get_running_loop().time() + TURN_SECONDS
             for turn in self._turns:
-                await turn.take(self)
+                await turn.take(self, deadline)
             self._started = True
             await click()
+            if self._turn.owner is None:  # others came and ended while it waited, so now it is the last one
+                self._turn.owner = self
             try:
                 async with asyncio.timeout(timeout):
                     await self._settle(clicked)
@@ -176,8 +186,12 @@ class LinkClick:
             await self._changed.wait()
 
     def _owns_events(self) -> bool:
-        """Whether what the page starts now counts as this click's: no other click on it has started since."""
-        return self._started and self._turn.owner in (None, self)
+        """Whether what the page starts now counts as this click's: no other click on it has started since.
+
+        Without an owner, a later click came and ended. What the page starts then is this click's only if it
+        had to wait, for example for its link to be uncovered.
+        """
+        return self._started and (self._turn.owner is self or (self._turn.owner is None and not self._settled))
 
     def _tab_expected(self) -> bool:
         return self.tab is None and not self._downloading and bool(self._tabs_requested or self._tabs_opening)

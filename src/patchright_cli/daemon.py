@@ -277,7 +277,10 @@ class Session:
             with contextlib.suppress(Exception):
                 cdp = await self.context.new_cdp_session(page)
                 try:
-                    return self.link_clicks.take_tab(await target_id(cdp))
+                    link, named = self.link_clicks.take_tab(await target_id(cdp))
+                    with contextlib.suppress(Exception):
+                        await self.link_clicks.forget_closed(cdp)
+                    return link, named
                 finally:
                     await cdp.detach()
         return None, None
