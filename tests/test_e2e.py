@@ -4,8 +4,10 @@ import contextlib
 import json
 import os
 import re
+import shutil
 import socket
 import struct
+import subprocess
 import threading
 import time
 from functools import partial
@@ -601,6 +603,58 @@ class TestWebMCPE2E:
 
 
 @pytest.mark.e2e
+def _chrome() -> str | None:
+    places = [os.path.join(os.environ.get(v, ""), "Google/Chrome/Application/chrome.exe") for v in PROGRAM_DIRS]
+    places += [shutil.which("google-chrome") or "", "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome"]
+    return next((place for place in places if os.path.isfile(place)), None)
+
+
+PROGRAM_DIRS = ("PROGRAMFILES", "PROGRAMFILES(X86)", "LOCALAPPDATA")
+
+
+@pytest.fixture
+def running_chrome(tmp_path):
+    """A headless Chrome the daemon did not launch, by its CDP address."""
+    if not (chrome := _chrome()):
+        pytest.skip("Google Chrome not found")
+    profile = tmp_path / "chrome"
+    flags = ["--headless=new", "--remote-debugging-port=0", f"--user-data-dir={profile}", "--no-first-run"]
+    process = subprocess.Popen([chrome, *flags, "about:blank"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    try:
+        port_file = profile / "DevToolsActivePort"
+        deadline = time.monotonic() + 15
+        while not (port_file.exists() and port_file.read_text().strip()):
+            assert time.monotonic() < deadline, "Chrome did not start"
+            time.sleep(0.1)
+        yield f"http://127.0.0.1:{port_file.read_text().splitlines()[0]}"
+    finally:
+        process.terminate()
+        process.wait(10)
+
+
+class TestAttachedChrome:
+    def test_a_background_tab_can_be_screenshotted_after_it_went_idle(self, daemon, running_chrome, tmp_path):
+        """Chrome stops drawing such a tab, and a screenshot waited for a frame that did not come (#84)."""
+
+        def run(action, args=None, **options):
+            return _cmd(daemon, action, args, {"session": "attached-e2e", **options})
+
+        attached = run("attach", cdp=running_chrome, context="host")
+        assert attached["success"] is True, attached
+        try:
+            for tab in ("one", "two", "three"):
+                opened = run("open", ["data:text/html,<p>hello"], tab=tab, background=True)
+                assert opened["success"] is True, opened
+                for shot in range(3):
+                    time.sleep(1)
+                    name = f"{tab}-{shot}.png"
+                    taken = run("screenshot", tab=tab, filename=str(tmp_path / name), **{"timeout-action": "3000"})
+                    assert taken["success"] is True, (name, taken)
+                    assert (tmp_path / name).read_bytes().startswith(b"\x89PNG")
+        finally:
+            run("close")
+
+
 class TestDebuggerE2E:
     """BrowserContext.debugger: a paused command is held, other commands keep working."""
 

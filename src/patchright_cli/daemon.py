@@ -31,6 +31,7 @@ from urllib.parse import unquote, urlparse
 
 from patchright_cli import daemon_pid, protocol, snapshot_text, values
 from patchright_cli.background import browser_context_id, launch_background, new_background_page
+from patchright_cli.capture import drawn
 from patchright_cli.debugger import SessionDebugger
 from patchright_cli.link_click import LinkClick, LinkClicks, target_id
 from patchright_cli.protocol import DEFAULT_PICK_WAIT, DEFAULT_PORT, read_daemon_token, token_path
@@ -3106,11 +3107,13 @@ async def cmd_screenshot(
     if args and normalize_ref(args[0]):
         elem = await _resolve_ref(session, page, args[0])
         filepath = snap_dir / (fn or f"element-{ts}.png")
-        await elem.screenshot(path=str(filepath), scale=scale)
+        async with drawn(page):
+            await elem.screenshot(path=str(filepath), scale=scale)
     else:
         filepath = snap_dir / (fn or f"page-{ts}.png")
         full_page = bool(options.get("full-page"))
-        await page.screenshot(path=str(filepath), full_page=full_page, scale=scale)
+        async with drawn(page):
+            await page.screenshot(path=str(filepath), full_page=full_page, scale=scale)
     return {"success": True, "output": f"Screenshot saved to {filepath}"}
 
 
