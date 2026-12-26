@@ -1013,6 +1013,7 @@ LINKS_PAGE = """<title>links</title>
 <a href="/hang" onclick="setTimeout(() => { document.querySelector('iframe').src = '/other' }, 100)">hang</a><br>
 <a href="#" onclick="document.querySelector('iframe').src = '/slow'; setTimeout(() => window.open('/quick'), 300)">delayed</a><br>
 <a href="/204">nothing</a><br>
+<a href="/popup" target="_blank">popup</a><br>
 <a href="/plain" onclick="event.preventDefault(); setTimeout(() => window.open('/quick'), 500)">later</a><br>
 <a href="file:///secret">secret</a><br>
 <a href="/blank" target="_blank"><span id="host"></span></a>
@@ -1060,6 +1061,8 @@ def links_site(_links_requests):
                 "/frame": '<a href="/slow">framed</a>',
                 "/slow": "<title>slow</title><img src='/image'>",
                 "/file": "a,b",
+                "/popup": """<title>popup</title><script>
+                    const xhr = new XMLHttpRequest(); xhr.open('GET', '/popup-data', false); xhr.send()</script>""",
             }.get(self.path, f"<title>{self.path[1:]}</title><p>{self.headers.get('Referer')}</p>")
             self.send_response(204 if self.path == "/204" else 200)
             self.send_header("Content-Type", "text/html")
@@ -1170,6 +1173,25 @@ class TestLinkClicks:
         named.join()
         assert self.title() == "quick"
         assert self.title(tab="inbox") == "links"
+
+    @pytest.mark.parametrize("tab", [{}, {"tab": "inbox"}])
+    def test_the_log_has_a_new_tabs_requests_from_its_first(self, tab):
+        if tab:
+            self.run("open", self.site, **tab)
+        self.run("network", clear=True)
+        self.click("popup", **tab)
+        logged = {r["url"].removeprefix(self.site): r["status"] for r in self.run("network")["data"]}
+        assert logged == {"/popup": 200, "/popup-data": 200}
+
+    def test_closing_the_default_tab_leaves_a_named_tabs_page_alone(self):
+        self.run("open", self.site, tab="inbox")
+        refused = self.run("tab-close", "1")
+        assert refused["success"] is False and "close --tab inbox" in refused["output"]
+        assert self.run("tab-close", "0")["success"] is True
+        assert self.run("goto", f"{self.site}/plain")["code"] == "target_closed"
+        assert self.title(tab="inbox") == "links"
+        self.run("tab-new", f"{self.site}/plain")
+        assert self.title() == "plain"
 
     def ref_in_snapshot(self, name):
         """The ref of a link, also of one in the iframe, where `find` does not look."""
