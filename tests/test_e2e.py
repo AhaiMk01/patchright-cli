@@ -325,7 +325,10 @@ def http_origin(tmp_path_factory):
     from functools import partial
 
     root = tmp_path_factory.mktemp("site")
-    (root / "page.html").write_text("<title>storage</title><p>storage page</p>", encoding="utf-8")
+    (root / "page.html").write_text(
+        "<title>storage</title><p>storage page</p><a href='report.csv'>report</a>", encoding="utf-8"
+    )
+    (root / "report.csv").write_bytes(b"a,b\n")
     server = http.server.ThreadingHTTPServer(
         ("127.0.0.1", 0), partial(http.server.SimpleHTTPRequestHandler, directory=str(root))
     )
@@ -970,5 +973,23 @@ def test_open_records_its_own_page_load(daemon, http_origin):
         assert opened["success"] is True
         urls = [r["url"] for r in _cmd(daemon, "requests", options=session)["data"]]
         assert f"{http_origin}/page.html" in urls
+    finally:
+        _cmd(daemon, "close", options=session)
+
+
+def test_open_and_click_save_a_downloaded_file(daemon, http_origin):
+    session = {"session": "downloads"}
+    csv = f"{http_origin}/report.csv"
+    opened = _cmd(daemon, "open", args=[csv], options={**session, "profile": f"e2e-dl-{daemon}"})
+    try:
+        paths = [opened["output"]]
+        _cmd(daemon, "goto", args=[f"{http_origin}/page.html"], options=session)
+        ref = _find_ref(_cmd(daemon, "find", args=["report"], options=session)["output"], "link")
+        paths.append(_cmd(daemon, "click", args=[ref], options=session)["output"])
+        for output in paths:
+            path = re.search(r"^- Saved to (.+report.*\.csv)$", output, re.M)
+            assert path, output
+            assert Path(path[1]).read_text() == "a,b\n"
+            Path(path[1]).unlink()
     finally:
         _cmd(daemon, "close", options=session)

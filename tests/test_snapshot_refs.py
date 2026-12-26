@@ -24,6 +24,7 @@ def state():
 @pytest.fixture
 def session(state):
     session = MagicMock(spec=Session)
+    session.take_downloads = MagicMock(return_value=[])
     session.name = "default"
     session.pages = []
     session.current_tab = 0
