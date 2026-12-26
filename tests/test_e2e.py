@@ -959,3 +959,16 @@ def test_route_mock_headers_reach_the_page(daemon, http_origin):
     finally:
         _cmd(daemon, "unroute", options=tab)
         _cmd(daemon, "close", options=tab)
+
+
+def test_open_records_its_own_page_load(daemon, http_origin):
+    session = {"session": "first-request"}
+    opened = _cmd(
+        daemon, "open", args=[f"{http_origin}/page.html"], options={**session, "profile": f"e2e-req-{daemon}"}
+    )
+    try:
+        assert opened["success"] is True
+        urls = [r["url"] for r in _cmd(daemon, "requests", options=session)["data"]]
+        assert f"{http_origin}/page.html" in urls
+    finally:
+        _cmd(daemon, "close", options=session)
