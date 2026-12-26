@@ -22,3 +22,29 @@ def use_refs(session, locator=None, raw: str = DEFAULT_RAW, count: int = 1):
     session.last_raw = raw
     session.page.get_by_ref = MagicMock(return_value=locator)
     return locator
+
+
+class FakeCdp:
+    """A CDP session whose events a test sends with `emit`."""
+
+    def __init__(self):
+        self.handlers = {}
+        self.send = AsyncMock(return_value={"targetInfo": {"targetId": "opener"}})
+        self.detach = AsyncMock()
+
+    def on(self, event, handler):
+        self.handlers[event] = handler
+
+    def emit(self, event, **params):
+        self.handlers[event](params)
+
+
+def use_link(page, locator, href):
+    """Make `locator` a link to `href` in the main frame of `page`, and return the CDP session its click watches."""
+    cdp = FakeCdp()
+    page.context.new_cdp_session = AsyncMock(return_value=cdp)
+    locator.evaluate = AsyncMock(return_value=href)
+    locator.element_handle = AsyncMock(
+        return_value=MagicMock(owner_frame=AsyncMock(return_value=MagicMock(parent_frame=None)))
+    )
+    return cdp

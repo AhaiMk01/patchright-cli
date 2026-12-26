@@ -32,6 +32,7 @@ from urllib.parse import unquote, urlparse
 from patchright_cli import daemon_pid, protocol, snapshot_text, values
 from patchright_cli.background import browser_context_id, launch_background, new_background_page
 from patchright_cli.debugger import SessionDebugger
+from patchright_cli.link_click import LinkClick
 from patchright_cli.protocol import DEFAULT_PICK_WAIT, DEFAULT_PORT, read_daemon_token, token_path
 from patchright_cli.snapshot import EMPTY_SNAPSHOT, ai_snapshot, is_target_closed, probe_ref, save_snapshot
 from patchright_cli.snapshot_text import SnapshotIndex, has_ref, normalize_ref, render_hits
@@ -164,6 +165,9 @@ class Session:
         # context's page event like any other; they must not become the
         # default tab's page.
         self._opening_named = 0
+        # Tabs opened by a click on a link, by CDP target id, until their page arrives.
+        self.link_tabs: dict[str, LinkClick] = {}
+        self.link_tab_turn = asyncio.Lock()
         # A renderer crash leaves page.is_closed() False, so crashes are remembered here.
         self._crashed: weakref.WeakSet = weakref.WeakSet()
         self.tabs: dict[str, Tab] = {DEFAULT_TAB: Tab(DEFAULT_TAB)}
@@ -262,6 +266,25 @@ class Session:
         self._watch_page(page)
         if self._is_dead(page):
             return
+        link = await self._link_that_opened(page)
+        try:
+            await self._take_in_page(page, link)
+        finally:
+            if link is not None:
+                link.tab_ready(page)
+
+    async def _link_that_opened(self, page) -> LinkClick | None:
+        if not self.link_tabs:
+            return None
+        try:
+            cdp = await self.context.new_cdp_session(page)
+            target = (await cdp.send("Target.getTargetInfo"))["targetInfo"]["targetId"]
+            await cdp.detach()
+        except Exception:
+            return None
+        return self.link_tabs.pop(target, None)
+
+    async def _take_in_page(self, page, link: LinkClick | None) -> None:
         if self.uses_host_context and page not in self.own_pages:
             try:
                 opener = await page.opener()
@@ -279,7 +302,8 @@ class Session:
             # page is gone, a new page came from some other tab. Taking either
             # would put the default caller on someone else's tab.
             # A tab the Host opened is not the default caller's either.
-            if self._current_gone or self._opening_named or self._is_host_page(page):
+            named = self._opening_named if link is None else link.named
+            if self._current_gone or named or self._is_host_page(page):
                 self.pages.append(page)
             else:
                 self.select_page(page)
@@ -2136,73 +2160,11 @@ def _error_reply(cmd: str, args: list, options: dict, exc: Exception, *extra: st
     return reply
 
 
-# Runs in Patchright's isolated world, so the page sees neither the listener nor `linkClick`.
-_WATCH_LINK_JS = """el => {
+_LINK_HREF_JS = """el => {
   const link = el.closest('a[href]');
   if (!link) return null;
-  window.linkClick = {event: null};
-  window.addEventListener('click', e => { window.linkClick.event = e; }, {capture: true, once: true});
-  const base = document.querySelector('base[target]');
-  return {
-    href: typeof link.href === 'string' ? link.href : new URL(link.href.baseVal, link.baseURI).href,
-    target: link.getAttribute('target') ?? (base ? base.target : ''),
-  };
+  return typeof link.href === 'string' ? link.href : new URL(link.href.baseVal, link.baseURI).href;
 }"""
-
-# What became of the click. A new document has no `linkClick`.
-_LINK_OUTCOME_JS = """() => {
-  if (!window.linkClick) return 'left';
-  return window.linkClick.event?.defaultPrevented ? 'handled' : 'stayed';
-}"""
-
-_NEW_TAB_KEYS = {"Shift", "ControlOrMeta", "Meta" if sys.platform == "darwin" else "Control"}
-
-
-async def _click_link(session: Session, page, elem, click, *, new_tab: str | None, timeout: float):
-    """Click a link and wait until the page it leads to has loaded; the new tab's page, if it opened one.
-
-    `new_tab` says what should open one: the link's "target", a "key" (or the middle button), or None.
-    `timeout` bounds the wait for that page, in seconds. A page still loading by then is no failure.
-    """
-    frame = await (await elem.element_handle()).owner_frame()
-    opened: asyncio.Future = asyncio.get_running_loop().create_future()
-
-    def on_opened(new_page) -> None:
-        if not opened.done():
-            opened.set_result(new_page)
-
-    def on_download(_download) -> None:
-        if not opened.done():
-            opened.set_result(None)
-
-    # A tab opened with a modifier key or the middle button has no opener, so `popup` misses it.
-    watched = [(page.context, "page", on_opened)] if new_tab == "key" else [(page, "popup", on_opened)]
-    watched.append((page, "download", on_download))
-    for source, event, handler in watched:
-        source.on(event, handler)
-    # The default tab must not follow a page that a named tab opens.
-    named = session.active_tab.name != DEFAULT_TAB
-    session._opening_named += named
-    try:
-        await click()
-        try:
-            outcome = await frame.evaluate(_LINK_OUTCOME_JS)
-        except Exception:
-            outcome = "left"
-        with contextlib.suppress(Exception):
-            async with asyncio.timeout(timeout):
-                if outcome == "left":
-                    await page.wait_for_load_state()
-                    await frame.wait_for_load_state()
-                elif new_tab and outcome == "stayed":
-                    await asyncio.wait([opened])
-                if opened.done() and opened.result() is not None:
-                    await opened.result().wait_for_load_state()
-        return opened.result() if opened.done() else None
-    finally:
-        session._opening_named -= named
-        for source, event, handler in watched:
-            source.remove_listener(event, handler)
 
 
 def _new_tab_lines(session: Session, opener, opened) -> list[str]:
@@ -2225,21 +2187,25 @@ async def cmd_click(session: Session, page, args: list, options: dict, cwd: str 
     click = functools.partial(elem.click, button=button, modifiers=modifiers or None, scroll=scroll)
 
     opened = None
-    link = await elem.evaluate(_WATCH_LINK_JS)
-    if link is None or button == "right":
+    href = await elem.evaluate(_LINK_HREF_JS)
+    if href is None or button == "right":
         await click()
     else:
-        scheme = _url_scheme(link["href"])
-        if scheme != "javascript":
-            await session.check_navigation(link["href"], _web_only(options))
-        new_tab = None
-        if scheme in ("http", "https", "file", "blob", "about"):
-            if button == "middle" or not _NEW_TAB_KEYS.isdisjoint(modifiers):
-                new_tab = "key"
-            elif link["target"].lower() == "_blank":
-                new_tab = "target"
-        timeout = float(options.get("timeout-navigation") or 30_000) / 1000
-        opened = await _click_link(session, page, elem, click, new_tab=new_tab, timeout=timeout)
+        if _url_scheme(href) != "javascript":
+            await session.check_navigation(href, _web_only(options))
+        frame = await (await elem.element_handle()).owner_frame()
+        # As in Playwright, 0 is no limit.
+        timeout = float(options.get("timeout-navigation", 30_000)) / 1000 or None
+        turn = session.link_tab_turn if modifiers or button == "middle" else None
+        link = LinkClick(page, session.link_tabs, named=session.active_tab.name != DEFAULT_TAB)
+        try:
+            # Playwright's own wait ignores the navigation timeout and never ends when the server sends no page.
+            opened = await link.run(frame, functools.partial(click, no_wait_after=True), timeout, turn)
+        except TimeoutError:
+            raise ValueError(
+                f"clicked {args[0]}, but {href} did not answer within {timeout:g}s\n"
+                "help: run `snapshot` to see where the page is, or raise --timeout-navigation=<ms>"
+            ) from None
     if session.page is not None:
         session.push_history(session.page.url)
     reply = await _page_info(session, cwd)

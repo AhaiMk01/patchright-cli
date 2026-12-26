@@ -212,7 +212,7 @@ drop <ref> --path=./file.png  # Drop file onto element (HTML5 drop from outside)
 drop <ref> --data="text/plain=hello"  # Drop arbitrary MIME data
 ```
 
-On a link, `click` waits until the page it leads to has loaded. If the link opens a new tab (`target="_blank"`, or a click with `--modifiers=ControlOrMeta`), the reply names the tab under `### New tab`. The default tab moves to it, and `tab-select <index>` goes back. A tab opened with `--tab` stays on its page. To follow a link without a click, for example when something covers it, read its URL from the snapshot and run `goto <url>`.
+On a link, `click` waits until the page it leads to has loaded, and fails when no page answers within `--timeout-navigation`. If the click opens a new tab (`target="_blank"`, a script, or `--modifiers=ControlOrMeta`), the reply names the tab under `### New tab`. The default tab moves to it, and `tab-select <index>` goes back. A tab opened with `--tab` stays on its page. To follow a link without a click, for example when something covers it, read its URL from the snapshot and run `goto <url>`.
 
 `click`, `hover`, `check` and `drag` scroll the element into view first. `--scroll=none` fails instead when the element is off-screen; use it when the viewport must not move.
 

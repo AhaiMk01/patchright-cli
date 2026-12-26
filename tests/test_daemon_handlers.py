@@ -8,7 +8,7 @@ from unittest.mock import AsyncMock, MagicMock, patch
 import pytest
 
 from patchright_cli.daemon import DaemonState, Session, handle_command
-from tests.ref_helpers import use_refs
+from tests.ref_helpers import use_link, use_refs
 
 
 @pytest.fixture
@@ -23,7 +23,7 @@ def mock_state():
 @pytest.fixture
 def mock_session():
     session = MagicMock(spec=Session)
-    session._opening_named = 0
+    session.link_tabs = {}
     session.take_downloads = MagicMock(return_value=[])
     session.name = "default"
     session.pages = []
@@ -95,12 +95,10 @@ async def test_click_resolves_ref_and_clicks(mock_state, mock_session):
 
 
 def _action_locator(mock_session, href=None):
-    link = href and {"href": href, "target": ""}
     locator = MagicMock()
     for method in ("click", "hover", "check", "drag_to"):
         setattr(locator, method, AsyncMock())
-    locator.evaluate = AsyncMock(return_value=link)
-    locator.element_handle = AsyncMock(return_value=MagicMock(owner_frame=AsyncMock(return_value=MagicMock())))
+    use_link(mock_session.page, locator, href)
     use_refs(mock_session, locator)
     return locator
 

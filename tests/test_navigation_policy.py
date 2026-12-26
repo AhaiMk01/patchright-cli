@@ -6,7 +6,7 @@ import pytest
 
 from patchright_cli import daemon
 from patchright_cli.daemon import NetworkGuard, Session, handle_command
-from tests.ref_helpers import use_refs
+from tests.ref_helpers import use_link, use_refs
 
 
 def _page(url="http://example.test/"):
@@ -94,20 +94,17 @@ async def test_history_replay_navigates_when_allowed():
     assert [c.args[0] for c in page.goto.await_args_list] == ["http://a.test/", "http://b.test/"]
 
 
-def _link(href):
-    handle = MagicMock(owner_frame=AsyncMock(return_value=MagicMock()))
-    return MagicMock(
-        evaluate=AsyncMock(return_value={"href": href, "target": ""}),
-        element_handle=AsyncMock(return_value=handle),
-        click=AsyncMock(),
-    )
+def _link(page, href):
+    elem = MagicMock(click=AsyncMock())
+    use_link(page, elem, href)
+    return elem
 
 
 async def _click_link(href, guard, options=None):
     page = _page()
     session = _session(guard, page)
     session.network_guard = guard
-    elem = _link(href)
+    elem = _link(page, href)
     use_refs(session, elem)
     state = daemon.DaemonState()
     state.sessions["s"] = session
@@ -331,7 +328,7 @@ async def test_plain_cli_history_still_replays_file_entries(command, url):
 async def test_plain_cli_click_after_a_web_only_request_still_follows_file_links():
     page = _page()
     session = _session(None, page)
-    elem = _link("file:///tmp/page.html")
+    elem = _link(page, "file:///tmp/page.html")
     use_refs(session, elem)
     state = daemon.DaemonState()
     state.sessions["s"] = session
