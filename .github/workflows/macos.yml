@@ -1,0 +1,23 @@
+name: macOS
+
+# GitHub is short of macOS runners from about 16:00 to 23:00 UTC, so this runs once a day when they are free.
+# Before a release, start it by hand: gh workflow run macos.yml
+on:
+  schedule:
+    - cron: "17 5 * * *"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: astral-sh/setup-uv@v7
+        with:
+          version: ">=0.7,<0.8"
+          python-version: "3.13"
+      - run: uv venv && uv pip install -e ".[dev]"
+      - run: uv run pytest tests/ -v --ignore=tests/test_e2e.py

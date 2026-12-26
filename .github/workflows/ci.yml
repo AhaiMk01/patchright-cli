@@ -28,8 +28,6 @@ jobs:
       matrix:
         os: [ubuntu-latest, windows-latest]
         python-version: ["3.12", "3.13"]
-        # GitHub is short of macOS runners, so pull requests do not wait for one. main does, also before a release.
-        include: ${{ fromJSON(github.event_name == 'push' && '[{"os":"macos-latest","python-version":"3.13"}]' || '[]') }}
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v7
