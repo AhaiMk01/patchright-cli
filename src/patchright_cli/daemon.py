@@ -171,6 +171,10 @@ class Session:
         # Such a page is in `pages`, but no command holds it yet.
         self._opening: list[str] = []
         self._arriving_pages: weakref.WeakSet = weakref.WeakSet()
+        # How many `tab-new` still load their URL, and their pages with the popups
+        # of those. The default tab goes to none of them on its own.
+        self._loading = 0
+        self._loading_pages: weakref.WeakSet = weakref.WeakSet()
         # Named tabs' pages, and the popups that came from them. The default
         # tab never moves to one of these on its own.
         self._named_callers_pages: weakref.WeakSet = weakref.WeakSet()
@@ -337,9 +341,6 @@ class Session:
                 detach_soon(cdp)
             # A page's target has the id of its main frame, also after it went to another site.
             self._pages_by_frame[info["targetId"]] = page
-            closed = [frame for frame, known in self._pages_by_frame.items() if self._is_dead(known)]
-            for frame in closed[:-MAX_CLOSED_OPENERS]:
-                del self._pages_by_frame[frame]
             return info, link, named
         return {}, None, None
 
@@ -364,6 +365,8 @@ class Session:
                     named = opener in self._named_callers_pages
             if named:
                 self._named_callers_pages.add(page)
+            if opener in self._loading_pages:
+                self._loading_pages.add(page)
         self._placed(page)
         self._claim_requests(page)
         if self._is_dead(page):
@@ -376,8 +379,10 @@ class Session:
             # page is gone, a new page came from some other tab. Taking either
             # would put the default caller on someone else's tab.
             # A tab the Host opened is not the default caller's either. One that a
-            # command is opening is that command's to select, once it is ready.
-            if self._current_gone or named or arriving or self._is_host_page(page):
+            # command is opening is that command's to select, once it is ready, and
+            # a popup of one that still loads would take the default tab there early.
+            waits = arriving or page in self._loading_pages
+            if self._current_gone or named or waits or self._is_host_page(page):
                 self.pages.append(page)
             else:
                 self.select_page(page)
@@ -723,10 +728,16 @@ class Session:
         async with self._opening_page(DEFAULT_TAB) as page:
             if page not in self.pages and not self._is_dead(page):
                 self.pages.append(page)
+            self._loading += 1
+            self._loading_pages.add(page)
         with self.default_tab_command(page):
             try:
                 yield page
             finally:
+                self._loading -= 1
+                self._loading_pages.discard(page)
+                if not self._loading:
+                    self._loading_pages.clear()
                 self.select_page(page)
 
     @contextlib.asynccontextmanager
@@ -862,6 +873,9 @@ class Session:
         for frame in [frame for frame, known in self._pages_by_frame.items() if known is page]:
             # Last in line to be dropped: those that closed first go first.
             self._pages_by_frame[frame] = self._pages_by_frame.pop(frame)
+        closed = [frame for frame, known in self._pages_by_frame.items() if known is page or self._is_dead(known)]
+        for frame in closed[:-MAX_CLOSED_OPENERS]:
+            del self._pages_by_frame[frame]
         if outside:
             for tab in self.tabs.values():
                 if tab.page is page:
@@ -886,14 +900,16 @@ class Session:
         """Move the default tab to the first eligible page from `index` on, else the last before it.
 
         Eligible is a page this session opened that did not come from a named
-        tab. Without one the default tab has no page, and the caller picks.
+        tab and that no `tab-new` still loads. Without one the default tab has no page, and the caller picks.
         """
         candidates = itertools.chain(range(index, len(self.pages)), range(index - 1, -1, -1))
         successor = next(
             (
                 i
                 for i in candidates
-                if self.pages[i] not in self._named_callers_pages and not self._is_host_page(self.pages[i])
+                if self.pages[i] not in self._named_callers_pages
+                and self.pages[i] not in self._loading_pages
+                and not self._is_host_page(self.pages[i])
             ),
             None,
         )
@@ -961,8 +977,8 @@ class Session:
             # A popup of ours that has just arrived may still wait to be known as ours.
             with contextlib.suppress(TimeoutError):
                 async with asyncio.timeout(PLACING_SECONDS):
-                    for placing in list(self._placing.values()):
-                        await placing.wait()
+                    while self._placing:
+                        await next(iter(self._placing.values())).wait()
             for page in list(self.pages):
                 if page in self.own_pages:
                     try:
@@ -3243,7 +3259,8 @@ async def cmd_tab_new(session: Session, page, args: list, options: dict, cwd: st
     async with session.opening_default_page() as new_page:
         if url and url != "about:blank":
             await session.goto(new_page, url, _web_only(options))
-    return await _page_info(session, cwd)
+    with session.default_tab_command(new_page):
+        return await _page_info(session, cwd)
 
 
 def _still_opening_reply(idx: int) -> dict:

@@ -889,8 +889,7 @@ async def test_a_session_remembers_only_the_latest_closed_openers(monkeypatch):
             oldest.fire("close")  # opened first, closed among the last
         page.is_closed = lambda: True
         page.fire("close")
-    await _popup_page(session, pages[-1])
-    assert list(session._pages_by_frame) == ["F0", "F4", "F5"]
+    assert list(session._pages_by_frame) == ["F0", "F4"]
 
 
 @pytest.mark.asyncio
@@ -1000,3 +999,84 @@ async def test_detach_does_not_wait_forever_for_a_tab_that_is_never_known(monkey
     await asyncio.wait_for(session.detach(), 2)
     ours.close.assert_awaited_once()
     popup.close.assert_not_awaited()
+
+
+def _loading_tab_new(state, session, new):
+    """Start `tab-new` on `new`, whose URL loads until the returned event is set."""
+    release = asyncio.Event()
+
+    async def slow_goto(*_args, **_kwargs):
+        await release.wait()
+
+    new.goto = slow_goto
+    _opens(session, new)
+    return asyncio.ensure_future(_run(state, "tab-new", ["https://new.test"])), release
+
+
+@pytest.mark.asyncio
+async def test_a_popup_of_a_tab_that_still_loads_does_not_move_the_default_tab():
+    state, session, _ = await _state("https://mine.test")
+    new = _Page("https://new.test")
+    running, release = _loading_tab_new(state, session, new)
+    for _ in range(5):
+        await asyncio.sleep(0)
+    popup = await _popup(session, new)
+    await _popup(session, popup, "https://next.test")
+    assert (await _run(state, "title"))["output"] == "https://mine.test"
+    release.set()
+    await running
+    assert (await _run(state, "title"))["output"] == "https://new.test"
+    await _popup(session, new, "https://later.test")
+    assert (await _run(state, "title"))["output"] == "https://later.test"
+
+
+@pytest.mark.asyncio
+async def test_closing_the_default_page_does_not_move_it_to_a_tab_that_still_loads():
+    state, session, _ = await _state("https://mine.test")
+    running, release = _loading_tab_new(state, session, _Page("https://new.test"))
+    for _ in range(5):
+        await asyncio.sleep(0)
+    assert (await _run(state, "tab-close", ["0"]))["success"] is True
+    assert (await _run(state, "title"))["code"] == "target_closed"
+    release.set()
+    assert (await running)["success"] is True
+    assert (await _run(state, "title"))["output"] == "https://new.test"
+
+
+@pytest.mark.asyncio
+async def test_adopt_refuses_a_tab_that_tab_new_is_still_describing():
+    state, session, _ = await _state("https://mine.test")
+    new, asked, release = _Page("https://new.test"), asyncio.Event(), asyncio.Event()
+
+    async def slow_title():
+        asked.set()
+        await release.wait()
+        return "new"
+
+    new.title = slow_title
+    _opens(session, new)
+    running = asyncio.ensure_future(_run(state, "tab-new"))
+    await asked.wait()
+    assert (await _run(state, "tab-select", ["0"]))["success"] is True
+    assert (await asyncio.wait_for(_run(state, "adopt", ["1"], tab="work"), 2))["success"] is False
+    release.set()
+    assert (await running)["success"] is True
+
+
+@pytest.mark.asyncio
+async def test_detach_also_waits_for_a_popup_that_arrives_meanwhile():
+    ours = _Page("https://ours.test")
+    session = Session("default", MagicMock(), [ours], uses_host_context=True)
+    session.own_pages.add(ours)
+    await session.setup_listeners()
+    first, first_found = _slow_popup(session, ours)
+    detaching = asyncio.ensure_future(session.detach())
+    await asyncio.sleep(0)
+    second, second_found = _slow_popup(session, ours)
+    first_found.set()
+    for _ in range(5):
+        await asyncio.sleep(0)
+    second_found.set()
+    await detaching
+    first.close.assert_awaited_once()
+    second.close.assert_awaited_once()
