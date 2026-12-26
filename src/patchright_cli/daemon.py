@@ -171,10 +171,13 @@ class Session:
         # Such a page is in `pages`, but no command holds it yet.
         self._opening: list[str] = []
         self._arriving_pages: weakref.WeakSet = weakref.WeakSet()
-        # How many `tab-new` still load their URL, and their pages with the popups
-        # of those. The default tab goes to none of them on its own.
-        self._loading = 0
-        self._loading_pages: weakref.WeakSet = weakref.WeakSet()
+        # The pages that a `tab-new` still loads, and the popups of those, by the
+        # page that `tab-new` opened. The default tab goes to none of them on its own.
+        self._loading_pages: weakref.WeakKeyDictionary = weakref.WeakKeyDictionary()
+        # Moves of the default tab are numbered when they are asked for, so that a
+        # slow `tab-new` does not undo one asked for after it.
+        self._move_numbers = itertools.count(1)
+        self._last_move = 0
         # Named tabs' pages, and the popups that came from them. The default
         # tab never moves to one of these on its own.
         self._named_callers_pages: weakref.WeakSet = weakref.WeakSet()
@@ -341,6 +344,7 @@ class Session:
                 detach_soon(cdp)
             # A page's target has the id of its main frame, also after it went to another site.
             self._pages_by_frame[info["targetId"]] = page
+            self._drop_old_openers()
             return info, link, named
         return {}, None, None
 
@@ -365,8 +369,8 @@ class Session:
                     named = opener in self._named_callers_pages
             if named:
                 self._named_callers_pages.add(page)
-            if opener in self._loading_pages:
-                self._loading_pages.add(page)
+            if opener is not None and (root := self._loading_pages.get(opener)) is not None:
+                self._loading_pages[page] = root
         self._placed(page)
         self._claim_requests(page)
         if self._is_dead(page):
@@ -725,20 +729,19 @@ class Session:
 
         Until then commands stay on the page the default tab has, however long the new one loads.
         """
+        move = next(self._move_numbers)
         async with self._opening_page(DEFAULT_TAB) as page:
             if page not in self.pages and not self._is_dead(page):
                 self.pages.append(page)
-            self._loading += 1
-            self._loading_pages.add(page)
+            self._loading_pages[page] = page
         with self.default_tab_command(page):
             try:
                 yield page
             finally:
-                self._loading -= 1
-                self._loading_pages.discard(page)
-                if not self._loading:
-                    self._loading_pages.clear()
-                self.select_page(page)
+                for loaded in [p for p, root in self._loading_pages.items() if root is page]:
+                    del self._loading_pages[loaded]
+                if move > self._last_move or self._current_gone:
+                    self.select_page(page, move)
 
     @contextlib.asynccontextmanager
     async def _opening_page(self, name: str, *, background: bool | None = None):
@@ -850,10 +853,11 @@ class Session:
         if succeeded or not pageless:
             self.default_in_use = True
 
-    def select_page(self, page) -> None:
-        """Make `page` the default tab's page, tracking it first if it is new."""
+    def select_page(self, page, move: int | None = None) -> None:
+        """Make `page` the default tab's page, tracking it first if it is new. `move` is its number if it has one."""
         if self._is_dead(page):
             return
+        self._last_move = max(self._last_move, move or next(self._move_numbers))
         if page not in self.pages:
             self.pages.append(page)
         self.current_tab = self.pages.index(page)
@@ -873,9 +877,7 @@ class Session:
         for frame in [frame for frame, known in self._pages_by_frame.items() if known is page]:
             # Last in line to be dropped: those that closed first go first.
             self._pages_by_frame[frame] = self._pages_by_frame.pop(frame)
-        closed = [frame for frame, known in self._pages_by_frame.items() if known is page or self._is_dead(known)]
-        for frame in closed[:-MAX_CLOSED_OPENERS]:
-            del self._pages_by_frame[frame]
+        self._drop_old_openers(page)
         if outside:
             for tab in self.tabs.values():
                 if tab.page is page:
@@ -895,6 +897,12 @@ class Session:
         elif removed_index < self.current_tab:
             self.current_tab -= 1
         self.current_tab = max(0, min(self.current_tab, len(self.pages) - 1))
+
+    def _drop_old_openers(self, closing=None) -> None:
+        """Forget all but the latest closed pages. `closing` is a page that is about to close."""
+        closed = [frame for frame, page in self._pages_by_frame.items() if page is closing or self._is_dead(page)]
+        for frame in closed[:-MAX_CLOSED_OPENERS]:
+            del self._pages_by_frame[frame]
 
     def _move_default_near(self, index: int) -> None:
         """Move the default tab to the first eligible page from `index` on, else the last before it.

@@ -1080,3 +1080,82 @@ async def test_detach_also_waits_for_a_popup_that_arrives_meanwhile():
     await detaching
     first.close.assert_awaited_once()
     second.close.assert_awaited_once()
+
+
+@pytest.mark.asyncio
+async def test_a_slow_tab_new_does_not_undo_a_later_move_of_the_default_tab():
+    state, session, _ = await _state("https://mine.test")
+    slow, release = _loading_tab_new(state, session, _Page("https://slow.test"))
+    for _ in range(5):
+        await asyncio.sleep(0)
+    assert (await _run(state, "tab-select", ["0"]))["success"] is True
+    release.set()
+    await slow
+    assert (await _run(state, "title"))["output"] == "https://mine.test"
+    # The same between two `tab-new`: the one asked for last wins.
+    slow, release = _loading_tab_new(state, session, _Page("https://slower.test"))
+    for _ in range(5):
+        await asyncio.sleep(0)
+    _opens(session, _Page("https://quick.test"))
+    await _run(state, "tab-new")
+    release.set()
+    await slow
+    assert (await _run(state, "title"))["output"] == "https://quick.test"
+
+
+@pytest.mark.asyncio
+async def test_a_slow_tab_new_takes_the_default_tab_when_the_later_page_is_gone():
+    state, session, (mine, spare) = await _state("https://mine.test", "https://spare.test")
+    slow, release = _loading_tab_new(state, session, _Page("https://slow.test"))
+    for _ in range(5):
+        await asyncio.sleep(0)
+    await _run(state, "tab-select", ["1"])
+    spare.fire("close")
+    release.set()
+    await slow
+    assert (await _run(state, "title"))["output"] == "https://slow.test"
+
+
+@pytest.mark.asyncio
+async def test_a_popup_of_a_loaded_tab_is_followed_while_another_tab_new_loads():
+    state, session, _ = await _state("https://mine.test")
+    done = _Page("https://done.test")
+    first, first_loaded = _loading_tab_new(state, session, done)
+    for _ in range(5):
+        await asyncio.sleep(0)
+    popup = await _popup(session, done)
+    second, second_loaded = _loading_tab_new(state, session, _Page("https://slow.test"))
+    for _ in range(5):
+        await asyncio.sleep(0)
+    first_loaded.set()
+    await first
+    await _popup(session, popup, "https://next.test")
+    assert (await _run(state, "title"))["output"] == "https://next.test"
+    second_loaded.set()
+    await second
+
+
+@pytest.mark.asyncio
+async def test_closed_openers_stay_bounded_when_chrome_names_them_late(monkeypatch):
+    monkeypatch.setattr("patchright_cli.daemon.MAX_CLOSED_OPENERS", 2)
+    _, session, _ = await _state("https://mine.test")
+    session._had_named_tabs = True
+    pages = [_Page(f"https://{n}.test") for n in range(5)]
+    _frames(session, {page: (f"F{n}", None) for n, page in enumerate(pages)})
+    answer_now, named = session.context.new_cdp_session, asyncio.Event()
+
+    async def answer_late(page):
+        await named.wait()
+        return await answer_now(page)
+
+    session.context.new_cdp_session = answer_late
+    for page in pages:
+        _page_event_handler(session)(page)
+    await asyncio.sleep(0)
+    for page in pages:
+        page.is_closed = lambda: True
+        page.fire("close")
+    named.set()
+    for _ in range(5):
+        await asyncio.sleep(0)
+    assert len(session._pages_by_frame) == 2
