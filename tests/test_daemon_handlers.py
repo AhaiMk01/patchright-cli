@@ -94,10 +94,12 @@ async def test_click_resolves_ref_and_clicks(mock_state, mock_session):
 
 
 def _action_locator(mock_session, href=None):
+    link = href and {"href": href, "target": ""}
     locator = MagicMock()
     for method in ("click", "hover", "check", "drag_to"):
         setattr(locator, method, AsyncMock())
-    locator.evaluate = AsyncMock(return_value=href)
+    locator.evaluate = AsyncMock(return_value=link)
+    locator.element_handle = AsyncMock(return_value=MagicMock(owner_frame=AsyncMock(return_value=MagicMock())))
     use_refs(mock_session, locator)
     return locator
 
@@ -171,7 +173,7 @@ async def test_scroll_none_viewport_timeout_gets_a_hint(mock_state, mock_session
 
 
 @pytest.mark.asyncio
-async def test_scroll_none_link_trial_click_gets_the_hint(mock_state, mock_session):
+async def test_scroll_none_click_on_a_link_gets_the_hint(mock_state, mock_session):
     mock_state.sessions = {"default": mock_session}
     locator = _action_locator(mock_session, href="https://example.com/next")
     locator.click.side_effect = Exception(VIEWPORT_ERROR)
@@ -199,26 +201,6 @@ async def test_other_scroll_none_failures_have_no_hint(mock_state, mock_session)
     response = await _run_action(mock_state, "hover", ["e1"], {"scroll": "none"})
     assert response["success"] is False
     assert "drop --scroll=none" not in response["output"]
-
-
-@pytest.mark.asyncio
-async def test_click_link_with_scroll_none_checks_reachability_first(mock_state, mock_session):
-    mock_state.sessions = {"default": mock_session}
-    locator = _action_locator(mock_session, href="https://example.com/next")
-    response = await _run_action(mock_state, "click", ["e1"], {"scroll": "none"})
-    assert response["success"] is True, response
-    locator.click.assert_awaited_once_with(trial=True, scroll="none")
-    mock_session.page.goto.assert_awaited()
-
-
-@pytest.mark.asyncio
-async def test_click_link_unreachable_without_scrolling_does_not_navigate(mock_state, mock_session):
-    mock_state.sessions = {"default": mock_session}
-    locator = _action_locator(mock_session, href="https://example.com/next")
-    locator.click.side_effect = Exception("Timeout 30000ms exceeded.")
-    response = await _run_action(mock_state, "click", ["e1"], {"scroll": "none"})
-    assert response["success"] is False
-    mock_session.page.goto.assert_not_awaited()
 
 
 @pytest.mark.asyncio

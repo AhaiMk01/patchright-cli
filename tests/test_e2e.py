@@ -993,3 +993,128 @@ def test_open_and_click_save_a_downloaded_file(daemon, http_origin):
             Path(path[1]).unlink()
     finally:
         _cmd(daemon, "close", options=session)
+
+
+LINKS_PAGE = """<title>links</title>
+<a href="/plain" onclick="event.preventDefault(); document.title='handled'">handled</a><br>
+<a href="/plain" target="_blank" onclick="event.preventDefault(); document.title='kept'">kept</a><br>
+<a href="#" onclick="document.title='menu'">menu</a><br>
+<a href="javascript:void(document.title='script')">script</a><br>
+<a href="/plain" oncontextmenu="document.title='context'">context</a><br>
+<a href="/slow">slow</a><br>
+<a href="/blank" target="_blank">blank</a><br>
+<a href="/plain">plain</a><br>
+<a href="/file" target="_blank">file</a>
+"""
+
+
+@pytest.fixture(scope="module")
+def links_site():
+    """A page of links. `/slow` and `/blank` answer after a second, and `/slow` loads an image as slow."""
+
+    class Handler(SimpleHTTPRequestHandler):
+        def do_GET(self):
+            if self.path in ("/slow", "/blank", "/image"):
+                time.sleep(1)
+            body = {
+                "/": LINKS_PAGE,
+                "/slow": "<title>slow</title><img src='/image'>",
+                "/file": "a,b",
+            }.get(self.path, f"<title>{self.path[1:]}</title><p>{self.headers.get('Referer')}</p>")
+            self.send_response(200)
+            self.send_header("Content-Type", "text/html")
+            if self.path == "/file":
+                self.send_header("Content-Disposition", "attachment; filename=links.csv")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body.encode())
+
+        def log_message(self, *args):
+            pass
+
+    server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    yield f"http://127.0.0.1:{server.server_address[1]}"
+    server.shutdown()
+
+
+class TestLinkClicks:
+    @pytest.fixture(autouse=True)
+    def _session(self, daemon, links_site):
+        self.port, self.site = daemon, links_site
+        self.options = {"session": "links"}
+        opened = self.run("open", links_site, profile=f"e2e-links-{daemon}")
+        assert opened["success"] is True, opened
+        yield
+        self.run("close")
+
+    def run(self, command, *args, **options):
+        return _cmd(self.port, command, args=list(args), options={**self.options, **options})
+
+    def click(self, name, *args, **options):
+        tab = {"tab": options["tab"]} if "tab" in options else {}
+        found = self.run("find", role="link", name=name, exact=True, **tab)
+        reply = self.run("click", found["data"][0]["ref"], *args, **options)
+        assert reply["success"] is True, reply
+        return reply["output"]
+
+    def title(self, **options):
+        return self.run("title", **options)["output"]
+
+    def tabs(self):
+        return [tab["url"].removeprefix(self.site) for tab in self.run("tab-list")["data"]]
+
+    @pytest.mark.parametrize("name", ["handled", "kept", "menu", "script"])
+    def test_the_page_handles_its_own_link(self, name):
+        started = time.monotonic()
+        self.click(name)
+        assert time.monotonic() - started < 3
+        assert self.title() == name
+        assert len(self.tabs()) == 1
+
+    def test_a_right_click_opens_no_page(self):
+        self.click("context", "right")
+        assert self.title() == "context"
+
+    def test_the_reply_comes_after_the_next_page_loaded(self):
+        output = self.click("slow")
+        assert f"Page URL: {self.site}/slow" in output
+        assert json.loads(self.run("eval", "document.readyState")["output"]) == "complete"
+
+    def test_the_site_sees_a_followed_link(self):
+        self.click("plain")
+        assert json.loads(self.run("eval", "document.querySelector('p').textContent")["output"]) == f"{self.site}/"
+
+    def test_go_back_returns_from_a_link(self):
+        self.click("plain")
+        self.run("go-back")
+        assert self.title() == "links"
+
+    @pytest.mark.parametrize(("name", "options"), [("blank", {}), ("plain", {"modifiers": "ControlOrMeta"})])
+    def test_a_new_tab_becomes_the_default_callers_tab(self, name, options):
+        output = self.click(name, **options)
+        assert f"- [1] {self.site}/{name}" in output
+        assert "tab-select 0" in output
+        assert self.title() == name
+        assert self.tabs() == ["/", f"/{name}"]
+
+    def test_a_new_tab_leaves_a_named_tab_and_the_default_tab_where_they_are(self):
+        self.run("open", self.site, tab="inbox")
+        output = self.click("blank", tab="inbox")
+        assert f"- [2] {self.site}/blank" in output
+        assert self.title(tab="inbox") == "links"
+        self.run("eval", "document.title = 'mine'")
+        assert self.title() == "mine"
+
+    def test_the_reply_names_the_links_tab_when_another_caller_opens_one_meanwhile(self):
+        other = threading.Timer(0.5, self.run, ["open", f"{self.site}/other"], {"tab": "other"})
+        other.start()
+        output = self.click("blank")
+        other.join()
+        assert re.search(rf"^- \[\d\] {self.site}/blank$", output, re.M), output
+
+    def test_a_link_to_a_file_in_a_new_tab_saves_it(self):
+        started = time.monotonic()
+        path = re.search(r"^- Saved to (.+links.*\.csv)$", self.click("file"), re.M)
+        assert time.monotonic() - started < 5
+        Path(path[1]).unlink()

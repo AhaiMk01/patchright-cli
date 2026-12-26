@@ -98,7 +98,8 @@ async def _click_link(href, guard, options=None):
     page = _page()
     session = _session(guard, page)
     session.network_guard = guard
-    elem = MagicMock(evaluate=AsyncMock(return_value=href), click=AsyncMock())
+    elem = MagicMock(evaluate=AsyncMock(return_value={"href": href, "target": ""}), click=AsyncMock())
+    elem.element_handle = AsyncMock(return_value=MagicMock(owner_frame=AsyncMock(return_value=MagicMock())))
     use_refs(session, elem)
     state = daemon.DaemonState()
     state.sessions["s"] = session
@@ -120,15 +121,20 @@ async def test_click_does_not_follow_a_file_link_in_a_web_only_session():
 
 
 async def test_click_checks_the_link_against_the_network_guard():
-    response, page, _ = await _click_link("http://169.254.169.254/", NetworkGuard("link-local"))
+    response, page, elem = await _click_link("http://169.254.169.254/", NetworkGuard("link-local"))
     assert response["success"] is False
     page.goto.assert_not_awaited()
+    elem.click.assert_not_awaited()
 
 
-async def test_click_follows_a_file_link_without_the_option():
-    response, page, _ = await _click_link("file:///tmp/page.html", None)
+@pytest.mark.parametrize(
+    ("href", "guard"),
+    [("file:///tmp/page.html", None), ("javascript:void(0)", NetworkGuard("none", web_only=True))],
+)
+async def test_click_clicks_a_link_the_guard_allows(href, guard):
+    response, _, elem = await _click_link(href, guard)
     assert response["success"] is True
-    page.goto.assert_awaited_once_with("file:///tmp/page.html")
+    elem.click.assert_awaited_once()
 
 
 async def test_frames_landing_off_the_web_go_blank():
