@@ -8,7 +8,8 @@ from unittest.mock import AsyncMock, MagicMock, patch
 import pytest
 
 from patchright_cli.daemon import DaemonState, Session, handle_command
-from tests.ref_helpers import use_refs
+from patchright_cli.link_click import LinkClicks
+from tests.ref_helpers import use_link, use_refs
 
 
 @pytest.fixture
@@ -23,6 +24,7 @@ def mock_state():
 @pytest.fixture
 def mock_session():
     session = MagicMock(spec=Session)
+    session.link_clicks = LinkClicks()
     session.take_downloads = MagicMock(return_value=[])
     session.name = "default"
     session.pages = []
@@ -97,7 +99,7 @@ def _action_locator(mock_session, href=None):
     locator = MagicMock()
     for method in ("click", "hover", "check", "drag_to"):
         setattr(locator, method, AsyncMock())
-    locator.evaluate = AsyncMock(return_value=href)
+    use_link(mock_session.page, locator, href)
     use_refs(mock_session, locator)
     return locator
 
@@ -171,7 +173,7 @@ async def test_scroll_none_viewport_timeout_gets_a_hint(mock_state, mock_session
 
 
 @pytest.mark.asyncio
-async def test_scroll_none_link_trial_click_gets_the_hint(mock_state, mock_session):
+async def test_scroll_none_click_on_a_link_gets_the_hint(mock_state, mock_session):
     mock_state.sessions = {"default": mock_session}
     locator = _action_locator(mock_session, href="https://example.com/next")
     locator.click.side_effect = Exception(VIEWPORT_ERROR)
@@ -192,6 +194,34 @@ async def test_viewport_error_without_scroll_none_has_no_hint(mock_state, mock_s
 
 
 @pytest.mark.asyncio
+async def test_a_link_records_its_own_page_when_the_default_tab_moved_meanwhile(mock_state, mock_session):
+    mock_state.sessions = {"default": mock_session}
+    clicked = mock_session.page
+    elsewhere = MagicMock(url="https://other.example/", title=AsyncMock(return_value=""))
+    locator = _action_locator(mock_session, href="https://example.com/next")
+
+    def click(**_):
+        clicked.url = "https://example.com/next"
+        mock_session.page = elsewhere
+
+    locator.click.side_effect = click
+    await _run_action(mock_state, "click", ["e1"], {})
+    mock_session.push_history.assert_called_once_with("https://example.com/next")
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("followed", "url"), [(True, "https://example.com/tab"), (False, "https://example.com")])
+async def test_a_links_new_tab_enters_the_history_of_the_tab_that_moved_to_it(mock_state, mock_session, followed, url):
+    mock_state.sessions = {"default": mock_session}
+    _action_locator(mock_session, href="https://example.com/tab")
+    opened = MagicMock(url="https://example.com/tab")
+    link = MagicMock(followed=followed, run=AsyncMock(return_value=opened))
+    with patch("patchright_cli.daemon.LinkClick", return_value=link):
+        await _run_action(mock_state, "click", ["e1"], {})
+    mock_session.push_history.assert_called_once_with(url)
+
+
+@pytest.mark.asyncio
 async def test_other_scroll_none_failures_have_no_hint(mock_state, mock_session):
     mock_state.sessions = {"default": mock_session}
     locator = _action_locator(mock_session)
@@ -199,26 +229,6 @@ async def test_other_scroll_none_failures_have_no_hint(mock_state, mock_session)
     response = await _run_action(mock_state, "hover", ["e1"], {"scroll": "none"})
     assert response["success"] is False
     assert "drop --scroll=none" not in response["output"]
-
-
-@pytest.mark.asyncio
-async def test_click_link_with_scroll_none_checks_reachability_first(mock_state, mock_session):
-    mock_state.sessions = {"default": mock_session}
-    locator = _action_locator(mock_session, href="https://example.com/next")
-    response = await _run_action(mock_state, "click", ["e1"], {"scroll": "none"})
-    assert response["success"] is True, response
-    locator.click.assert_awaited_once_with(trial=True, scroll="none")
-    mock_session.page.goto.assert_awaited()
-
-
-@pytest.mark.asyncio
-async def test_click_link_unreachable_without_scrolling_does_not_navigate(mock_state, mock_session):
-    mock_state.sessions = {"default": mock_session}
-    locator = _action_locator(mock_session, href="https://example.com/next")
-    locator.click.side_effect = Exception("Timeout 30000ms exceeded.")
-    response = await _run_action(mock_state, "click", ["e1"], {"scroll": "none"})
-    assert response["success"] is False
-    mock_session.page.goto.assert_not_awaited()
 
 
 @pytest.mark.asyncio
@@ -1672,6 +1682,32 @@ async def test_new_pages_and_named_tabs_are_clean_until_console_then_captured_be
     await reopened.setup_listeners()
     assert not reopened._console_capture_enabled
     assert reopened._console_sessions == {}
+
+
+@pytest.mark.asyncio
+async def test_a_late_link_tab_that_closed_costs_only_the_next_new_page_a_look():
+    page, _ = _console_page()
+    session = Session("default", page.context, [page])
+    session.link_clicks.late = {"closed", "still loading"}
+
+    def new_page(target_id):
+        popup, cdp = _console_page()
+        page.context.new_cdp_session = AsyncMock(return_value=cdp)
+        cdp.send.side_effect = lambda method: {
+            "Target.getTargetInfo": {"targetInfo": {"targetId": target_id}},
+            "Target.getTargets": {"targetInfos": [{"targetId": target_id}, *still_loading]},
+        }[method]
+        return popup
+
+    still_loading = [{"targetId": "still loading"}]
+    await session._on_new_page(new_page("other"))
+    assert session.link_clicks.late == {"still loading"}
+
+    still_loading = []
+    late = new_page("still loading")
+    await session._on_new_page(late)
+    assert session.page is not late
+    assert not session.link_clicks.expects_tabs
 
 
 @pytest.mark.asyncio

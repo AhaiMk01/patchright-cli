@@ -1,5 +1,6 @@
 """End-to-end tests exercising real daemon + browser."""
 
+import contextlib
 import json
 import os
 import re
@@ -993,3 +994,310 @@ def test_open_and_click_save_a_downloaded_file(daemon, http_origin):
             Path(path[1]).unlink()
     finally:
         _cmd(daemon, "close", options=session)
+
+
+LINKS_PAGE = """<title>links</title>
+<a href="/plain" onclick="event.preventDefault(); document.title='handled'">handled</a><br>
+<a href="/plain" target="_blank" onclick="event.preventDefault(); document.title='kept'">kept</a><br>
+<a href="#" onclick="document.title='menu'">menu</a><br>
+<a href="javascript:void(document.title='script')">script</a><br>
+<a href="/plain" oncontextmenu="document.title='context'">context</a><br>
+<a href="/slow">slow</a><br>
+<a href="/blank" target="_blank">blank</a><br>
+<a href="/plain">plain</a><br>
+<a href="/file" target="_blank">file</a><br>
+<a href="/quick" target="_blank">quick</a><br>
+<a href="/blank" target="report">report</a><br>
+<a href="/plain" onclick="event.preventDefault(); window.open('/blank')">opener</a><br>
+<a href="/plain" onauxclick="event.preventDefault()">middle</a><br>
+<a href="/hang" onclick="setTimeout(() => { document.querySelector('iframe').src = '/other' }, 100)">hang</a><br>
+<a href="#" onclick="document.querySelector('iframe').src = '/slow'; setTimeout(() => window.open('/quick'), 300)">delayed</a><br>
+<a href="/204">nothing</a><br>
+<a href="/plain" onclick="event.preventDefault(); setTimeout(() => window.open('/quick'), 500)">later</a><br>
+<a href="file:///secret">secret</a><br>
+<a href="/blank" target="_blank"><span id="host"></span></a>
+<script>host.attachShadow({mode: "open"}).innerHTML = "<button>shadow</button>"</script>
+<svg width="99" height="20"><a xlink:href="/blank" target="_blank"><text y="15">vector</text></a></svg>
+<button onclick="history.pushState(0, '', '/state')">push</button>
+<iframe src="/frame"></iframe>
+"""
+
+
+class Requests(list):
+    """The paths a test site was asked for."""
+
+    def wait_for(self, path, timeout=5):
+        deadline = time.monotonic() + timeout
+        while path not in self and time.monotonic() < deadline:
+            time.sleep(0.02)
+        return path in self
+
+
+@pytest.fixture(scope="module")
+def _links_requests():
+    return Requests()
+
+
+@pytest.fixture
+def links_requests(_links_requests):
+    _links_requests.clear()
+    return _links_requests
+
+
+@pytest.fixture(scope="module")
+def links_site(_links_requests):
+    """A page of links. `/slow` and `/blank` answer after a second, `/slow` loads an image as slow, `/hang` takes 8."""
+
+    class Handler(SimpleHTTPRequestHandler):
+        def do_GET(self):
+            _links_requests.append(self.path)
+            if self.path in ("/slow", "/blank", "/image"):
+                time.sleep(1)
+            if self.path == "/hang":
+                time.sleep(8)
+            body = {
+                "/": LINKS_PAGE,
+                "/frame": '<a href="/slow">framed</a>',
+                "/slow": "<title>slow</title><img src='/image'>",
+                "/file": "a,b",
+            }.get(self.path, f"<title>{self.path[1:]}</title><p>{self.headers.get('Referer')}</p>")
+            self.send_response(204 if self.path == "/204" else 200)
+            self.send_header("Content-Type", "text/html")
+            if self.path == "/file":
+                self.send_header("Content-Disposition", "attachment; filename=links.csv")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            with contextlib.suppress(OSError):  # the browser gave up on /hang
+                self.wfile.write(body.encode())
+
+        def log_message(self, *args):
+            pass
+
+    server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    yield f"http://127.0.0.1:{server.server_address[1]}"
+    server.shutdown()
+
+
+class TestLinkClicks:
+    @pytest.fixture(autouse=True)
+    def _session(self, daemon, links_site):
+        self.port, self.site = daemon, links_site
+        self.options = {"session": "links"}
+        opened = self.run("open", links_site, profile=f"e2e-links-{daemon}")
+        assert opened["success"] is True, opened
+        yield
+        self.run("close")
+
+    def run(self, command, *args, **options):
+        return _cmd(self.port, command, args=list(args), options={**self.options, **options})
+
+    def try_click(self, name, *args, **options):
+        tab = {"tab": options["tab"]} if "tab" in options else {}
+        found = self.run("find", role="link", name=name, exact=True, **tab)
+        assert found.get("data"), found
+        return self.run("click", found["data"][0]["ref"], *args, **options)
+
+    def click(self, name, *args, **options):
+        reply = self.try_click(name, *args, **options)
+        assert reply["success"] is True, reply
+        return reply["output"]
+
+    def title(self, **options):
+        return self.run("title", **options)["output"]
+
+    def tabs(self):
+        return [tab["url"].removeprefix(self.site) for tab in self.run("tab-list")["data"]]
+
+    @pytest.mark.parametrize("name", ["handled", "kept", "menu", "script"])
+    def test_the_page_handles_its_own_link(self, name):
+        started = time.monotonic()
+        self.click(name)
+        assert time.monotonic() - started < 3
+        assert self.title() == name
+        assert len(self.tabs()) == 1
+
+    def test_a_right_click_opens_no_page(self):
+        self.click("context", "right")
+        assert self.title() == "context"
+
+    def test_the_reply_comes_after_the_next_page_loaded(self):
+        output = self.click("slow")
+        assert f"Page URL: {self.site}/slow" in output
+        assert json.loads(self.run("eval", "document.readyState")["output"]) == "complete"
+
+    def test_the_site_sees_a_followed_link(self):
+        self.click("plain")
+        assert json.loads(self.run("eval", "document.querySelector('p').textContent")["output"]) == f"{self.site}/"
+
+    def test_go_back_returns_from_a_link(self):
+        self.click("plain")
+        self.run("go-back")
+        assert self.title() == "links"
+
+    @pytest.mark.parametrize(("name", "options"), [("blank", {}), ("plain", {"modifiers": "ControlOrMeta"})])
+    def test_a_new_tab_becomes_the_default_callers_tab(self, name, options):
+        output = self.click(name, **options)
+        assert f"- [1] {self.site}/{name}" in output
+        assert "tab-select 0" in output
+        assert self.title() == name
+        assert self.tabs() == ["/", f"/{name}"]
+
+    def test_a_new_tab_leaves_a_named_tab_and_the_default_tab_where_they_are(self):
+        self.run("eval", "document.title = 'mine'")
+        self.run("open", self.site, tab="inbox")
+        output = self.click("blank", tab="inbox")
+        assert f"- [2] {self.site}/blank" in output
+        assert self.title() == "mine"
+        assert self.title(tab="inbox") == "links"
+
+    @pytest.mark.parametrize(("name", "options"), [("blank", {}), ("slow", {"modifiers": "ControlOrMeta"})])
+    def test_the_reply_names_the_links_tab_when_another_caller_opens_one_meanwhile(self, name, options):
+        other = threading.Timer(0.5, self.run, ["open", f"{self.site}/other"], {"tab": "other"})
+        other.start()
+        output = self.click(name, **options)
+        other.join()
+        assert re.search(rf"^- \[\d\] {self.site}/{name}$", output, re.M), output
+
+    def test_the_default_tab_follows_its_link_while_a_named_tab_waits_for_one(self):
+        self.run("open", self.site, tab="inbox")
+        ref = self.run("find", role="link", name="blank", exact=True, tab="inbox")["data"][0]["ref"]
+        named = threading.Thread(target=self.run, args=("click", ref), kwargs={"tab": "inbox"})
+        named.start()
+        time.sleep(0.4)
+        self.click("quick")
+        assert named.is_alive()
+        named.join()
+        assert self.title() == "quick"
+        assert self.title(tab="inbox") == "links"
+
+    def ref_in_snapshot(self, name):
+        """The ref of a link, also of one in the iframe, where `find` does not look."""
+        page = Path(self.run("snapshot")["snapshot_path"]).read_text(encoding="utf-8")
+        return re.search(rf'link "{name}" \[ref=(\w+)\]', page)[1]
+
+    @contextlib.contextmanager
+    def clicking(self, name, **options):
+        """Click a link on another thread. Yields the dict that holds the reply once this block ends."""
+        reply = {}
+        ref = self.ref_in_snapshot(name)
+        worker = threading.Thread(target=lambda: reply.update(self.run("click", ref, **options)))
+        worker.start()
+        try:
+            yield reply
+        finally:
+            worker.join()
+
+    def test_two_callers_on_one_page_each_get_their_own_links_tab(self, links_requests):
+        with self.clicking("blank") as slow:
+            assert links_requests.wait_for("/blank")
+            quick = self.click("quick")
+        assert re.search(rf"^- \[\d\] {self.site}/quick$", quick, re.M), quick
+        assert re.search(rf"^- \[\d\] {self.site}/blank$", slow["output"], re.M), slow
+
+    def test_a_tab_that_opens_after_its_click_returned_is_in_no_other_reply(self, links_requests):
+        with self.clicking("framed") as waiting:
+            assert links_requests.wait_for("/slow")
+            self.click("later")
+        assert "/quick" in self.tabs()
+        assert waiting["success"] is True, waiting
+        assert "### New tab" not in waiting["output"]
+
+    @pytest.mark.parametrize("options", [{}, {"modifiers": "ControlOrMeta"}])
+    def test_a_covered_link_holds_up_no_other_link(self, options):
+        cover = """(() => {
+          const link = [...document.links].find(a => a.textContent === 'plain').getBoundingClientRect();
+          const cover = document.body.appendChild(document.createElement('div'));
+          cover.id = 'cover';
+          cover.style = `position:absolute;left:0;width:200px;top:${link.top + scrollY}px;height:${link.height}px`;
+        })()"""
+        reply = self.run("eval", cover)
+        assert reply["success"] is True, reply
+        with self.clicking("plain", modifiers="ControlOrMeta") as covered:
+            time.sleep(0.5)
+            started = time.monotonic()
+            self.click("handled", **options)
+            took = time.monotonic() - started
+            self.run("eval", "document.querySelector('#cover').remove()")
+        assert took < 1.8
+        assert f"- [1] {self.site}/plain" in covered["output"]
+
+    def test_a_link_on_a_page_behind_another_tab_works(self):
+        self.run("open", f"{self.site}/other", tab="front")
+        assert f"Page URL: {self.site}/plain" in self.click("plain")
+
+    def test_the_reply_names_a_tab_that_opens_while_the_click_still_waits(self):
+        assert f"- [1] {self.site}/quick" in self.click("delayed")
+
+    def test_a_named_tabs_late_link_leaves_the_default_tab_alone(self):
+        self.run("eval", "document.title = 'mine'")
+        self.run("open", self.site, tab="inbox")
+        reply = self.try_click("blank", tab="inbox", **{"timeout-navigation": 200})
+        assert reply["success"] is False
+        deadline = time.monotonic() + 5
+        while "/blank" not in self.tabs() and time.monotonic() < deadline:
+            time.sleep(0.1)
+        assert "/blank" in self.tabs()
+        assert self.title() == "mine"
+        assert self.title(tab="inbox") == "links"
+
+    @pytest.mark.parametrize("name", ["shadow", "vector"])
+    def test_a_link_around_a_shadow_root_or_in_a_drawing_is_a_link(self, name):
+        page = Path(self.run("snapshot")["snapshot_path"]).read_text(encoding="utf-8")
+        ref = re.search(rf"{name}.*\[ref=(\w+)\]|\[ref=(\w+)\].*{name}", page)
+        assert ref, page
+        ref = ref[1] or ref[2]
+        assert f"- [1] {self.site}/blank" in self.run("click", ref)["output"]
+
+    def test_a_click_beside_the_links_adds_no_history(self):
+        ref = self.run("find", role="button", name="push", exact=True)["data"][0]["ref"]
+        assert "/state" in self.run("click", ref)["output"]
+        self.click("plain")
+        self.run("go-back")
+        assert self.tabs() == ["/"]
+
+    def test_the_reply_comes_after_a_frames_next_page_loaded(self):
+        reply = self.run("click", self.ref_in_snapshot("framed"))
+        assert reply["success"] is True, reply
+        frame = "(d => [d.title, d.readyState])(document.querySelector('iframe').contentDocument)"
+        assert json.loads(self.run("eval", frame)["output"]) == ["slow", "complete"]
+
+    @pytest.mark.parametrize("name", ["report", "opener"])
+    def test_the_reply_names_a_tab_opened_by_name_or_by_a_script(self, name):
+        output = self.click(name)
+        assert f"- [1] {self.site}/blank" in output
+        assert self.title() == "blank"
+
+    @pytest.mark.parametrize(("name", "button"), [("middle", "middle"), ("nothing", "left")])
+    def test_a_click_that_leads_nowhere_returns_at_once(self, name, button):
+        started = time.monotonic()
+        self.click(name, button)
+        assert time.monotonic() - started < 3
+        assert self.tabs() == ["/"]
+
+    def test_staying_on_a_page_that_asks_returns_at_once(self):
+        self.run("eval", "void addEventListener('beforeunload', e => e.preventDefault())")
+        started = time.monotonic()
+        self.click("plain")
+        assert time.monotonic() - started < 3
+        assert self.title() == "links"
+
+    def test_the_navigation_timeout_covers_a_server_that_never_answers(self, links_requests):
+        # The link also sends a frame to a page that answers, which is no answer to the click.
+        started = time.monotonic()
+        reply = self.try_click("hang", **{"timeout-navigation": 1500})
+        assert time.monotonic() - started < 4
+        assert "/other" in links_requests
+        assert reply["success"] is False
+        assert "--timeout-navigation" in reply["output"]
+
+    def test_a_refused_click_leaves_no_listener_on_the_page(self):
+        self.run("eval", "window.added = 0, window.addEventListener = () => { window.added++ }, 0")
+        assert self.try_click("secret", **{"web-only": True})["success"] is False
+        assert self.run("eval", "window.added")["output"] == "0"
+
+    def test_a_link_to_a_file_in_a_new_tab_saves_it(self):
+        started = time.monotonic()
+        path = re.search(r"^- Saved to (.+links.*\.csv)$", self.click("file"), re.M)
+        assert time.monotonic() - started < 5
+        Path(path[1]).unlink()

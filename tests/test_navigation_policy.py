@@ -6,7 +6,7 @@ import pytest
 
 from patchright_cli import daemon
 from patchright_cli.daemon import NetworkGuard, Session, handle_command
-from tests.ref_helpers import use_refs
+from tests.ref_helpers import use_link, use_refs
 
 
 def _page(url="http://example.test/"):
@@ -94,11 +94,17 @@ async def test_history_replay_navigates_when_allowed():
     assert [c.args[0] for c in page.goto.await_args_list] == ["http://a.test/", "http://b.test/"]
 
 
+def _link(page, href):
+    elem = MagicMock(click=AsyncMock())
+    use_link(page, elem, href)
+    return elem
+
+
 async def _click_link(href, guard, options=None):
     page = _page()
     session = _session(guard, page)
     session.network_guard = guard
-    elem = MagicMock(evaluate=AsyncMock(return_value=href), click=AsyncMock())
+    elem = _link(page, href)
     use_refs(session, elem)
     state = daemon.DaemonState()
     state.sessions["s"] = session
@@ -120,15 +126,20 @@ async def test_click_does_not_follow_a_file_link_in_a_web_only_session():
 
 
 async def test_click_checks_the_link_against_the_network_guard():
-    response, page, _ = await _click_link("http://169.254.169.254/", NetworkGuard("link-local"))
+    response, page, elem = await _click_link("http://169.254.169.254/", NetworkGuard("link-local"))
     assert response["success"] is False
     page.goto.assert_not_awaited()
+    elem.click.assert_not_awaited()
 
 
-async def test_click_follows_a_file_link_without_the_option():
-    response, page, _ = await _click_link("file:///tmp/page.html", None)
+@pytest.mark.parametrize(
+    ("href", "guard"),
+    [("file:///tmp/page.html", None), ("javascript:void(0)", NetworkGuard("none", web_only=True))],
+)
+async def test_click_clicks_a_link_the_guard_allows(href, guard):
+    response, _, elem = await _click_link(href, guard)
     assert response["success"] is True
-    page.goto.assert_awaited_once_with("file:///tmp/page.html")
+    elem.click.assert_awaited_once()
 
 
 async def test_frames_landing_off_the_web_go_blank():
@@ -317,7 +328,7 @@ async def test_plain_cli_history_still_replays_file_entries(command, url):
 async def test_plain_cli_click_after_a_web_only_request_still_follows_file_links():
     page = _page()
     session = _session(None, page)
-    elem = MagicMock(evaluate=AsyncMock(return_value="file:///tmp/page.html"), click=AsyncMock())
+    elem = _link(page, "file:///tmp/page.html")
     use_refs(session, elem)
     state = daemon.DaemonState()
     state.sessions["s"] = session
@@ -331,7 +342,7 @@ async def test_plain_cli_click_after_a_web_only_request_still_follows_file_links
         followed = await handle_command(state, {"command": "click", "args": ["e1"], "options": {"session": "s"}})
     assert refused["success"] is False
     assert followed["success"] is True
-    page.goto.assert_awaited_once_with("file:///tmp/page.html")
+    elem.click.assert_awaited_once()
 
 
 @pytest.mark.parametrize("command", ["goto", "tab-new"])

@@ -9,6 +9,7 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import contextvars
+import functools
 import hmac
 import ipaddress
 import itertools
@@ -31,6 +32,7 @@ from urllib.parse import unquote, urlparse
 from patchright_cli import daemon_pid, protocol, snapshot_text, values
 from patchright_cli.background import browser_context_id, launch_background, new_background_page
 from patchright_cli.debugger import SessionDebugger
+from patchright_cli.link_click import LinkClick, LinkClicks, target_id
 from patchright_cli.protocol import DEFAULT_PICK_WAIT, DEFAULT_PORT, read_daemon_token, token_path
 from patchright_cli.snapshot import EMPTY_SNAPSHOT, ai_snapshot, is_target_closed, probe_ref, save_snapshot
 from patchright_cli.snapshot_text import SnapshotIndex, has_ref, normalize_ref, render_hits
@@ -163,6 +165,7 @@ class Session:
         # context's page event like any other; they must not become the
         # default tab's page.
         self._opening_named = 0
+        self.link_clicks = LinkClicks()
         # A renderer crash leaves page.is_closed() False, so crashes are remembered here.
         self._crashed: weakref.WeakSet = weakref.WeakSet()
         self.tabs: dict[str, Tab] = {DEFAULT_TAB: Tab(DEFAULT_TAB)}
@@ -261,6 +264,28 @@ class Session:
         self._watch_page(page)
         if self._is_dead(page):
             return
+        link, named = await self._link_that_opened(page)
+        try:
+            await self._take_in_page(page, link, named)
+        finally:
+            if link is not None:
+                link.tab_ready(page)
+
+    async def _link_that_opened(self, page) -> tuple[LinkClick | None, bool | None]:
+        """See LinkClicks.take_tab."""
+        if self.link_clicks.expects_tabs:
+            with contextlib.suppress(Exception):
+                cdp = await self.context.new_cdp_session(page)
+                try:
+                    link, named = self.link_clicks.take_tab(await target_id(cdp))
+                    with contextlib.suppress(Exception):
+                        await self.link_clicks.forget_closed(cdp)
+                    return link, named
+                finally:
+                    await cdp.detach()
+        return None, None
+
+    async def _take_in_page(self, page, link: LinkClick | None, named: bool | None) -> None:
         if self.uses_host_context and page not in self.own_pages:
             try:
                 opener = await page.opener()
@@ -278,10 +303,14 @@ class Session:
             # page is gone, a new page came from some other tab. Taking either
             # would put the default caller on someone else's tab.
             # A tab the Host opened is not the default caller's either.
-            if self._current_gone or self._opening_named or self._is_host_page(page):
+            if named is None:
+                named = self._opening_named > 0
+            if self._current_gone or named or self._is_host_page(page):
                 self.pages.append(page)
             else:
                 self.select_page(page)
+                if link is not None:
+                    link.followed = True
         # Emulate before the listener setup awaits, so a popup's own scripts
         # see the session's media features as early as possible.
         await self.apply_emulation(page)
@@ -2135,29 +2164,62 @@ def _error_reply(cmd: str, args: list, options: dict, exc: Exception, *extra: st
     return reply
 
 
+_LINK_HREF_JS = """el => {
+  // Up through shadow roots, as the click event travels.
+  const XLINK = 'http://www.w3.org/1999/xlink';
+  let link = el;
+  while (link && !(/^(a|area)$/.test(link.localName) && (link.hasAttribute('href') || link.hasAttributeNS(XLINK, 'href'))))
+    link = link.assignedSlot || link.parentNode || link.host;
+  if (!link) return null;
+  return typeof link.href === 'string' ? link.href : new URL(link.href.baseVal, link.baseURI).href;
+}"""
+
+
+def _new_tab_lines(session: Session, opener, opened) -> list[str]:
+    if opened not in session.pages:
+        return []
+    lines = ["### New tab", f"- [{session.pages.index(opened)}] {opened.url}"]
+    if session.page is opened and opener in session.pages:
+        lines.append(f"- You are now on it; run `tab-select {session.pages.index(opener)}` to go back")
+    else:
+        lines.append("- This tab stays on its page; run `goto <url>` to open the link here")
+    return lines
+
+
 @register("click")
 async def cmd_click(session: Session, page, args: list, options: dict, cwd: str | None, state: DaemonState) -> dict:
     scroll = _scroll_option(options)
     elem = await _resolve_ref(session, page, args[0])
     button = args[1] if len(args) > 1 else "left"
-    modifiers = options.get("modifiers", "").split(",") if options.get("modifiers") else []
+    modifiers = [m.strip() for m in (options.get("modifiers") or "").split(",") if m.strip()]
+    click = functools.partial(elem.click, button=button, modifiers=modifiers or None, scroll=scroll)
 
-    # Walk up DOM to find <a> ancestor; if found, navigate directly.
-    link_href = await elem.evaluate(
-        "el => { while (el) { if (el.tagName === 'A') return el.href; el = el.parentElement; } return null; }"
-    )
-    if link_href:
-        # The link is followed without a click, so with --scroll=none check reachability with a trial click first.
-        if scroll == "none":
-            await elem.click(trial=True, scroll="none")
-        await session.goto(page, link_href, _web_only(options))
-        session.push_history(page.url)
+    opened = None
+    href = await elem.evaluate(_LINK_HREF_JS)
+    if href is None or button == "right":
+        await click()
     else:
-        clicked = elem.click(
-            button=button, modifiers=[m.strip() for m in modifiers if m.strip()] or None, scroll=scroll
-        )
-        await clicked
-    return await _page_info(session, cwd)
+        if _url_scheme(href) != "javascript":
+            await session.check_navigation(href, _web_only(options))
+        frame = await (await elem.element_handle()).owner_frame()
+        # As in Playwright, 0 is no limit.
+        timeout = float(options.get("timeout-navigation", 30_000)) / 1000 or None
+        named = session.active_tab.name != DEFAULT_TAB
+        new_tab = bool(modifiers) or button == "middle"
+        link = LinkClick(page, session.link_clicks, named=named, new_tab=new_tab)
+        try:
+            # Playwright's own wait ignores the navigation timeout and never ends when the server sends no page.
+            opened = await link.run(frame, functools.partial(click, no_wait_after=True), timeout)
+        except TimeoutError:
+            raise ValueError(
+                f"clicked {args[0]}, but {href} sent no page within {timeout:g}s\n"
+                "help: run `snapshot` to see where the page is, or raise --timeout-navigation=<ms>"
+            ) from None
+        session.push_history((opened if link.followed else page).url)
+    reply = await _page_info(session, cwd)
+    if opened is not None:
+        reply["output"] = "\n".join([reply["output"], *_new_tab_lines(session, page, opened)])
+    return reply
 
 
 @register("dblclick")

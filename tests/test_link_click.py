@@ -1,0 +1,249 @@
+"""How LinkClick reads Chrome's events. tests/test_e2e.py::TestLinkClicks checks the same against a real Chrome."""
+
+import asyncio
+from unittest.mock import AsyncMock, MagicMock
+
+import pytest
+
+from patchright_cli import link_click
+from patchright_cli.link_click import LinkClick, LinkClicks
+from tests.ref_helpers import use_link
+
+MAIN = "main-frame"
+
+
+class Click:
+    """A click on a link in the main frame. `emit` sends Chrome's events."""
+
+    def __init__(self, clicks=None, page=None, **options):
+        self.clicks = clicks or LinkClicks()
+        self.page = page or MagicMock()
+        self.cdp = use_link(self.page, MagicMock(), "http://a.test/")
+        self.link = LinkClick(self.page, self.clicks, **{"named": False, "new_tab": True, **options})
+        self.emit = self.cdp.emit
+
+    def run(self, click=None, timeout=5):
+        # Clicks on one page each get their own CDP session.
+        self.page.context.new_cdp_session = AsyncMock(return_value=self.cdp)
+        return self.link.run(MagicMock(parent_frame=None), click or AsyncMock(), timeout)
+
+    async def settle(self):
+        for _ in range(10):
+            await asyncio.sleep(0)
+
+    def goes(self, disposition):
+        self.emit("Page.frameRequestedNavigation", frameId=MAIN, disposition=disposition)
+
+    def target(self, target_id, url="", **info):
+        self.emit("Target.targetCreated", targetInfo={"targetId": target_id, "type": "page", "url": url, **info})
+
+
+@pytest.fixture
+def click():
+    return Click()
+
+
+async def start(click, disposition, timeout=5, settles=True):
+    """Run the click, with Chrome announcing `disposition` while the mouse button goes down."""
+    if not settles:
+        click.cdp.send.side_effect = never_evaluates
+    task = asyncio.create_task(click.run(AsyncMock(side_effect=lambda: click.goes(disposition)), timeout))
+    await click.settle()
+    assert not task.done()
+    return task
+
+
+async def never_evaluates(method, *_):
+    if method == "Runtime.evaluate":
+        await asyncio.Event().wait()
+    return {"targetInfo": {"targetId": "opener"}}
+
+
+async def test_a_click_the_page_cancelled_ends_at_once(click):
+    assert await click.run() is None
+
+
+async def test_the_old_pages_end_of_loading_does_not_end_the_wait(click):
+    task = await start(click, "currentTab")
+    click.emit("Page.frameStoppedLoading", frameId=MAIN)
+    await click.settle()
+    assert not task.done()
+    click.emit("Page.frameStartedLoading", frameId=MAIN)
+    click.emit("Page.frameStoppedLoading", frameId=MAIN)
+    assert await task is None
+
+
+async def test_another_frames_loading_does_not_end_the_wait(click):
+    task = await start(click, "currentTab")
+    click.emit("Page.frameStartedLoading", frameId="ad")
+    click.emit("Page.frameStoppedLoading", frameId="ad")
+    await click.settle()
+    assert not task.done()
+    task.cancel()
+
+
+async def test_staying_on_a_page_that_asks_ends_the_wait(click):
+    task = await start(click, "currentTab")
+    click.emit("Page.javascriptDialogClosed", result=False)
+    assert await task is None
+
+
+async def test_a_tab_someone_else_opens_is_not_the_links(click):
+    task = await start(click, "newTab")
+    click.target("daemons", url="about:blank")
+    click.target("popup", openerId="another page")
+    click.target("links")
+    assert click.clicks.tabs == {"links": click.link}
+    page = MagicMock(wait_for_load_state=AsyncMock())
+    click.link.tab_ready(page)
+    assert await task is page
+
+
+async def test_modifier_clicks_get_their_tabs_one_after_the_other():
+    clicks = LinkClicks()
+    first, second = Click(clicks), Click(clicks)
+    tasks = [await start(first, "newTab"), await start(second, "newTab")]
+    for tab in ("one", "two"):
+        for click in (first, second):
+            click.target(tab)
+        await first.settle()
+    assert clicks.tabs == {"one": first.link, "two": second.link}
+    for task in tasks:
+        task.cancel()
+
+
+async def test_a_waiting_click_does_not_hear_the_one_before_it():
+    clicks, page = LinkClicks(), MagicMock()
+    first, second = Click(clicks, page), Click(clicks, page)
+    held = await start(first, "currentTab", settles=False)
+    waiting = asyncio.create_task(second.run())
+    await second.settle()
+    second.goes("newTab")
+    second.goes("currentTab")
+    held.cancel()
+    assert await asyncio.wait_for(waiting, 1) is None
+
+
+async def test_a_click_that_never_ends_holds_up_the_next_one_only_for_a_while(monkeypatch):
+    monkeypatch.setattr(link_click, "TURN_SECONDS", 0.05)
+    clicks, page = LinkClicks(), MagicMock()
+    forever = asyncio.Event()
+    first, second = Click(clicks, page), Click(clicks, page)
+    held = asyncio.create_task(first.run(forever.wait))
+    await first.settle()
+    assert await asyncio.wait_for(second.run(), 1) is None
+    held.cancel()
+
+
+async def test_a_click_that_had_to_wait_still_gets_its_tab(monkeypatch):
+    monkeypatch.setattr(link_click, "TURN_SECONDS", 0.05)
+    clicks, page = LinkClicks(), MagicMock()
+    uncovered = asyncio.Event()
+    first, second = Click(clicks, page), Click(clicks, page)
+    waiting = asyncio.create_task(first.run(uncovered.wait))
+    await first.settle()
+    await second.run()
+    first.goes("newTab")
+    first.target("links")
+    uncovered.set()
+    await first.settle()
+    assert clicks.tabs == {"links": first.link}
+    waiting.cancel()
+
+
+async def test_a_click_that_had_to_wait_is_then_the_last_one(monkeypatch):
+    monkeypatch.setattr(link_click, "TURN_SECONDS", 0.05)
+    clicks, page = LinkClicks(), MagicMock()
+    uncovered = asyncio.Event()
+    first, second = Click(clicks, page), Click(clicks, page)
+    waiting = asyncio.create_task(first.run(uncovered.wait))
+    await first.settle()
+    await second.run()
+    first.goes("currentTab")
+    uncovered.set()
+    await first.settle()
+    first.target("scripts", openerId="opener")
+    assert clicks.tabs == {"scripts": first.link}
+    waiting.cancel()
+
+
+async def test_two_turns_held_by_one_click_cost_the_next_one_no_more_than_one(monkeypatch):
+    monkeypatch.setattr(link_click, "TURN_SECONDS", 0.3)
+    clicks, page = LinkClicks(), MagicMock()
+    first, second = Click(clicks, page), Click(clicks, page)
+    held = asyncio.create_task(first.run(asyncio.Event().wait))
+    await first.settle()
+    assert await asyncio.wait_for(second.run(), 0.5) is None
+    held.cancel()
+
+
+async def test_a_popup_after_the_later_click_ended_is_not_the_earlier_ones():
+    clicks, page = LinkClicks(), MagicMock()
+    first, second = Click(clicks, page), Click(clicks, page)
+    waiting = await start(first, "currentTab")
+    await second.run()
+    first.target("seconds", openerId="opener")
+    assert clicks.tabs == {}
+    waiting.cancel()
+
+
+async def test_a_tab_that_closes_before_its_page_arrives_ends_the_wait(click):
+    task = await start(click, "newTab")
+    click.target("links")
+    click.emit("Target.targetDestroyed", targetId="links")
+    assert await task is None
+    assert click.clicks.tabs == {}
+
+
+@pytest.mark.parametrize("disposition", ["currentTab", "newTab"])
+async def test_no_answer_in_time_is_an_error(click, disposition):
+    with pytest.raises(TimeoutError):
+        await click.run(AsyncMock(side_effect=lambda: click.goes(disposition)), 0.01)
+    click.page.remove_listener.assert_called()
+
+
+async def test_a_page_that_answered_but_still_loads_is_no_error(click):
+    def leave():
+        click.goes("currentTab")
+        click.emit("Page.frameNavigated", frame={"id": MAIN})
+
+    assert await click.run(AsyncMock(side_effect=leave), 0.01) is None
+
+
+async def test_another_frames_page_is_no_answer(click):
+    def leave():
+        click.goes("currentTab")
+        click.emit("Page.frameNavigated", frame={"id": "ad"})
+
+    with pytest.raises(TimeoutError):
+        await click.run(AsyncMock(side_effect=leave), 0.01)
+
+
+async def test_a_popup_belongs_to_the_last_click_on_its_page():
+    clicks, page = LinkClicks(), MagicMock()
+    first, second = Click(clicks, page), Click(clicks, page)
+    tasks = [await start(first, "currentTab")]
+    first.target("early", openerId="opener")
+    tasks.append(await start(second, "currentTab"))
+    for click in (first, second):
+        click.target("later", openerId="opener")
+    assert clicks.tabs == {"early": first.link, "later": second.link}
+    for task in tasks:
+        task.cancel()
+
+
+@pytest.mark.parametrize(("named", "late"), [(True, {"links"}), (False, set())])
+@pytest.mark.parametrize("ends", ["timeout", "cancel", "download"])
+async def test_a_click_that_gives_up_on_a_tab_leaves_only_a_named_tabs_id(named, late, ends):
+    click = Click(named=named)
+    task = await start(click, "newTab", timeout=0.02 if ends == "timeout" else 5)
+    click.target("links")
+    if ends == "cancel":
+        task.cancel()
+    elif ends == "download":
+        click.link._on_download(MagicMock())
+    await asyncio.wait([task])
+    assert click.clicks.tabs == {}
+    assert click.clicks.late == late
+    assert click.clicks.take_tab("links") == (None, True if named else None)
+    assert not click.clicks.expects_tabs

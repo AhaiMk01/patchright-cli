@@ -1,0 +1,309 @@
+"""Click a link and wait for what the click started.
+
+Chrome says over CDP what a click does before any server answers: `frameRequestedNavigation` when a frame or
+a new tab goes somewhere, `targetCreated` when a tab opens, and nothing when the page cancelled the click.
+Its events do not name the click, so `LinkClicks` keeps track of whose they are.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import contextlib
+import weakref
+
+# How long a click waits in all for those before it. That one may have to wait itself: for its link to be uncovered,
+# in the debugger, or for a page that hangs.
+TURN_SECONDS = 1
+
+_detaching: set[asyncio.Future] = set()
+
+
+class _Turn:
+    """Lets clicks through one at a time. `owner` stays the last one let through until it ends."""
+
+    def __init__(self) -> None:
+        self.owner: LinkClick | None = None
+        self._free = asyncio.Event()
+        self._free.set()
+
+    async def take(self, click: LinkClick, deadline: float) -> None:
+        """Take the turn once it is free, or at `deadline` (event loop time) whoever has it."""
+        with contextlib.suppress(TimeoutError):
+            async with asyncio.timeout_at(deadline):
+                while not self._free.is_set():
+                    await self._free.wait()
+        self._free.clear()
+        self.owner = click
+
+    def pass_on(self, click: LinkClick) -> None:
+        if self.owner is click:
+            self._free.set()
+
+    def leave(self, click: LinkClick) -> None:
+        if self.owner is click:
+            self._free.set()
+            self.owner = None
+
+
+class LinkClicks:
+    """A Session's clicks on links, and the tabs they opened whose pages have not arrived yet."""
+
+    def __init__(self) -> None:
+        self._pages: weakref.WeakKeyDictionary[object, _Turn] = weakref.WeakKeyDictionary()
+        # For clicks with a modifier key or the middle button: their tabs do not even name the page.
+        self.new_tab_turn = _Turn()
+        # By CDP target id. `late` holds the tabs of named tabs whose click gave up on them.
+        self.tabs: dict[str, LinkClick] = {}
+        self.late: set[str] = set()
+
+    def turn_on(self, page) -> _Turn:
+        return self._pages.setdefault(page, _Turn())
+
+    @property
+    def expects_tabs(self) -> bool:
+        return bool(self.tabs or self.late)
+
+    def take_tab(self, target_id: str) -> tuple[LinkClick | None, bool | None]:
+        """The click that waits for this tab, and whether a named tab opened it. None when no link did."""
+        click = self.tabs.pop(target_id, None)
+        if click is not None:
+            return click, click.named
+        if target_id in self.late:
+            self.late.discard(target_id)
+            return None, True
+        return None, None
+
+    async def forget_closed(self, cdp) -> None:
+        """Drop the late tabs that closed before their page arrived. Nothing reports those."""
+        if late := set(self.late):
+            targets = (await cdp.send("Target.getTargets"))["targetInfos"]
+            self.late -= late - {target["targetId"] for target in targets}
+
+
+class LinkClick:
+    """One click on a link in `page`."""
+
+    def __init__(self, page, clicks: LinkClicks, *, named: bool, new_tab: bool = False) -> None:
+        self.page = page
+        # Whether a named tab clicked. The default tab does not follow such a click.
+        self.named = named
+        # The page of the tab it opened, and whether the default tab moved to it.
+        self.tab = None
+        self.followed = False
+        self._clicks = clicks
+        self._turn = clicks.turn_on(page)
+        self._turns = [self._turn, clicks.new_tab_turn] if new_tab else [self._turn]
+        self._started = False
+        self._page_target = self._root = ""
+        self._changed = asyncio.Event()
+        # Frames on their way to another page, and whether Chrome has started loading that page. Until then
+        # a "stopped loading" event is about the page before it.
+        self._frames: dict[str, bool] = {}
+        self._answered: set[str] = set()
+        # Whether Chrome has said where the click went. A frame that sets off later does so on its own.
+        self._settled = False
+        self._downloading = False
+        self._moved = None
+        self._swapped = []
+        self._tabs_requested = 0
+        self._tabs_opening: set[str] = set()
+        self._cdp: list = []
+
+    async def run(self, frame, click, timeout: float | None):
+        """Do `click` on a link in `frame` and return the page of the tab it opened, if any.
+
+        Raises TimeoutError when nothing answered within `timeout` seconds. A page that answered but still
+        loads by then is no failure.
+        """
+        listeners = [
+            ("framenavigated", self._on_moved),
+            ("download", self._on_download),
+            ("close", self._on_gone),
+            ("crash", self._on_gone),
+        ]
+        for event, handler in listeners:
+            self.page.on(event, handler)
+        try:
+            clicked = await self._watch(frame)
+            deadline = asyncio.get_running_loop().time() + TURN_SECONDS
+            for turn in self._turns:
+                await turn.take(self, deadline)
+            self._started = True
+            await click()
+            if self._turn.owner is None:  # others came and ended while it waited, so now it is the last one
+                self._turn.owner = self
+            try:
+                async with asyncio.timeout(timeout):
+                    await self._settle(clicked)
+                    for turn in self._turns:
+                        turn.pass_on(self)
+                    await self._until(lambda: not self._frames and not self._tab_expected())
+                    for loading in (*self._swapped, self.tab):
+                        if loading is not None:
+                            with contextlib.suppress(Exception):
+                                await loading.wait_for_load_state()
+            except TimeoutError:
+                if self._tab_expected() or self._frames.keys() - self._answered:
+                    raise
+            return self.tab
+        finally:
+            for turn in self._turns:
+                turn.leave(self)
+            for event, handler in listeners:
+                self.page.remove_listener(event, handler)
+            for target_id in self._tabs_opening:
+                if self._clicks.tabs.pop(target_id, None) is not None and self.named:
+                    self._clicks.late.add(target_id)
+            # Chrome answers a detach only once the page answers, so a silent server would hold the reply.
+            detaching = asyncio.gather(*(cdp.detach() for cdp in self._cdp), return_exceptions=True)
+            _detaching.add(detaching)
+            detaching.add_done_callback(_detaching.discard)
+
+    def tab_ready(self, page) -> None:
+        """The Session has taken in `page`, a tab this click opened."""
+        self.tab = self.tab or page
+        self._changed.set()
+
+    async def _settle(self, clicked) -> None:
+        """Wait until Chrome has said what the click started."""
+
+        def on_reply(reply) -> None:
+            if not reply.cancelled():
+                reply.exception()
+            self._changed.set()
+
+        # The page's events so far arrive before this reply. A page that is leaving replies only once the
+        # next one is there, but then nothing else can come of the click.
+        reply = asyncio.ensure_future(clicked.send("Runtime.evaluate", {"expression": "0"}))
+        reply.add_done_callback(on_reply)
+        await self._until(lambda: reply.done() or self._root in self._frames)
+        self._settled = True
+        await self._until(lambda: not self._tabs_requested)
+
+    async def _until(self, condition) -> None:
+        while not condition():
+            self._changed.clear()
+            await self._changed.wait()
+
+    def _owns_events(self) -> bool:
+        """Whether what the page starts now counts as this click's: no other click on it has started since.
+
+        Without an owner, a later click came and ended. What the page starts then is this click's only if it
+        had to wait, for example for its link to be uncovered.
+        """
+        return self._started and (self._turn.owner is self or (self._turn.owner is None and not self._settled))
+
+    def _tab_expected(self) -> bool:
+        return self.tab is None and not self._downloading and bool(self._tabs_requested or self._tabs_opening)
+
+    async def _watch(self, frame):
+        """Listen to the page, and to the frame's own process if it has one. Returns the link's CDP session."""
+        page_cdp = clicked = await self._session(self.page)
+        while frame.parent_frame is not None:
+            try:
+                clicked = await self._session(frame)
+                break
+            except Exception:  # it shares its parent's process
+                frame = frame.parent_frame
+        # A process's top frame has the id of its target.
+        self._page_target = await target_id(page_cdp)
+        self._root = await target_id(clicked)
+        # This reports the open tabs first, so listen only afterwards.
+        await page_cdp.send("Target.setDiscoverTargets", {"discover": True})
+        page_cdp.on("Target.targetCreated", self._on_target_created)
+        page_cdp.on("Target.targetDestroyed", self._on_target_destroyed)
+        return clicked
+
+    async def _session(self, target):
+        cdp = await self.page.context.new_cdp_session(target)
+        self._cdp.append(cdp)
+        cdp.on("Page.frameRequestedNavigation", self._on_requested)
+        cdp.on("Page.frameStartedLoading", self._on_started)
+        cdp.on("Page.frameNavigated", self._on_navigated)
+        cdp.on("Page.frameStoppedLoading", self._on_stopped)
+        cdp.on("Page.frameDetached", self._on_detached)
+        cdp.on("Page.javascriptDialogClosed", self._on_dialog_closed)
+        await cdp.send("Page.enable")
+        return cdp
+
+    def _on_requested(self, event: dict) -> None:
+        frame_id, disposition = event["frameId"], event["disposition"]
+        if frame_id not in self._frames and (self._settled or not self._owns_events()):
+            return
+        if disposition == "currentTab":
+            # The next page's own frames load as part of it.
+            if self._page_target not in self._frames or frame_id == self._page_target:
+                self._frames[frame_id] = False
+        elif disposition in ("newTab", "newWindow"):
+            self._tabs_requested += 1
+        self._changed.set()
+
+    def _on_started(self, event: dict) -> None:
+        if event["frameId"] in self._frames:
+            self._frames[event["frameId"]] = True
+
+    def _on_navigated(self, event: dict) -> None:
+        self._answered.add(event["frame"]["id"])
+
+    def _on_stopped(self, event: dict) -> None:
+        if self._frames.get(event["frameId"]):
+            self._leave(event["frameId"])
+
+    def _on_detached(self, event: dict) -> None:
+        # "swap": the frame's next page runs in another process, whose events do not come here.
+        if event["frameId"] in self._frames:
+            if event.get("reason") == "swap":
+                self._swapped.append(self._moved)
+            self._leave(event["frameId"])
+
+    def _on_dialog_closed(self, event: dict) -> None:
+        # A `beforeunload` dialog answered with "stay".
+        if not event["result"]:
+            for frame_id in [f for f, started in self._frames.items() if not started]:
+                self._leave(frame_id)
+
+    def _leave(self, frame_id: str) -> None:
+        del self._frames[frame_id]
+        self._changed.set()
+
+    def _on_moved(self, frame) -> None:
+        self._moved = frame
+
+    def _on_target_created(self, event: dict) -> None:
+        target = event["targetInfo"]
+        if target["type"] != "page" or target["targetId"] in self._clicks.tabs:
+            return
+        if "openerId" in target:
+            # Also one that a script of the page opens while this click still waits.
+            if target["openerId"] != self._page_target or not self._owns_events():
+                return
+        # A tab from a modifier key or the middle button has no opener. Its URL is still empty here, while a tab
+        # the daemon opens says about:blank.
+        elif self._tabs_requested and not target["url"]:
+            self._tabs_requested -= 1
+        else:
+            return
+        self._clicks.tabs[target["targetId"]] = self
+        self._tabs_opening.add(target["targetId"])
+        self._changed.set()
+
+    def _on_target_destroyed(self, event: dict) -> None:
+        if event["targetId"] in self._tabs_opening:
+            self._clicks.tabs.pop(event["targetId"], None)
+            self._tabs_opening.discard(event["targetId"])
+            self._changed.set()
+
+    def _on_download(self, _download) -> None:
+        if self._tab_expected():
+            self._downloading = True
+            self._tabs_requested = 0
+            self._changed.set()
+
+    def _on_gone(self, _page) -> None:
+        self._frames.clear()
+        self._tabs_requested = 0
+        self._changed.set()
+
+
+async def target_id(cdp) -> str:
+    return (await cdp.send("Target.getTargetInfo"))["targetInfo"]["targetId"]
