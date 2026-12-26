@@ -565,6 +565,40 @@ async def test_tab_list_data(mock_state, mock_session):
     assert response["output"].startswith("### Tabs\n  [0] * https://example.com/")
 
 
+def _names(response):
+    return [cookie["name"] for cookie in response["data"]]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("domain", ["example.com", ".example.com", "Example.COM"])
+async def test_cookie_list_domain_is_that_domain_and_its_subdomains(mock_state, mock_session, domain):
+    mock_state.sessions = {"default": mock_session}
+    mock_session.context.cookies.return_value = [
+        {"name": "exact", "domain": "example.com", "path": "/"},
+        {"name": "dotted", "domain": ".example.com", "path": "/"},
+        {"name": "sub", "domain": "www.example.com", "path": "/"},
+        {"name": "lookalike", "domain": "my-example.com", "path": "/"},
+        {"name": "suffixed", "domain": "example.com.evil.test", "path": "/"},
+    ]
+    assert _names(await _run(mock_state, "cookie-list", domain=domain)) == ["exact", "dotted", "sub"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("path", "names"),
+    [("/api", ["api", "nested"]), ("/api/", ["api", "nested"]), ("/", ["root", "api", "nested", "sibling"])],
+)
+async def test_cookie_list_path_is_that_path_and_what_is_under_it(mock_state, mock_session, path, names):
+    mock_state.sessions = {"default": mock_session}
+    mock_session.context.cookies.return_value = [
+        {"name": "root", "domain": "example.com", "path": "/"},
+        {"name": "api", "domain": "example.com", "path": "/api"},
+        {"name": "nested", "domain": "example.com", "path": "/api/v1"},
+        {"name": "sibling", "domain": "example.com", "path": "/apikeys"},
+    ]
+    assert _names(await _run(mock_state, "cookie-list", path=path)) == names
+
+
 @pytest.mark.asyncio
 async def test_cookie_list_data_keeps_json_output(mock_state, mock_session):
     import json
