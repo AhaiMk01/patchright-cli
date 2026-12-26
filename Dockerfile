@@ -1,6 +1,6 @@
 # Base images are pinned by multi-arch index digest; Dependabot (.github/dependabot.yml) bumps them.
 # uv is a named stage because Dependabot only reads image references on FROM lines.
-FROM ghcr.io/astral-sh/uv:latest@sha256:d3b601f0c7b118bc1753febf7c41cc80981df678445e0254284eecf84db79a7d AS uv
+FROM ghcr.io/astral-sh/uv:latest@sha256:9e1afff0fa28872489c48436636abdb8b81f1a7cb4ad2052e73cb28b834f0027 AS uv
 
 FROM python:3.12-slim@sha256:5b8b1421ccb6a525860a77863c049eab5847076cda34e030c75a80c58faf3f3c
 
