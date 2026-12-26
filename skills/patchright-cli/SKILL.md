@@ -343,6 +343,10 @@ highlight <ref> --hide        # Remove overlay; `highlight --hide` clears all
 A request keeps its `#<id>` for the whole session, also after `network --clear`. A
 session keeps its latest 1000 requests and its latest 1000 console messages.
 
+The log has the requests of a tab that a click opens, from its first one. The
+exception is a tab from a middle click or `--modifiers=ControlOrMeta`: Chrome
+sends its first request before Patchright can see it, so the log starts after it.
+
 The first `console` call starts CDP Runtime capture across this session's existing
 and future pages, including popups. Earlier messages are unavailable: call it
 before reproducing an issue, then again to read messages. Capture makes CDP

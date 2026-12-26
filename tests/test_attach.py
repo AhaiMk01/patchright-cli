@@ -394,9 +394,12 @@ async def test_requests_of_host_pages_are_not_recorded():
     ours = await session.new_page()
     await session._on_new_page(ours)
 
-    host_req, our_req = MagicMock(url="https://bank.example/login"), MagicMock(url="https://site.example/")
-    _listener(host_page, "request")(host_req)
-    _listener(ours, "request")(our_req)
+    host_req = MagicMock(url="https://bank.example/login", service_worker=None)
+    host_req.frame.page = host_page
+    our_req = MagicMock(url="https://site.example/", service_worker=None)
+    our_req.frame.page = ours
+    _listener(session.context, "request")(host_req)
+    _listener(session.context, "request")(our_req)
 
     assert [entry["_request"] for entry in session.network_log] == [our_req]
 

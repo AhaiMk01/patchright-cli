@@ -157,9 +157,10 @@ class Session:
         self.background = False
         self.headless = False
         self.current_tab: int = 0
-        # The default tab's page closed or crashed outside the daemon. Its index
-        # would otherwise slide onto a neighbour, and the next command would run
-        # on someone else's tab. Cleared only by select_page.
+        # The default tab's page closed or crashed outside the daemon, or
+        # `tab-close` closed it and only named tabs were left. Its index would
+        # otherwise slide onto a neighbour, and the next command would run on
+        # someone else's tab. Cleared only by select_page.
         self._current_gone = False
         # Named tabs being opened right now. Their pages arrive through the
         # context's page event like any other; they must not become the
@@ -176,6 +177,11 @@ class Session:
         self.console_messages: list[dict] = []
         self.network_log: list[dict] = []
         self._request_ids = itertools.count()
+        # Host Context only. A new page's first requests arrive before it is
+        # known whether the Host or this Session opened it. They wait here, out
+        # of every command's reach, until _claim_requests.
+        self._unclaimed_requests: list[dict] = []
+        self._known_pages: weakref.WeakSet = weakref.WeakSet()
         self.unreported_downloads: list = []
         self._pending_dialog_action: tuple | None = None
         # Media features set by `set-color-scheme` and friends, as emulate_media
@@ -228,14 +234,17 @@ class Session:
         return await self.debugger.unattended(coro)
 
     async def setup_listeners(self):
-        """Attach network and dialog listeners to all existing pages."""
+        """Attach the context's network, dialog and page listeners."""
         # Dialogs are handled on the context, not per page: a new page can show
         # one before its page listeners are attached, and with no listener at
         # all Playwright closes the dialog itself (a Host Page's included).
         self.context.on("dialog", lambda dialog: self._handle_dialog(dialog, dialog.page))
+        # So are requests: a new page's first ones come before its page event.
+        self.context.on("request", self._on_request)
+        self.context.on("response", self._on_response)
         for page in self.pages:
             self._watch_page(page)
-            await self._attach_page_listeners(page)
+            self._known_pages.add(page)
         self.context.on("page", lambda page: asyncio.ensure_future(self._on_new_page(page)))
 
     def _watch_page(self, page) -> None:
@@ -293,6 +302,7 @@ class Session:
                 opener = None
             if opener is not None and opener in self.own_pages:
                 self.own_pages.add(page)
+        self._claim_requests(page)
         if self._is_dead(page):
             if page in self._crashed and self.may_close_page(page):
                 # Ownership is only known now, after the crash handler ran.
@@ -314,23 +324,16 @@ class Session:
         # Emulate before the listener setup awaits, so a popup's own scripts
         # see the session's media features as early as possible.
         await self.apply_emulation(page)
-        await self._attach_page_listeners(page)
+        # Console requires the session's explicit opt-in because enabling CDP
+        # Runtime makes it detectable.
+        if self._console_capture_enabled:
+            await self._start_page_console_capture(page, include_startup=True)
 
     async def apply_emulation(self, page) -> None:
         """Give `page` this Session's emulated media features, if any are set."""
         async with self.emulation_lock:
             if self.emulation and not page.is_closed() and not self._is_host_page(page):
                 await page.emulate_media(**self.emulation)
-
-    async def _attach_page_listeners(self, page):
-        # Network and dialogs use page events. Console requires the session's
-        # explicit opt-in because enabling CDP Runtime makes it detectable.
-        # A Host Page gets the same listener, which ignores it (_on_request):
-        # ownership is decided when the request happens, not here.
-        page.on("request", lambda req: self._on_request(req, page))
-        page.on("response", lambda resp: asyncio.ensure_future(self._on_response(resp)))
-        if self._console_capture_enabled:
-            await self._start_page_console_capture(page, include_startup=True)
 
     async def start_console_capture(self) -> bool:
         """Opt this session into console capture, including future pages.
@@ -441,11 +444,38 @@ class Session:
         self.unreported_downloads = [d for d in self.unreported_downloads if d not in taken]
         return taken
 
-    def _on_request(self, req, page=None):
-        # The Host's own browsing is not ours to record: its requests carry
-        # their cookies, auth headers and form posts.
-        if page is not None and self._is_host_page(page):
+    @staticmethod
+    def _page_of(req):
+        """The page a request came from, or None while Patchright does not know it yet."""
+        try:
+            return req.frame.page
+        except Exception:
+            return None
+
+    def _claim_requests(self, page) -> None:
+        """Log the requests `page` made before it was known whose it is, or drop them if it is the Host's."""
+        self._known_pages.add(page)
+        if not self._unclaimed_requests:
             return
+        waiting = self._unclaimed_requests
+        self._unclaimed_requests = [e for e in waiting if self._page_of(e["_request"]) is not page]
+        if not self._is_host_page(page):
+            self.network_log += [e for e in waiting if self._page_of(e["_request"]) is page]
+            self.network_log.sort(key=lambda e: e["id"])
+            del self.network_log[:-MAX_LOG_ENTRIES]
+
+    def _on_request(self, req):
+        if req.service_worker:
+            return
+        log = self.network_log
+        if self.uses_host_context:
+            # The Host's own browsing is not ours to record: its requests carry
+            # their cookies, auth headers and form posts.
+            page = self._page_of(req)
+            if page is None or (page not in self.own_pages and page not in self._known_pages):
+                log = self._unclaimed_requests
+            elif self._is_host_page(page):
+                return
         request_id = next(self._request_ids)
         try:
             entry = {
@@ -469,15 +499,15 @@ class Session:
                 "post_data": None,
                 "_request": req,
             }
-        self.network_log.append(entry)
-        del self.network_log[:-MAX_LOG_ENTRIES]
+        log.append(entry)
+        del log[:-MAX_LOG_ENTRIES]
 
-    async def _on_response(self, resp):
+    def _on_response(self, resp):
         try:
             req = resp.request
         except Exception:
             return
-        for entry in reversed(self.network_log):
+        for entry in itertools.chain(reversed(self._unclaimed_requests), reversed(self.network_log)):
             if entry.get("_request") is req:
                 try:
                     entry["status"] = resp.status

@@ -1520,8 +1520,8 @@ async def test_attaching_a_page_sends_no_runtime_enable():
     page.context.new_cdp_session.assert_not_awaited()
     cdp.send.assert_not_awaited()
     assert session._console_sessions == {}
-    # The page-event listeners, which involve no CDP domain, stay.
-    assert [call.args[0] for call in page.on.call_args_list] == ["close", "crash", "download", "request", "response"]
+    # The event listeners, which involve no CDP domain, stay.
+    assert [call.args[0] for call in page.on.call_args_list] == ["close", "crash", "download"]
 
 
 @pytest.mark.asyncio
