@@ -135,6 +135,12 @@ What counts as in use:
   ("1 tab(s) still in use ..., plus 1 unused page(s)"); closing the last named
   tab then closes the session.
 
+`tab-close <index>` refuses another caller's named tab, because indexes shift
+when anyone opens or closes a tab. Close a named tab by name. When `tab-close`
+closes the default tab's page, the default tab moves to the nearest unnamed
+page. If only named tabs are left, it has no page, and commands without `--tab`
+fail until `tab-new` or `tab-select`.
+
 If `tab-close` removes the default tab's last page, only the named tabs keep
 the session open, and closing the last of them closes it. If `tab-close`
 removes every page, the session stays open with no page until `tab-new` or

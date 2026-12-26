@@ -1,4 +1,4 @@
-"""Issue #44: pages that close or crash outside the daemon leave the session."""
+"""Issues #44 and #79: what happens to the session's tabs when a page closes."""
 
 import asyncio
 from unittest.mock import AsyncMock, MagicMock
@@ -363,3 +363,77 @@ async def test_tab_close_by_index_from_a_named_tab_still_closes_that_index():
     assert (await _run(state, "tab-close", ["1"], tab="inbox"))["success"] is True
     b.close.assert_awaited_once()
     a.close.assert_not_awaited()
+
+
+async def _with_named_tab(state, session, name="inbox"):
+    page = _Page(f"https://{name}.test")
+    _opens(session, page)
+    await _run(state, "open", tab=name)
+    return page
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("order", [["mine", "inbox", "spare"], ["spare", "inbox", "mine"]])
+async def test_closing_the_default_page_skips_named_tabs(order):
+    state, session, (mine, spare) = await _state("https://mine.test", "https://spare.test")
+    inbox = await _with_named_tab(state, session)
+    pages = {"mine": mine, "inbox": inbox, "spare": spare}
+    session.pages = [pages[name] for name in order]
+    session.select_page(mine)
+    assert (await _run(state, "tab-close"))["success"] is True
+    assert (await _run(state, "title"))["output"] == "https://spare.test"
+
+
+@pytest.mark.asyncio
+async def test_closing_the_default_page_with_only_named_tabs_left_leaves_it_without_a_page():
+    state, session, _ = await _state("https://mine.test")
+    inbox = await _with_named_tab(state, session)
+    inbox.goto = AsyncMock()
+    assert (await _run(state, "tab-close", ["0"]))["success"] is True
+    reply = await _run(state, "goto", ["https://elsewhere.test"])
+    assert reply["success"] is False and reply["code"] == "target_closed"
+    assert "tab-new" in reply["output"]
+    inbox.goto.assert_not_awaited()
+    assert (await _run(state, "title", tab="inbox"))["output"] == "https://inbox.test"
+
+
+@pytest.mark.asyncio
+async def test_closing_the_default_page_while_a_named_tab_opens_does_not_take_its_page():
+    state, session, _ = await _state("https://mine.test")
+
+    async def close_mine():
+        assert (await _run(state, "tab-close", ["0"]))["success"] is True
+
+    _opens_then(session, _Page("https://inbox.test"), close_mine)
+    await _run(state, "open", tab="inbox")
+    assert (await _run(state, "title"))["code"] == "target_closed"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("caller", [{}, {"tab": "other"}])
+async def test_tab_close_by_index_refuses_another_callers_named_tab(caller):
+    state, session, _ = await _state("https://mine.test")
+    inbox = await _with_named_tab(state, session)
+    await _with_named_tab(state, session, "other")
+    refused = await _run(state, "tab-close", ["1"], **caller)
+    assert refused["success"] is False
+    assert "close --tab inbox" in refused["output"]
+    inbox.close.assert_not_awaited()
+    assert (await _run(state, "title", tab="inbox"))["output"] == "https://inbox.test"
+
+
+@pytest.mark.asyncio
+async def test_a_named_tab_can_close_its_own_index():
+    state, session, _ = await _state("https://mine.test")
+    inbox = await _with_named_tab(state, session)
+    assert (await _run(state, "tab-close", ["1"], tab="inbox"))["success"] is True
+    inbox.close.assert_awaited_once()
+    assert "inbox" not in session.tabs
+
+
+@pytest.mark.asyncio
+async def test_a_named_tab_opened_after_the_last_page_closed_is_not_the_default_tab():
+    state, session, _ = await _state("https://mine.test")
+    assert (await _run(state, "tab-close"))["success"] is True
+    await _with_named_tab(state, session)
+    assert (await _run(state, "title"))["code"] == "target_closed"

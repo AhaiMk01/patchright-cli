@@ -268,7 +268,8 @@ tab-new <url>                 # Open new tab
 tab-select <index>            # Switch to tab (default tab only; a --tab
                               # caller is pinned to its own page)
 tab-close [index]             # Close tab (with --context=host, only tabs this session opened;
-                              # a named-tab caller needs an index, or `close --tab <name>`)
+                              # a named-tab caller needs an index, or `close --tab <name>`;
+                              # another caller's named tab closes only by name)
 ```
 
 ### Parallel agents: --tab

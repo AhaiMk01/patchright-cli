@@ -685,8 +685,9 @@ class Session:
     def _forget_page(self, page, *, outside: bool = False) -> None:
         """Stop tracking `page`. Every removal goes through here; idempotent.
 
-        `outside` means Chrome reported it closed or crashed, not that a command
-        closed it: then the default tab does not move on to another page, and a
+        When a command closed the default tab's page, the default tab moves on
+        to the nearest page no named tab owns. `outside` means Chrome reported
+        it closed or crashed instead: then the default tab does not move, and a
         named tab on it is marked gone.
         """
         self._console_sessions.pop(id(page), None)
@@ -698,14 +699,28 @@ class Session:
             return
         removed_index = self.pages.index(page)
         self.pages.remove(page)
-        if outside and removed_index == self.current_tab:
-            self._current_gone = True
+        if removed_index == self.current_tab and not self._current_gone:
+            successor = None if outside else self._unnamed_page_near(removed_index)
+            if successor is None:
+                self._current_gone = True
+            else:
+                self.current_tab = self.pages.index(successor)
         # Follow the page current_tab pointed at. Clamping alone silently
         # reassigns the default caller to its neighbour when an earlier page
         # is the one that went.
         elif removed_index < self.current_tab:
             self.current_tab -= 1
         self.current_tab = max(0, min(self.current_tab, len(self.pages) - 1))
+
+    def _unnamed_page_near(self, index: int):
+        """The first page from `index` on that no named tab owns, else the last one before it."""
+        if self._opening_named:
+            # One of the pages may belong to a tab that is not in `tabs` yet.
+            return None
+        named = [tab.page for tab in self.tabs.values()]
+        after = (p for p in self.pages[index:] if p not in named)
+        before = (p for p in reversed(self.pages[:index]) if p not in named)
+        return next(itertools.chain(after, before), None)
 
     @property
     def is_isolated_attached(self) -> bool:
@@ -3071,10 +3086,20 @@ async def cmd_tab_close(session: Session, page, args: list, options: dict, cwd: 
             "success": False,
             "output": f"Tab {idx} belongs to the Host; this session uses the Host Context and only closes its own.",
         }
-    # The page may belong to a named tab. Closing it out from under that tab
-    # would leave the tab pointing at a dead page, so route through close_tab.
     owner = next((name for name, tab in session.tabs.items() if tab.page is page), None)
+    if owner is not None and owner != name:
+        # Indexes shift when any caller opens or closes a tab, so this one may
+        # have meant another page when the caller read it.
+        return {
+            "success": False,
+            "output": (
+                f"Tab {idx} is the named tab '{owner}', and tab-close by index only closes unnamed tabs "
+                f"or the caller's own.\nhelp: run `close --tab {owner}` to close it"
+            ),
+        }
     if owner is not None:
+        # Closing the page out from under its tab would leave the tab pointing
+        # at a dead page, so route through close_tab.
         await session.close_tab(owner)
         return {"success": True, "output": f"Tab {idx} closed (was tab '{owner}')."}
 
@@ -4789,12 +4814,12 @@ def _no_page_reply() -> dict:
 
 
 def _gone_reply() -> dict:
-    """The default tab's page closed or crashed outside the daemon, and no page took its place."""
+    """The default tab's page closed or crashed, and no page took its place."""
     return {
         "success": False,
         "output": (
-            "This tab's page closed or crashed outside the daemon.\n"
-            "help: run `tab-list`, then `tab-select <index>`, or `tab-new [url]`"
+            "The default tab has no page: it closed or crashed.\n"
+            "help: run `tab-new [url]`, or `tab-list`, then `tab-select <index>`"
         ),
         "code": TARGET_CLOSED,
     }
