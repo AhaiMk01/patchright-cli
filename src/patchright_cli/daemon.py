@@ -9,6 +9,7 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import contextvars
+import functools
 import hmac
 import ipaddress
 import itertools
@@ -2135,29 +2136,116 @@ def _error_reply(cmd: str, args: list, options: dict, exc: Exception, *extra: st
     return reply
 
 
+# Runs in Patchright's isolated world, so the page sees neither the listener nor `linkClick`.
+_WATCH_LINK_JS = """el => {
+  const link = el.closest('a[href]');
+  if (!link) return null;
+  window.linkClick = {event: null};
+  window.addEventListener('click', e => { window.linkClick.event = e; }, {capture: true, once: true});
+  const base = document.querySelector('base[target]');
+  return {
+    href: typeof link.href === 'string' ? link.href : new URL(link.href.baseVal, link.baseURI).href,
+    target: link.getAttribute('target') ?? (base ? base.target : ''),
+  };
+}"""
+
+# What became of the click. A new document has no `linkClick`.
+_LINK_OUTCOME_JS = """() => {
+  if (!window.linkClick) return 'left';
+  return window.linkClick.event?.defaultPrevented ? 'handled' : 'stayed';
+}"""
+
+_NEW_TAB_KEYS = {"Shift", "ControlOrMeta", "Meta" if sys.platform == "darwin" else "Control"}
+
+
+async def _click_link(session: Session, page, elem, click, *, new_tab: str | None, timeout: float):
+    """Click a link and wait until the page it leads to has loaded; the new tab's page, if it opened one.
+
+    `new_tab` says what should open one: the link's "target", a "key" (or the middle button), or None.
+    `timeout` bounds the wait for that page, in seconds. A page still loading by then is no failure.
+    """
+    frame = await (await elem.element_handle()).owner_frame()
+    opened: asyncio.Future = asyncio.get_running_loop().create_future()
+
+    def on_opened(new_page) -> None:
+        if not opened.done():
+            opened.set_result(new_page)
+
+    def on_download(_download) -> None:
+        if not opened.done():
+            opened.set_result(None)
+
+    # A tab opened with a modifier key or the middle button has no opener, so `popup` misses it.
+    watched = [(page.context, "page", on_opened)] if new_tab == "key" else [(page, "popup", on_opened)]
+    watched.append((page, "download", on_download))
+    for source, event, handler in watched:
+        source.on(event, handler)
+    # The default tab must not follow a page that a named tab opens.
+    named = session.active_tab.name != DEFAULT_TAB
+    session._opening_named += named
+    try:
+        await click()
+        try:
+            outcome = await frame.evaluate(_LINK_OUTCOME_JS)
+        except Exception:
+            outcome = "left"
+        with contextlib.suppress(Exception):
+            async with asyncio.timeout(timeout):
+                if outcome == "left":
+                    await page.wait_for_load_state()
+                    await frame.wait_for_load_state()
+                elif new_tab and outcome == "stayed":
+                    await asyncio.wait([opened])
+                if opened.done() and opened.result() is not None:
+                    await opened.result().wait_for_load_state()
+        return opened.result() if opened.done() else None
+    finally:
+        session._opening_named -= named
+        for source, event, handler in watched:
+            source.remove_listener(event, handler)
+
+
+def _new_tab_lines(session: Session, opener, opened) -> list[str]:
+    if opened not in session.pages:
+        return []
+    lines = ["### New tab", f"- [{session.pages.index(opened)}] {opened.url}"]
+    if session.page is opened and opener in session.pages:
+        lines.append(f"- You are now on it; run `tab-select {session.pages.index(opener)}` to go back")
+    else:
+        lines.append("- This tab stays on its page; run `goto <url>` to open the link here")
+    return lines
+
+
 @register("click")
 async def cmd_click(session: Session, page, args: list, options: dict, cwd: str | None, state: DaemonState) -> dict:
     scroll = _scroll_option(options)
     elem = await _resolve_ref(session, page, args[0])
     button = args[1] if len(args) > 1 else "left"
-    modifiers = options.get("modifiers", "").split(",") if options.get("modifiers") else []
+    modifiers = [m.strip() for m in (options.get("modifiers") or "").split(",") if m.strip()]
+    click = functools.partial(elem.click, button=button, modifiers=modifiers or None, scroll=scroll)
 
-    # Walk up DOM to find <a> ancestor; if found, navigate directly.
-    link_href = await elem.evaluate(
-        "el => { while (el) { if (el.tagName === 'A') return el.href; el = el.parentElement; } return null; }"
-    )
-    if link_href:
-        # The link is followed without a click, so with --scroll=none check reachability with a trial click first.
-        if scroll == "none":
-            await elem.click(trial=True, scroll="none")
-        await session.goto(page, link_href, _web_only(options))
-        session.push_history(page.url)
+    opened = None
+    link = await elem.evaluate(_WATCH_LINK_JS)
+    if link is None or button == "right":
+        await click()
     else:
-        clicked = elem.click(
-            button=button, modifiers=[m.strip() for m in modifiers if m.strip()] or None, scroll=scroll
-        )
-        await clicked
-    return await _page_info(session, cwd)
+        scheme = _url_scheme(link["href"])
+        if scheme != "javascript":
+            await session.check_navigation(link["href"], _web_only(options))
+        new_tab = None
+        if scheme in ("http", "https", "file", "blob", "about"):
+            if button == "middle" or not _NEW_TAB_KEYS.isdisjoint(modifiers):
+                new_tab = "key"
+            elif link["target"].lower() == "_blank":
+                new_tab = "target"
+        timeout = float(options.get("timeout-navigation") or 30_000) / 1000
+        opened = await _click_link(session, page, elem, click, new_tab=new_tab, timeout=timeout)
+    if session.page is not None:
+        session.push_history(session.page.url)
+    reply = await _page_info(session, cwd)
+    if opened is not None:
+        reply["output"] = "\n".join([reply["output"], *_new_tab_lines(session, page, opened)])
+    return reply
 
 
 @register("dblclick")

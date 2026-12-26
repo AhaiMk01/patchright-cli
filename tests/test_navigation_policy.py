@@ -94,12 +94,20 @@ async def test_history_replay_navigates_when_allowed():
     assert [c.args[0] for c in page.goto.await_args_list] == ["http://a.test/", "http://b.test/"]
 
 
+def _link(href):
+    handle = MagicMock(owner_frame=AsyncMock(return_value=MagicMock()))
+    return MagicMock(
+        evaluate=AsyncMock(return_value={"href": href, "target": ""}),
+        element_handle=AsyncMock(return_value=handle),
+        click=AsyncMock(),
+    )
+
+
 async def _click_link(href, guard, options=None):
     page = _page()
     session = _session(guard, page)
     session.network_guard = guard
-    elem = MagicMock(evaluate=AsyncMock(return_value={"href": href, "target": ""}), click=AsyncMock())
-    elem.element_handle = AsyncMock(return_value=MagicMock(owner_frame=AsyncMock(return_value=MagicMock())))
+    elem = _link(href)
     use_refs(session, elem)
     state = daemon.DaemonState()
     state.sessions["s"] = session
@@ -323,7 +331,7 @@ async def test_plain_cli_history_still_replays_file_entries(command, url):
 async def test_plain_cli_click_after_a_web_only_request_still_follows_file_links():
     page = _page()
     session = _session(None, page)
-    elem = MagicMock(evaluate=AsyncMock(return_value="file:///tmp/page.html"), click=AsyncMock())
+    elem = _link("file:///tmp/page.html")
     use_refs(session, elem)
     state = daemon.DaemonState()
     state.sessions["s"] = session
@@ -337,7 +345,7 @@ async def test_plain_cli_click_after_a_web_only_request_still_follows_file_links
         followed = await handle_command(state, {"command": "click", "args": ["e1"], "options": {"session": "s"}})
     assert refused["success"] is False
     assert followed["success"] is True
-    page.goto.assert_awaited_once_with("file:///tmp/page.html")
+    elem.click.assert_awaited_once()
 
 
 @pytest.mark.parametrize("command", ["goto", "tab-new"])
