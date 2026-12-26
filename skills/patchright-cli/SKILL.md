@@ -408,6 +408,17 @@ set-media print               # screen | print
 clear-media
 ```
 
+### Downloads
+
+When a page downloads a file, the reply saves it in `.patchright-cli/` under the name the site gives it (`report-1.csv` when `report.csv` exists) and prints the path:
+
+```
+### Downloads
+- Saved to /work/.patchright-cli/report.csv
+```
+
+This works for `open` or `goto` with a file URL, and for `click` and other actions that start a download. A reply waits up to 5 seconds for the file. If it prints `still downloading`, run `wait 5000` until it prints the path: only `wait`, `snapshot` and commands that print the page save the file, and closing the session first loses it. In a session attached with `--context=host`, the browser saves downloads to its own folder, replies do not name them, and `goto` with a file URL fails with `download is starting`.
+
 ### Network mocking
 
 `route "<pattern>"` mocks the current tab's matching requests (`--status`, `--body`,
