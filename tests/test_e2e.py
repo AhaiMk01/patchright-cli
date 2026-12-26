@@ -1226,6 +1226,14 @@ class TestLinkClicks:
         self.wait_for_tabs(2)
         assert self.title() == "links"
 
+    def test_a_command_stays_on_its_page_while_tab_new_loads(self, links_requests):
+        opening = threading.Thread(target=self.run, args=("tab-new", f"{self.site}/slow"))
+        opening.start()
+        assert links_requests.wait_for("/slow")
+        during = self.title()
+        opening.join()
+        assert [during, self.title()] == ["links", "slow"]
+
     def test_a_window_that_loads_after_the_default_page_closed_is_the_default_callers(self, links_requests):
         self.run("open", self.site, tab="inbox")
         self.run("tab-new", self.site)

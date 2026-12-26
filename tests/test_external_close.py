@@ -879,13 +879,18 @@ async def test_a_session_remembers_only_the_latest_closed_openers(monkeypatch):
     monkeypatch.setattr("patchright_cli.daemon.MAX_CLOSED_OPENERS", 2)
     _, session, _ = await _state("https://mine.test")
     session._had_named_tabs = True
-    pages = [_Page(f"https://{n}.test") for n in range(5)]
-    _frames(session, {page: (f"F{n}", None) for n, page in enumerate(pages)})
-    for page in pages:
+    oldest, *pages = [_Page(f"https://{n}.test") for n in range(6)]
+    _frames(session, {page: (f"F{n}", None) for n, page in enumerate([oldest, *pages])})
+    await _popup_page(session, oldest)
+    for page in pages[:-1]:
         await _popup_page(session, page)
+        if page is pages[-2]:
+            oldest.is_closed = lambda: True
+            oldest.fire("close")  # opened first, closed among the last
         page.is_closed = lambda: True
         page.fire("close")
-    assert list(session._pages_by_frame) == ["F2", "F3", "F4"]
+    await _popup_page(session, pages[-1])
+    assert list(session._pages_by_frame) == ["F0", "F4", "F5"]
 
 
 @pytest.mark.asyncio
@@ -931,3 +936,67 @@ async def test_the_default_tab_follows_its_ctrl_click_while_another_tab_opens():
     _opens_then(session, _Page("https://inbox.test"), arrives)
     await _run(state, "open", tab="inbox")
     assert (await _run(state, "title"))["output"] == "https://linked.test"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("fails", [False, True])
+async def test_a_command_stays_on_its_page_until_tab_new_has_loaded_its_url(fails):
+    state, session, (mine,) = await _state("https://mine.test")
+    mine.reload = AsyncMock()
+    new, release = _Page("https://new.test"), asyncio.Event()
+
+    async def slow_goto(*_args, **_kwargs):
+        await release.wait()
+        if fails:
+            raise RuntimeError("no answer")
+
+    new.goto = slow_goto
+    _opens(session, new)
+    running = asyncio.ensure_future(_run(state, "tab-new", ["https://new.test"]))
+    for _ in range(5):
+        await asyncio.sleep(0)
+    assert new in session.pages
+    await _run(state, "reload")
+    mine.reload.assert_awaited_once()
+    assert (await _run(state, "adopt", ["1"], tab="work"))["success"] is False
+    release.set()
+    assert (await running)["success"] is not fails
+    # A tab that failed to load is still the one the caller asked for.
+    assert (await _run(state, "title"))["output"] == "https://new.test"
+
+
+@pytest.mark.asyncio
+async def test_detach_closes_our_popup_that_has_only_just_arrived():
+    ours, popup = _Page("https://ours.test"), _Page("https://popup.test")
+    session = Session("default", MagicMock(), [ours], uses_host_context=True)
+    session.own_pages.add(ours)
+    await session.setup_listeners()
+    popup.opener = AsyncMock(return_value=ours)
+    answer = asyncio.Event()
+
+    async def new_cdp_session(_page):
+        await answer.wait()
+        raise RuntimeError("no CDP")
+
+    session.context.new_cdp_session = new_cdp_session
+    _page_event_handler(session)(popup)
+    await asyncio.sleep(0)
+    detaching = asyncio.ensure_future(session.detach())
+    await asyncio.sleep(0)
+    answer.set()
+    await detaching
+    popup.close.assert_awaited_once()
+
+
+@pytest.mark.asyncio
+async def test_detach_does_not_wait_forever_for_a_tab_that_is_never_known(monkeypatch):
+    monkeypatch.setattr("patchright_cli.daemon.PLACING_SECONDS", 0.05)
+    ours, popup = _Page("https://ours.test"), _Page("https://popup.test")
+    session = Session("default", MagicMock(), [ours], uses_host_context=True)
+    session.own_pages.add(ours)
+    await session.setup_listeners()
+    _slow_popup(session, ours)
+    await asyncio.sleep(0)
+    await asyncio.wait_for(session.detach(), 2)
+    ours.close.assert_awaited_once()
+    popup.close.assert_not_awaited()

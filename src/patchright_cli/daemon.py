@@ -74,6 +74,8 @@ DEFAULT_TAB = "default"
 MAX_LOG_ENTRIES = 1000
 # How many closed pages a session remembers, for popups of theirs that have not loaded yet.
 MAX_CLOSED_OPENERS = 100
+# How long `detach` waits for new tabs whose owner is still being looked up.
+PLACING_SECONDS = 2.0
 
 DOWNLOAD_WAIT_SECONDS = 5.0
 # `attach --context=`: "new" creates an Isolated Context inside the Host's
@@ -712,11 +714,20 @@ class Session:
             self._named_callers_pages.add(page)
         return tab
 
-    async def open_default_page(self):
-        """Open a page and make it the default tab's."""
+    @contextlib.asynccontextmanager
+    async def opening_default_page(self):
+        """Open a page that becomes the default tab's when the block ends, also when it fails.
+
+        Until then commands stay on the page the default tab has, however long the new one loads.
+        """
         async with self._opening_page(DEFAULT_TAB) as page:
-            self.select_page(page)
-        return page
+            if page not in self.pages and not self._is_dead(page):
+                self.pages.append(page)
+        with self.default_tab_command(page):
+            try:
+                yield page
+            finally:
+                self.select_page(page)
 
     @contextlib.asynccontextmanager
     async def _opening_page(self, name: str, *, background: bool | None = None):
@@ -848,6 +859,9 @@ class Session:
         it is marked gone.
         """
         self._console_sessions.pop(id(page), None)
+        for frame in [frame for frame, known in self._pages_by_frame.items() if known is page]:
+            # Last in line to be dropped: those that closed first go first.
+            self._pages_by_frame[frame] = self._pages_by_frame.pop(frame)
         if outside:
             for tab in self.tabs.values():
                 if tab.page is page:
@@ -944,6 +958,11 @@ class Session:
         closes the Host Context.
         """
         if self.uses_host_context:
+            # A popup of ours that has just arrived may still wait to be known as ours.
+            with contextlib.suppress(TimeoutError):
+                async with asyncio.timeout(PLACING_SECONDS):
+                    for placing in list(self._placing.values()):
+                        await placing.wait()
             for page in list(self.pages):
                 if page in self.own_pages:
                     try:
@@ -3221,11 +3240,10 @@ async def cmd_tab_list(session: Session, page, args: list, options: dict, cwd: s
 async def cmd_tab_new(session: Session, page, args: list, options: dict, cwd: str | None, state: DaemonState) -> dict:
     url = args[0] if args else "about:blank"
     await session.check_navigation(url, _web_only(options))
-    new_page = await session.open_default_page()
-    with session.default_tab_command(new_page):
+    async with session.opening_default_page() as new_page:
         if url and url != "about:blank":
             await session.goto(new_page, url, _web_only(options))
-        return await _page_info(session, cwd)
+    return await _page_info(session, cwd)
 
 
 def _still_opening_reply(idx: int) -> dict:
