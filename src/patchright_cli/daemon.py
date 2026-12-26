@@ -167,6 +167,8 @@ class Session:
         self._opening_named = 0
         # Tabs opened by a click on a link, by CDP target id, until their page arrives.
         self.link_tabs: dict[str, LinkClick] = {}
+        # Two clicks on one page at once, or two that open tabs without an opener, could not be told apart.
+        self.link_turns: weakref.WeakKeyDictionary[object, asyncio.Lock] = weakref.WeakKeyDictionary()
         self.link_tab_turn = asyncio.Lock()
         # A renderer crash leaves page.is_closed() False, so crashes are remembered here.
         self._crashed: weakref.WeakSet = weakref.WeakSet()
@@ -278,8 +280,10 @@ class Session:
             return None
         try:
             cdp = await self.context.new_cdp_session(page)
-            target = (await cdp.send("Target.getTargetInfo"))["targetInfo"]["targetId"]
-            await cdp.detach()
+            try:
+                target = (await cdp.send("Target.getTargetInfo"))["targetInfo"]["targetId"]
+            finally:
+                await cdp.detach()
         except Exception:
             return None
         return self.link_tabs.pop(target, None)
@@ -2161,7 +2165,11 @@ def _error_reply(cmd: str, args: list, options: dict, exc: Exception, *extra: st
 
 
 _LINK_HREF_JS = """el => {
-  const link = el.closest('a[href]');
+  // Up through shadow roots, as the click event travels.
+  const XLINK = 'http://www.w3.org/1999/xlink';
+  let link = el;
+  while (link && !(/^(a|area)$/.test(link.localName) && (link.hasAttribute('href') || link.hasAttributeNS(XLINK, 'href'))))
+    link = link.assignedSlot || link.parentNode || link.host;
   if (!link) return null;
   return typeof link.href === 'string' ? link.href : new URL(link.href.baseVal, link.baseURI).href;
 }"""
@@ -2196,18 +2204,20 @@ async def cmd_click(session: Session, page, args: list, options: dict, cwd: str 
         frame = await (await elem.element_handle()).owner_frame()
         # As in Playwright, 0 is no limit.
         timeout = float(options.get("timeout-navigation", 30_000)) / 1000 or None
-        turn = session.link_tab_turn if modifiers or button == "middle" else None
+        turns = [session.link_turns.setdefault(page, asyncio.Lock())]
+        if modifiers or button == "middle":
+            turns.append(session.link_tab_turn)
         link = LinkClick(page, session.link_tabs, named=session.active_tab.name != DEFAULT_TAB)
         try:
             # Playwright's own wait ignores the navigation timeout and never ends when the server sends no page.
-            opened = await link.run(frame, functools.partial(click, no_wait_after=True), timeout, turn)
+            opened = await link.run(frame, functools.partial(click, no_wait_after=True), timeout, turns)
         except TimeoutError:
             raise ValueError(
-                f"clicked {args[0]}, but {href} did not answer within {timeout:g}s\n"
+                f"clicked {args[0]}, but {href} sent no page within {timeout:g}s\n"
                 "help: run `snapshot` to see where the page is, or raise --timeout-navigation=<ms>"
             ) from None
-    if session.page is not None:
-        session.push_history(session.page.url)
+        landed = opened if opened is not None and session.page is opened else page
+        session.push_history(landed.url)
     reply = await _page_info(session, cwd)
     if opened is not None:
         reply["output"] = "\n".join([reply["output"], *_new_tab_lines(session, page, opened)])

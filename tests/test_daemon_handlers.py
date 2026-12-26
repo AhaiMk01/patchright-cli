@@ -24,6 +24,8 @@ def mock_state():
 def mock_session():
     session = MagicMock(spec=Session)
     session.link_tabs = {}
+    session.link_turns = {}
+    session.link_tab_turn = asyncio.Lock()
     session.take_downloads = MagicMock(return_value=[])
     session.name = "default"
     session.pages = []
@@ -190,6 +192,22 @@ async def test_viewport_error_without_scroll_none_has_no_hint(mock_state, mock_s
     response = await _run_action(mock_state, "click", ["e1"], {"scroll": scroll} if scroll else {})
     assert response["success"] is False
     assert "drop --scroll=none" not in response["output"]
+
+
+@pytest.mark.asyncio
+async def test_a_link_records_its_own_page_when_the_default_tab_moved_meanwhile(mock_state, mock_session):
+    mock_state.sessions = {"default": mock_session}
+    clicked = mock_session.page
+    elsewhere = MagicMock(url="https://other.example/", title=AsyncMock(return_value=""))
+    locator = _action_locator(mock_session, href="https://example.com/next")
+
+    def click(**_):
+        clicked.url = "https://example.com/next"
+        mock_session.page = elsewhere
+
+    locator.click.side_effect = click
+    await _run_action(mock_state, "click", ["e1"], {})
+    mock_session.push_history.assert_called_once_with("https://example.com/next")
 
 
 @pytest.mark.asyncio

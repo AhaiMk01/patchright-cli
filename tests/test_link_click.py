@@ -5,6 +5,7 @@ from unittest.mock import AsyncMock, MagicMock
 
 import pytest
 
+from patchright_cli import link_click
 from patchright_cli.link_click import LinkClick
 from tests.ref_helpers import use_link
 
@@ -36,10 +37,10 @@ def click():
     return Click()
 
 
-async def start(click, disposition):
+async def start(click, disposition, timeout=5):
     """Run the click, with Chrome announcing `disposition` while the mouse button goes down."""
     task = asyncio.create_task(
-        click.link.run(MagicMock(parent_frame=None), AsyncMock(side_effect=lambda: click.goes(disposition)), 5)
+        click.link.run(MagicMock(parent_frame=None), AsyncMock(side_effect=lambda: click.goes(disposition)), timeout)
     )
     await click.settle()
     assert not task.done()
@@ -92,7 +93,7 @@ async def test_a_modifier_click_waits_until_the_one_before_it_has_its_tab():
     tasks = [
         asyncio.create_task(
             click.link.run(
-                MagicMock(parent_frame=None), AsyncMock(side_effect=lambda c=click: c.goes("newTab")), 5, turn
+                MagicMock(parent_frame=None), AsyncMock(side_effect=lambda c=click: c.goes("newTab")), 5, [turn]
             )
         )
         for click in clicks
@@ -124,6 +125,38 @@ async def test_no_answer_in_time_is_an_error(click, disposition):
 async def test_a_page_that_answered_but_still_loads_is_no_error(click):
     def leave():
         click.goes("currentTab")
-        click.link._on_moved(MagicMock())
+        click.emit("Page.frameNavigated", frame={"id": MAIN})
 
     assert await click.link.run(MagicMock(parent_frame=None), AsyncMock(side_effect=leave), 0.01) is None
+
+
+async def test_another_frames_page_is_no_answer(click):
+    def leave():
+        click.goes("currentTab")
+        click.emit("Page.frameNavigated", frame={"id": "ad"})
+
+    with pytest.raises(TimeoutError):
+        await click.link.run(MagicMock(parent_frame=None), AsyncMock(side_effect=leave), 0.01)
+
+
+async def test_a_popup_opened_after_the_click_settled_belongs_to_another_click(click):
+    task = await start(click, "newTab")
+    click.target("links")
+    click.target("later", openerId="opener")
+    assert click.link._claims == {"links": click.link}
+    task.cancel()
+
+
+@pytest.mark.parametrize("ends", ["timeout", "cancel", "download"])
+async def test_a_tab_that_never_becomes_a_page_is_forgotten(click, monkeypatch, ends):
+    monkeypatch.setattr(link_click, "LATE_TAB_SECONDS", 0.05)
+    task = await start(click, "newTab", timeout=0.02 if ends == "timeout" else 5)
+    click.target("links")
+    if ends == "cancel":
+        task.cancel()
+    elif ends == "download":
+        click.link._on_download(MagicMock())
+    await asyncio.wait([task])
+    assert click.link._claims == {"links": click.link}
+    await asyncio.sleep(0.1)
+    assert click.link._claims == {}
