@@ -1013,6 +1013,7 @@ LINKS_PAGE = """<title>links</title>
 <a href="/hang" onclick="setTimeout(() => { document.querySelector('iframe').src = '/other' }, 100)">hang</a><br>
 <a href="#" onclick="document.querySelector('iframe').src = '/slow'; setTimeout(() => window.open('/quick'), 300)">delayed</a><br>
 <a href="/204">nothing</a><br>
+<a href="/plain" onclick="event.preventDefault(); setTimeout(() => window.open('/quick'), 500)">later</a><br>
 <a href="file:///secret">secret</a><br>
 <a href="/blank" target="_blank"><span id="host"></span></a>
 <script>host.attachShadow({mode: "open"}).innerHTML = "<button>shadow</button>"</script>
@@ -1143,12 +1144,12 @@ class TestLinkClicks:
         assert self.tabs() == ["/", f"/{name}"]
 
     def test_a_new_tab_leaves_a_named_tab_and_the_default_tab_where_they_are(self):
+        self.run("eval", "document.title = 'mine'")
         self.run("open", self.site, tab="inbox")
         output = self.click("blank", tab="inbox")
         assert f"- [2] {self.site}/blank" in output
-        assert self.title(tab="inbox") == "links"
-        self.run("eval", "document.title = 'mine'")
         assert self.title() == "mine"
+        assert self.title(tab="inbox") == "links"
 
     @pytest.mark.parametrize(("name", "options"), [("blank", {}), ("slow", {"modifiers": "ControlOrMeta"})])
     def test_the_reply_names_the_links_tab_when_another_caller_opens_one_meanwhile(self, name, options):
@@ -1170,11 +1171,16 @@ class TestLinkClicks:
         assert self.title() == "quick"
         assert self.title(tab="inbox") == "links"
 
+    def ref_in_snapshot(self, name):
+        """The ref of a link, also of one in the iframe, where `find` does not look."""
+        page = Path(self.run("snapshot")["snapshot_path"]).read_text(encoding="utf-8")
+        return re.search(rf'link "{name}" \[ref=(\w+)\]', page)[1]
+
     @contextlib.contextmanager
     def clicking(self, name, **options):
         """Click a link on another thread. Yields the dict that holds the reply once this block ends."""
         reply = {}
-        ref = self.run("find", role="link", name=name, exact=True)["data"][0]["ref"]
+        ref = self.ref_in_snapshot(name)
         worker = threading.Thread(target=lambda: reply.update(self.run("click", ref, **options)))
         worker.start()
         try:
@@ -1189,7 +1195,16 @@ class TestLinkClicks:
         assert re.search(rf"^- \[\d\] {self.site}/quick$", quick, re.M), quick
         assert re.search(rf"^- \[\d\] {self.site}/blank$", slow["output"], re.M), slow
 
-    def test_a_covered_link_holds_up_no_other_link(self):
+    def test_a_tab_that_opens_after_its_click_returned_is_in_no_other_reply(self, links_requests):
+        with self.clicking("framed") as waiting:
+            assert links_requests.wait_for("/slow")
+            self.click("later")
+        assert "/quick" in self.tabs()
+        assert waiting["success"] is True, waiting
+        assert "### New tab" not in waiting["output"]
+
+    @pytest.mark.parametrize("options", [{}, {"modifiers": "ControlOrMeta"}])
+    def test_a_covered_link_holds_up_no_other_link(self, options):
         cover = """(() => {
           const link = [...document.links].find(a => a.textContent === 'plain').getBoundingClientRect();
           const cover = document.body.appendChild(document.createElement('div'));
@@ -1201,10 +1216,10 @@ class TestLinkClicks:
         with self.clicking("plain", modifiers="ControlOrMeta") as covered:
             time.sleep(0.5)
             started = time.monotonic()
-            self.click("handled")
+            self.click("handled", **options)
             took = time.monotonic() - started
             self.run("eval", "document.querySelector('#cover').remove()")
-        assert took < 2
+        assert took < 1.8
         assert f"- [1] {self.site}/plain" in covered["output"]
 
     def test_a_link_on_a_page_behind_another_tab_works(self):
@@ -1215,6 +1230,7 @@ class TestLinkClicks:
         assert f"- [1] {self.site}/quick" in self.click("delayed")
 
     def test_a_named_tabs_late_link_leaves_the_default_tab_alone(self):
+        self.run("eval", "document.title = 'mine'")
         self.run("open", self.site, tab="inbox")
         reply = self.try_click("blank", tab="inbox", **{"timeout-navigation": 200})
         assert reply["success"] is False
@@ -1222,7 +1238,6 @@ class TestLinkClicks:
         while "/blank" not in self.tabs() and time.monotonic() < deadline:
             time.sleep(0.1)
         assert "/blank" in self.tabs()
-        self.run("eval", "document.title = 'mine'")
         assert self.title() == "mine"
         assert self.title(tab="inbox") == "links"
 
@@ -1242,8 +1257,7 @@ class TestLinkClicks:
         assert self.tabs() == ["/"]
 
     def test_the_reply_comes_after_a_frames_next_page_loaded(self):
-        page = Path(self.run("snapshot")["snapshot_path"]).read_text(encoding="utf-8")
-        reply = self.run("click", re.search(r'link "framed" \[ref=(\w+)\]', page)[1])
+        reply = self.run("click", self.ref_in_snapshot("framed"))
         assert reply["success"] is True, reply
         frame = "(d => [d.title, d.readyState])(document.querySelector('iframe').contentDocument)"
         assert json.loads(self.run("eval", frame)["output"]) == ["slow", "complete"]
@@ -1268,11 +1282,12 @@ class TestLinkClicks:
         assert time.monotonic() - started < 3
         assert self.title() == "links"
 
-    def test_the_navigation_timeout_covers_a_server_that_never_answers(self):
+    def test_the_navigation_timeout_covers_a_server_that_never_answers(self, links_requests):
         # The link also sends a frame to a page that answers, which is no answer to the click.
         started = time.monotonic()
-        reply = self.try_click("hang", **{"timeout-navigation": 600})
-        assert time.monotonic() - started < 3
+        reply = self.try_click("hang", **{"timeout-navigation": 1500})
+        assert time.monotonic() - started < 4
+        assert "/other" in links_requests
         assert reply["success"] is False
         assert "--timeout-navigation" in reply["output"]
 

@@ -151,6 +151,42 @@ async def test_a_click_that_had_to_wait_still_gets_its_tab(monkeypatch):
     waiting.cancel()
 
 
+async def test_a_click_that_had_to_wait_is_then_the_last_one(monkeypatch):
+    monkeypatch.setattr(link_click, "TURN_SECONDS", 0.05)
+    clicks, page = LinkClicks(), MagicMock()
+    uncovered = asyncio.Event()
+    first, second = Click(clicks, page), Click(clicks, page)
+    waiting = asyncio.create_task(first.run(uncovered.wait))
+    await first.settle()
+    await second.run()
+    first.goes("currentTab")
+    uncovered.set()
+    await first.settle()
+    first.target("scripts", openerId="opener")
+    assert clicks.tabs == {"scripts": first.link}
+    waiting.cancel()
+
+
+async def test_two_turns_held_by_one_click_cost_the_next_one_no_more_than_one(monkeypatch):
+    monkeypatch.setattr(link_click, "TURN_SECONDS", 0.3)
+    clicks, page = LinkClicks(), MagicMock()
+    first, second = Click(clicks, page), Click(clicks, page)
+    held = asyncio.create_task(first.run(asyncio.Event().wait))
+    await first.settle()
+    assert await asyncio.wait_for(second.run(), 0.5) is None
+    held.cancel()
+
+
+async def test_a_popup_after_the_later_click_ended_is_not_the_earlier_ones():
+    clicks, page = LinkClicks(), MagicMock()
+    first, second = Click(clicks, page), Click(clicks, page)
+    waiting = await start(first, "currentTab")
+    await second.run()
+    first.target("seconds", openerId="opener")
+    assert clicks.tabs == {}
+    waiting.cancel()
+
+
 async def test_a_tab_that_closes_before_its_page_arrives_ends_the_wait(click):
     task = await start(click, "newTab")
     click.target("links")

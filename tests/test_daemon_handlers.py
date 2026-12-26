@@ -1685,6 +1685,32 @@ async def test_new_pages_and_named_tabs_are_clean_until_console_then_captured_be
 
 
 @pytest.mark.asyncio
+async def test_a_late_link_tab_that_closed_costs_only_the_next_new_page_a_look():
+    page, _ = _console_page()
+    session = Session("default", page.context, [page])
+    session.link_clicks.late = {"closed", "still loading"}
+
+    def new_page(target_id):
+        popup, cdp = _console_page()
+        page.context.new_cdp_session = AsyncMock(return_value=cdp)
+        cdp.send.side_effect = lambda method: {
+            "Target.getTargetInfo": {"targetInfo": {"targetId": target_id}},
+            "Target.getTargets": {"targetInfos": [{"targetId": target_id}, *still_loading]},
+        }[method]
+        return popup
+
+    still_loading = [{"targetId": "still loading"}]
+    await session._on_new_page(new_page("other"))
+    assert session.link_clicks.late == {"still loading"}
+
+    still_loading = []
+    late = new_page("still loading")
+    await session._on_new_page(late)
+    assert session.page is not late
+    assert not session.link_clicks.expects_tabs
+
+
+@pytest.mark.asyncio
 async def test_concurrent_console_commands_create_one_cdp_session():
     page, cdp = _console_page()
     session = Session("default", page.context, [page])
