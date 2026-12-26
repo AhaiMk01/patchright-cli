@@ -1012,7 +1012,11 @@ LINKS_PAGE = """<title>links</title>
 <a href="/plain" onauxclick="event.preventDefault()">middle</a><br>
 <a href="/hang">hang</a><br>
 <a href="/204">nothing</a><br>
-<a href="file:///secret">secret</a>
+<a href="file:///secret">secret</a><br>
+<a href="/blank" target="_blank"><span id="host"></span></a>
+<script>host.attachShadow({mode: "open"}).innerHTML = "<button>shadow</button>"</script>
+<svg width="99" height="20"><a xlink:href="/blank" target="_blank"><text y="15">vector</text></a></svg>
+<button onclick="history.pushState(0, '', '/state')">push</button>
 <iframe src="/frame"></iframe>
 """
 
@@ -1142,6 +1146,31 @@ class TestLinkClicks:
         assert self.title() == "quick"
         assert self.title(tab="inbox") == "links"
 
+    def test_two_callers_on_one_page_each_get_their_own_links_tab(self):
+        slow = {}
+        ref = self.run("find", role="link", name="blank", exact=True)["data"][0]["ref"]
+        first = threading.Thread(target=lambda: slow.update(self.run("click", ref)))
+        first.start()
+        time.sleep(0.4)
+        assert re.search(rf"^- \[\d\] {self.site}/quick$", self.click("quick"), re.M)
+        first.join()
+        assert re.search(rf"^- \[\d\] {self.site}/blank$", slow["output"], re.M), slow
+
+    @pytest.mark.parametrize("name", ["shadow", "vector"])
+    def test_a_link_around_a_shadow_root_or_in_a_drawing_is_a_link(self, name):
+        page = Path(self.run("snapshot")["snapshot_path"]).read_text(encoding="utf-8")
+        ref = re.search(rf"{name}.*\[ref=(\w+)\]|\[ref=(\w+)\].*{name}", page)
+        assert ref, page
+        ref = ref[1] or ref[2]
+        assert f"- [1] {self.site}/blank" in self.run("click", ref)["output"]
+
+    def test_a_click_beside_the_links_adds_no_history(self):
+        ref = self.run("find", role="button", name="push", exact=True)["data"][0]["ref"]
+        assert "/state" in self.run("click", ref)["output"]
+        self.click("plain")
+        self.run("go-back")
+        assert self.tabs() == ["/"]
+
     def test_the_reply_comes_after_a_frames_next_page_loaded(self):
         page = Path(self.run("snapshot")["snapshot_path"]).read_text(encoding="utf-8")
         reply = self.run("click", re.search(r'link "framed" \[ref=(\w+)\]', page)[1])
@@ -1170,8 +1199,10 @@ class TestLinkClicks:
         assert self.title() == "links"
 
     def test_the_navigation_timeout_covers_a_server_that_never_answers(self):
+        # Another frame's page arriving is no answer to the click.
+        self.run("eval", "void setTimeout(() => { document.querySelector('iframe').src = '/other' }, 200)")
         started = time.monotonic()
-        reply = self.try_click("hang", **{"timeout-navigation": 300})
+        reply = self.try_click("hang", **{"timeout-navigation": 600})
         assert time.monotonic() - started < 3
         assert reply["success"] is False
         assert "--timeout-navigation" in reply["output"]
