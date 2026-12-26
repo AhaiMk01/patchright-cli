@@ -16,6 +16,7 @@ def state_with_page():
     state.sessions = {}
     state.shutdown_event = None
     session = MagicMock(spec=Session)
+    session.take_downloads = MagicMock(return_value=[])
     session.name = "default"
     session.last_raw = None
     session.tabs = {"default": MagicMock()}

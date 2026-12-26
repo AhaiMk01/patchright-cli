@@ -70,6 +70,8 @@ def register(name: str):
 DEFAULT_TAB = "default"
 
 MAX_LOG_ENTRIES = 1000
+
+DOWNLOAD_WAIT_SECONDS = 5.0
 # `attach --context=`: "new" creates an Isolated Context inside the Host's
 # Chrome; "host" uses the Host Context (see GLOSSARY.md).
 CDP_CONTEXT_MODES = ("new", "host")
@@ -171,6 +173,7 @@ class Session:
         self.console_messages: list[dict] = []
         self.network_log: list[dict] = []
         self._request_ids = itertools.count()
+        self.unreported_downloads: list = []
         self._pending_dialog_action: tuple | None = None
         # Media features set by `set-color-scheme` and friends, as emulate_media
         # keyword arguments. emulate_media is per Page, so every Page this
@@ -238,6 +241,7 @@ class Session:
         # included, so it is closed when the session may close it.
         page.on("close", lambda *_: self._forget_page(page, outside=True))
         page.on("crash", lambda *_: self._on_crash(page))
+        page.on("download", self._on_download)
 
     def _is_dead(self, page) -> bool:
         return page.is_closed() or page in self._crashed
@@ -393,6 +397,20 @@ class Session:
     def _is_host_page(self, page) -> bool:
         """A Page of the Host's own browsing: in a Host Context, one this Session did not open."""
         return self.uses_host_context and page not in self.own_pages
+
+    def _on_download(self, download) -> None:
+        if not self._is_host_page(download.page):
+            self.unreported_downloads.append(download)
+
+    def take_downloads(self) -> list:
+        tab = self.active_tab
+        if tab.page is not None:
+            taken = [d for d in self.unreported_downloads if d.page is tab.page]
+        else:
+            named = [t.page for t in self.tabs.values() if t.page is not None]
+            taken = [d for d in self.unreported_downloads if d.page not in named]
+        self.unreported_downloads = [d for d in self.unreported_downloads if d not in taken]
+        return taken
 
     def _on_request(self, req, page=None):
         # The Host's own browsing is not ours to record: its requests carry
@@ -755,6 +773,8 @@ class Session:
 
     def push_history(self, url: str) -> None:
         """Record a URL in our navigation history."""
+        if self._history and self._history[self._history_index] == url:
+            return
         self._history = self._history[: self._history_index + 1]
         history = self._history
         history.append(url)
@@ -1174,7 +1194,25 @@ async def _check_navigation(guard: NetworkGuard | None, url: str, web_only: bool
 async def _guarded_goto(guard: NetworkGuard | None, page, url: str, web_only: bool = False) -> None:
     """Navigate `page` to `url` once `guard` (if any) and the request's `web_only` allow it."""
     await _check_navigation(guard, url, web_only)
-    await page.goto(url)
+    downloading = asyncio.Event()
+
+    def on_download(_download) -> None:
+        downloading.set()
+
+    page.on("download", on_download)
+    try:
+        await page.goto(url)
+    except Exception as exc:
+        # The URL was a file: the page stays where it was and the reply names the file.
+        if "Download is starting" not in str(exc):
+            raise
+        # goto can fail before Chrome reports the download. A Host Context never reports it.
+        try:
+            await asyncio.wait_for(downloading.wait(), DOWNLOAD_WAIT_SECONDS)
+        except TimeoutError:
+            raise exc from None
+    finally:
+        page.remove_listener("download", on_download)
 
 
 async def _fetch_cdp_version(cdp_endpoint: str, headers: dict | None, timeout: float = 5) -> dict:
@@ -1740,8 +1778,60 @@ def _printed(raw: str | None) -> str:
     return snapshot_text.trim(raw) + "\n"
 
 
+def _claim_file(directory: Path, name: str) -> Path:
+    name = Path(name.replace("\\", "/")).name
+    if name in ("", ".."):
+        name = "download"
+    directory.mkdir(parents=True, exist_ok=True)
+    for n in itertools.count():
+        path = directory / (f"{Path(name).stem}-{n}{Path(name).suffix}" if n else name)
+        with contextlib.suppress(FileExistsError):
+            path.touch(exist_ok=False)
+            return path
+
+
+async def _save_download(download, directory: Path) -> str:
+    name = download.suggested_filename
+    path = None
+    try:
+        error = await download.failure()
+        if error is None:
+            path = _claim_file(directory, name)
+            await download.save_as(path)
+            await download.delete()
+            return f"- Saved to {path}"
+    except Exception as exc:
+        if path is not None:
+            path.unlink(missing_ok=True)
+        error = str(exc).splitlines()[0]
+    return f"- {name} failed: {error}"
+
+
+async def _with_downloads(session: Session, cwd: str | None, reply: dict) -> dict:
+    downloads = session.take_downloads()
+    if not downloads:
+        return reply
+    directory = Path(cwd or Path.cwd()) / ".patchright-cli"
+    lines = ["### Downloads"]
+    finished = {d: asyncio.ensure_future(d.failure()) for d in downloads}
+    await asyncio.wait(finished.values(), timeout=DOWNLOAD_WAIT_SECONDS)
+    for download, task in finished.items():
+        if task.done():
+            task.exception()
+            lines.append(await _save_download(download, directory))
+        else:
+            task.cancel()
+            session.unreported_downloads.append(download)
+            lines.append(f"- {download.suggested_filename} is still downloading; run `wait 5000` to check again")
+    return {**reply, "output": "\n".join([reply["output"], *lines])}
+
+
 async def _page_info(session: Session, cwd: str | None = None) -> dict:
     """Return standard page info + snapshot after a state-changing command."""
+    return await _with_downloads(session, cwd, await _page_state(session, cwd))
+
+
+async def _page_state(session: Session, cwd: str | None) -> dict:
     page = session.page
     if page is None:
         if session.pages:
@@ -2275,7 +2365,8 @@ async def cmd_snapshot(session: Session, page, args: list, options: dict, cwd: s
         "### Snapshot",
         f"[Snapshot]({snap_path})",
     ]
-    return {"success": True, "output": "\n".join(output_lines), "snapshot_path": snap_path}
+    reply = {"success": True, "output": "\n".join(output_lines), "snapshot_path": snap_path}
+    return await _with_downloads(session, cwd, reply)
 
 
 # `find --role` filters. --name and --description are what get_by_role takes;
@@ -4216,7 +4307,7 @@ async def cmd_wait(session: Session, page, args: list, options: dict, cwd: str |
         return {"success": True, "output": f"URL matched {url_pattern}"}
     ms = int(args[0]) if args else 0
     await asyncio.sleep(ms / 1000)
-    return {"success": True, "output": f"Waited {ms}ms"}
+    return await _with_downloads(session, cwd, {"success": True, "output": f"Waited {ms}ms"})
 
 
 @register("wait-for")

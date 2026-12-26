@@ -23,6 +23,7 @@ def mock_state():
 @pytest.fixture
 def mock_session():
     session = MagicMock(spec=Session)
+    session.take_downloads = MagicMock(return_value=[])
     session.name = "default"
     session.pages = []
     session.current_tab = 0
@@ -1510,7 +1511,7 @@ async def test_attaching_a_page_sends_no_runtime_enable():
     cdp.send.assert_not_awaited()
     assert session._console_sessions == {}
     # The page-event listeners, which involve no CDP domain, stay.
-    assert [call.args[0] for call in page.on.call_args_list] == ["close", "crash", "request", "response"]
+    assert [call.args[0] for call in page.on.call_args_list] == ["close", "crash", "download", "request", "response"]
 
 
 @pytest.mark.asyncio

@@ -15,6 +15,9 @@ class _Page:
     def on(self, event, handler):
         self.handlers.setdefault(event, []).append(handler)
 
+    def remove_listener(self, event, handler):
+        self.handlers[event].remove(handler)
+
     def is_closed(self) -> bool:
         return False
 

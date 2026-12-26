@@ -412,6 +412,10 @@ patchright-cli video-hide-actions       # Stop annotating actions
 patchright-cli pdf --filename=page.pdf
 ```
 
+### Downloads
+
+A file that a page downloads is saved in `.patchright-cli/`, and the reply prints its path. For a large file, run `patchright-cli wait 5000` until the path appears.
+
 ### Network
 ```bash
 patchright-cli network                 # Network request log
