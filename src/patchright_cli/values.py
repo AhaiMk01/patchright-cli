@@ -256,6 +256,7 @@ ARG_KINDS: dict[str, list[tuple[str, object] | None]] = {
     "wait": [("[ms]", Int(0, None, 1000))],
     "tab-select": [("<index>", Int(0, None, 0))],
     "tab-close": [("[index]", Int(0, None, 0))],
+    "adopt": [("<index>", Int(0, None, 2))],
     "set-color-scheme": [("<scheme>", Choice(("dark", "light", "no-preference")))],
     "set-reduced-motion": [("<motion>", Choice(("reduce", "no-preference")))],
     "set-forced-colors": [("<colors>", Choice(("active", "none")))],

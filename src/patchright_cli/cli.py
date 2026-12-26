@@ -942,6 +942,11 @@ COMMAND_SPECS: dict[str, dict] = {
         "summary": "Close tab (no index: default tab only)",
         "examples": ["tab-close", "tab-close 2"],
     },
+    "adopt": {
+        "usage": "adopt <index>",
+        "summary": "Give an open unnamed tab the name in --tab, without reloading it",
+        "examples": ["--tab=report adopt 2"],
+    },
     "tab-select": {
         "usage": "tab-select <index>",
         "summary": "Switch to tab (default tab only)",
@@ -1622,7 +1627,7 @@ COMMAND_CATEGORIES = [
     ("Keyboard", ["press", "keydown", "keyup"]),
     ("Mouse", ["mousemove", "mousedown", "mouseup", "mousewheel"]),
     ("Scroll & Wait", ["scroll", "scroll-to", "wait", "wait-for"]),
-    ("Tabs", ["tab-list", "tab-new", "tab-close", "tab-select"]),
+    ("Tabs", ["tab-list", "tab-new", "tab-close", "tab-select", "adopt"]),
     ("Dialog", ["dialog-accept", "dialog-dismiss"]),
     ("Upload/Resize", ["upload", "resize"]),
     (

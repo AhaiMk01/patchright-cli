@@ -1,4 +1,4 @@
-"""Issue #44: pages that close or crash outside the daemon leave the session."""
+"""Issues #44 and #79: what happens to the session's tabs when a page closes."""
 
 import asyncio
 from unittest.mock import AsyncMock, MagicMock
@@ -363,3 +363,472 @@ async def test_tab_close_by_index_from_a_named_tab_still_closes_that_index():
     assert (await _run(state, "tab-close", ["1"], tab="inbox"))["success"] is True
     b.close.assert_awaited_once()
     a.close.assert_not_awaited()
+
+
+async def _with_named_tab(state, session, name="inbox"):
+    page = _Page(f"https://{name}.test")
+    _opens(session, page)
+    await _run(state, "open", tab=name)
+    return page
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("order", [["mine", "inbox", "spare"], ["spare", "inbox", "mine"]])
+async def test_closing_the_default_page_skips_named_tabs(order):
+    state, session, (mine, spare) = await _state("https://mine.test", "https://spare.test")
+    inbox = await _with_named_tab(state, session)
+    pages = {"mine": mine, "inbox": inbox, "spare": spare}
+    session.pages = [pages[name] for name in order]
+    session.select_page(mine)
+    assert (await _run(state, "tab-close"))["success"] is True
+    assert (await _run(state, "title"))["output"] == "https://spare.test"
+
+
+@pytest.mark.asyncio
+async def test_closing_the_default_page_with_only_named_tabs_left_leaves_it_without_a_page():
+    state, session, _ = await _state("https://mine.test")
+    inbox = await _with_named_tab(state, session)
+    inbox.goto = AsyncMock()
+    assert (await _run(state, "tab-close", ["0"]))["success"] is True
+    reply = await _run(state, "goto", ["https://elsewhere.test"])
+    assert reply["success"] is False and reply["code"] == "target_closed"
+    assert "tab-new" in reply["output"]
+    inbox.goto.assert_not_awaited()
+    assert (await _run(state, "title", tab="inbox"))["output"] == "https://inbox.test"
+
+
+@pytest.mark.asyncio
+async def test_closing_the_default_page_while_a_named_tab_opens_does_not_take_its_page():
+    state, session, _ = await _state("https://mine.test")
+
+    async def close_mine():
+        assert (await _run(state, "tab-close", ["0"]))["success"] is True
+
+    _opens_then(session, _Page("https://inbox.test"), close_mine)
+    await _run(state, "open", tab="inbox")
+    assert (await _run(state, "title"))["code"] == "target_closed"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("caller", [{}, {"tab": "other"}])
+async def test_tab_close_by_index_refuses_another_callers_named_tab(caller):
+    state, session, _ = await _state("https://mine.test")
+    inbox = await _with_named_tab(state, session)
+    await _with_named_tab(state, session, "other")
+    refused = await _run(state, "tab-close", ["1"], **caller)
+    assert refused["success"] is False
+    assert "close --tab inbox" in refused["output"]
+    inbox.close.assert_not_awaited()
+    assert (await _run(state, "title", tab="inbox"))["output"] == "https://inbox.test"
+
+
+@pytest.mark.asyncio
+async def test_a_named_tab_can_close_its_own_index():
+    state, session, _ = await _state("https://mine.test")
+    inbox = await _with_named_tab(state, session)
+    assert (await _run(state, "tab-close", ["1"], tab="inbox"))["success"] is True
+    inbox.close.assert_awaited_once()
+    assert "inbox" not in session.tabs
+
+
+@pytest.mark.asyncio
+async def test_a_named_tab_opened_after_the_last_page_closed_is_not_the_default_tab():
+    state, session, _ = await _state("https://mine.test")
+    assert (await _run(state, "tab-close"))["success"] is True
+    await _with_named_tab(state, session)
+    assert (await _run(state, "title"))["code"] == "target_closed"
+
+
+async def _popup(session, opener, url="https://popup.test"):
+    page = _Page(url)
+    page.opener = AsyncMock(return_value=opener)
+    _page_event_handler(session)(page)
+    for _ in range(3):
+        await asyncio.sleep(0)
+    assert page in session.pages
+    return page
+
+
+@pytest.mark.asyncio
+async def test_a_popup_of_a_named_tab_does_not_move_the_default_tab():
+    state, session, (mine,) = await _state("https://mine.test")
+    inbox = await _with_named_tab(state, session)
+    first = await _popup(session, inbox)
+    await _popup(session, first)  # nor does a popup of that popup
+    assert (await _run(state, "title"))["output"] == "https://mine.test"
+
+
+@pytest.mark.asyncio
+async def test_a_popup_of_the_default_tab_still_becomes_the_default_tab():
+    state, session, (mine,) = await _state("https://mine.test")
+    inbox = await _with_named_tab(state, session)
+    await _popup(session, mine)
+    assert (await _run(state, "title"))["output"] == "https://popup.test"
+    # Selecting a named tab's popup makes it the default caller's, its popups included.
+    theirs = await _popup(session, inbox, "https://theirs.test")
+    assert (await _run(state, "tab-select", [str(session.pages.index(theirs))]))["success"] is True
+    await _popup(session, theirs, "https://next.test")
+    assert (await _run(state, "title"))["output"] == "https://next.test"
+
+
+@pytest.mark.asyncio
+async def test_a_popup_of_the_default_tab_is_followed_while_a_named_tab_opens():
+    state, session, (mine,) = await _state("https://mine.test")
+
+    async def pop():
+        await _popup(session, mine)
+
+    _opens_then(session, _Page("https://inbox.test"), pop)
+    await _run(state, "open", tab="inbox")
+    assert (await _run(state, "title"))["output"] == "https://popup.test"
+
+
+@pytest.mark.asyncio
+async def test_adopt_names_an_open_tab_without_loading_it_again():
+    state, session, _ = await _state("https://mine.test")
+    inbox = await _with_named_tab(state, session)
+    popup = await _popup(session, inbox)
+    popup.goto = popup.reload = AsyncMock()
+    reply = await _run(state, "adopt", ["2"], tab="report")
+    assert reply["success"] is True and "https://popup.test" in reply["output"]
+    popup.goto.assert_not_awaited()
+    assert (await _run(state, "title", tab="report"))["output"] == "https://popup.test"
+    assert (await _run(state, "title", tab="inbox"))["output"] == "https://inbox.test"
+    assert (await _run(state, "title"))["output"] == "https://mine.test"
+    # From here on it is a named tab like any other.
+    assert (await _run(state, "tab-close", ["2"]))["success"] is False
+    assert (await _run(state, "close", tab="report"))["success"] is True
+    popup.close.assert_awaited_once()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("index", "tab", "why"),
+    [
+        ("2", {}, "needs a name"),
+        ("2", {"tab": "inbox"}, "already open"),
+        ("1", {"tab": "report"}, "named tab 'inbox'"),
+        ("0", {"tab": "report"}, "default tab"),
+        ("9", {"tab": "report"}, "Invalid tab index"),
+    ],
+)
+async def test_adopt_refuses_a_tab_or_name_that_is_taken(index, tab, why):
+    state, session, _ = await _state("https://mine.test")
+    inbox = await _with_named_tab(state, session)
+    await _popup(session, inbox)
+    reply = await _run(state, "adopt", [index], **tab)
+    assert reply["success"] is False and why in reply["output"]
+    assert set(session.tabs) == {"default", "inbox"}
+    assert (await _run(state, "title"))["output"] == "https://mine.test"
+
+
+@pytest.mark.asyncio
+async def test_adopt_reuses_the_name_of_a_tab_whose_page_is_gone():
+    state, session, _ = await _state("https://mine.test")
+    inbox = await _with_named_tab(state, session)
+    await _popup(session, inbox)
+    inbox.fire("close")
+    assert (await _run(state, "adopt", ["1"], tab="inbox"))["success"] is True
+    assert (await _run(state, "title", tab="inbox"))["output"] == "https://popup.test"
+
+
+@pytest.mark.asyncio
+async def test_adopting_the_page_of_an_unused_default_tab_moves_that_tab_off_it():
+    state, session, _ = await _state("https://launch.test")
+    session.default_in_use = False
+    assert (await _run(state, "adopt", ["0"], tab="work"))["success"] is True
+    assert (await _run(state, "title"))["code"] == "target_closed"
+    assert (await _run(state, "title", tab="work"))["output"] == "https://launch.test"
+
+
+@pytest.mark.asyncio
+async def test_adopt_refuses_a_tab_of_the_host():
+    state, session, (theirs, ours) = await _state("https://theirs.test", "https://ours.test")
+    session.uses_host_context = True
+    session.own_pages.add(ours)
+    session.select_page(ours)
+    reply = await _run(state, "adopt", ["0"], tab="work")
+    assert reply["success"] is False and "belongs to the Host" in reply["output"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("command", "options"), [("adopt", {"tab": "thief"}), ("tab-select", {}), ("tab-close", {})])
+async def test_a_page_whose_named_tab_is_still_opening_cannot_be_taken(command, options):
+    state, session, _ = await _state("https://mine.test")
+    inbox = _Page("https://inbox.test")
+    replies = []
+
+    async def take():
+        replies.append(await _run(state, command, ["1"], **options))
+
+    _opens_then(session, inbox, take)
+    await _run(state, "open", tab="inbox")
+    assert replies[0]["success"] is False and "still opening" in replies[0]["output"]
+    inbox.close.assert_not_awaited()
+    assert set(session.tabs) == {"default", "inbox"}
+    assert (await _run(state, "title", tab="inbox"))["output"] == "https://inbox.test"
+    assert (await _run(state, "title"))["output"] == "https://mine.test"
+
+
+@pytest.mark.asyncio
+async def test_adopt_refuses_the_name_of_a_tab_that_is_still_opening():
+    state, session, _ = await _state("https://mine.test", "https://spare.test")
+    replies = []
+
+    async def adopt():
+        replies.append(await _run(state, "adopt", ["1"], tab="inbox"))
+
+    _opens_then(session, _Page("https://inbox.test"), adopt)
+    await _run(state, "open", tab="inbox")
+    assert replies[0]["success"] is False and "already open" in replies[0]["output"]
+    # Once it is open, the tab next to it is free to adopt.
+    assert (await _run(state, "adopt", ["1"], tab="spare"))["success"] is True
+
+
+@pytest.mark.asyncio
+async def test_a_page_that_arrived_while_a_named_tab_opened_can_be_selected_afterwards():
+    state, session, _ = await _state("https://mine.test")
+    by_hand = _Page("https://by-hand.test")
+
+    async def person_opens_a_tab():
+        _page_event_handler(session)(by_hand)
+        await asyncio.sleep(0)
+
+    _opens_then(session, _Page("https://inbox.test"), person_opens_a_tab)
+    await _run(state, "open", tab="inbox")
+    index = str(session.pages.index(by_hand))
+    assert (await _run(state, "tab-select", [index]))["success"] is True
+    assert (await _run(state, "title"))["output"] == "https://by-hand.test"
+
+
+@pytest.mark.asyncio
+async def test_closing_our_page_does_not_move_the_default_tab_to_a_page_of_the_host():
+    state, session, (theirs, ours) = await _state("https://theirs.test", "https://ours.test")
+    session.uses_host_context = True
+    session.own_pages.add(ours)
+    session.select_page(ours)
+    assert (await _run(state, "tab-close"))["success"] is True
+    assert (await _run(state, "title"))["code"] == "target_closed"
+    theirs.title.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_closing_the_default_page_does_not_move_it_to_a_named_tabs_popup():
+    state, session, _ = await _state("https://mine.test")
+    inbox = await _with_named_tab(state, session)
+    popup = await _popup(session, inbox)
+    assert (await _run(state, "tab-close", ["0"]))["success"] is True
+    assert (await _run(state, "title"))["code"] == "target_closed"
+    popup.title.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_a_popup_whose_named_opener_closed_before_it_loaded_does_not_move_the_default_tab():
+    state, session, _ = await _state("https://mine.test")
+    await _with_named_tab(state, session)
+    assert (await _run(state, "close", tab="inbox"))["success"] is True
+    await _popup(session, None)  # Patchright no longer knows a closed opener
+    assert (await _run(state, "title"))["output"] == "https://mine.test"
+
+
+@pytest.mark.asyncio
+async def test_a_tab_opened_by_hand_becomes_the_default_tab_in_a_session_without_named_tabs():
+    state, session, _ = await _state("https://mine.test")
+    await _popup(session, None, "https://by-hand.test")
+    assert (await _run(state, "title"))["output"] == "https://by-hand.test"
+
+
+@pytest.mark.asyncio
+async def test_tab_select_refuses_a_named_tab():
+    state, session, _ = await _state("https://mine.test")
+    inbox = await _with_named_tab(state, session)
+    refused = await _run(state, "tab-select", ["1"])
+    assert refused["success"] is False and "--tab=inbox" in refused["output"]
+    inbox.bring_to_front.assert_not_awaited()
+    assert (await _run(state, "title"))["output"] == "https://mine.test"
+
+
+def _slow_popup(session, opener):
+    """Announce a popup whose opener lookup hangs until the returned event is set."""
+    page, found = _Page("https://popup.test"), asyncio.Event()
+
+    async def look_up():
+        await found.wait()
+        return opener
+
+    page.opener = look_up
+    _page_event_handler(session)(page)
+    return page, found
+
+
+@pytest.mark.asyncio
+async def test_a_popup_of_a_popup_waits_until_its_openers_owner_is_known():
+    state, session, _ = await _state("https://mine.test")
+    inbox = await _with_named_tab(state, session)
+    first, found = _slow_popup(session, inbox)
+    second = _Page("https://second.test")
+    second.opener = AsyncMock(return_value=first)
+    _page_event_handler(session)(second)
+    for _ in range(5):
+        await asyncio.sleep(0)
+    assert second not in session.pages
+    found.set()
+    for _ in range(5):
+        await asyncio.sleep(0)
+    assert first in session.pages and second in session.pages
+    assert (await _run(state, "title"))["output"] == "https://mine.test"
+
+
+@pytest.mark.asyncio
+async def test_a_popup_inherits_from_an_opener_that_closed_while_its_owner_was_looked_up():
+    state, session, _ = await _state("https://mine.test")
+    inbox = await _with_named_tab(state, session)
+    first, found = _slow_popup(session, inbox)
+    second = _Page("https://second.test")
+    second.opener = AsyncMock(return_value=first)
+    _page_event_handler(session)(second)
+    await asyncio.sleep(0)
+    first.is_closed = lambda: True
+    first.fire("close")
+    found.set()
+    for _ in range(5):
+        await asyncio.sleep(0)
+    assert first not in session.pages and second in session.pages
+    assert (await _run(state, "title"))["output"] == "https://mine.test"
+
+
+@pytest.mark.asyncio
+async def test_adopt_refuses_a_page_that_a_default_command_is_working_on():
+    state, session, (launch,) = await _state("https://launch.test")
+    session.default_in_use = False
+    release = asyncio.Event()
+
+    async def slow_reload():
+        await release.wait()
+
+    launch.reload = slow_reload
+    running = asyncio.ensure_future(_run(state, "reload"))
+    await asyncio.sleep(0)
+    refused = await _run(state, "adopt", ["0"], tab="work")
+    assert refused["success"] is False and "default tab" in refused["output"]
+    release.set()
+    assert (await running)["success"] is True
+
+
+@pytest.mark.asyncio
+async def test_adopt_refuses_a_page_whose_default_command_still_runs_after_a_popup_took_over():
+    state, session, (mine,) = await _state("https://mine.test")
+    release = asyncio.Event()
+
+    async def slow_reload():
+        await release.wait()
+
+    mine.reload = slow_reload
+    running = asyncio.ensure_future(_run(state, "reload"))
+    await asyncio.sleep(0)
+    await _popup(session, mine)
+    assert (await _run(state, "adopt", ["0"], tab="work"))["success"] is False
+    release.set()
+    await running
+    assert (await _run(state, "adopt", ["0"], tab="work"))["success"] is True
+
+
+@pytest.mark.asyncio
+async def test_adopt_refuses_a_tab_that_tab_new_is_still_loading():
+    state, session, _ = await _state("https://launch.test")
+    session.default_in_use = False
+    new, release = _Page("https://new.test"), asyncio.Event()
+
+    async def slow_goto(*_args, **_kwargs):
+        await release.wait()
+
+    new.goto = slow_goto
+    _opens(session, new)
+    running = asyncio.ensure_future(_run(state, "tab-new", ["https://new.test"]))
+    for _ in range(5):
+        await asyncio.sleep(0)
+    assert session.pages[1] is new
+    assert (await _run(state, "adopt", ["1"], tab="work"))["success"] is False
+    release.set()
+    assert (await running)["success"] is True
+
+
+@pytest.mark.asyncio
+async def test_a_named_tab_that_failed_to_open_changes_nothing_for_the_default_tab():
+    state, session, _ = await _state("https://mine.test")
+    session.context.new_page = AsyncMock(side_effect=RuntimeError("no page"))
+    assert (await _run(state, "open", tab="inbox"))["success"] is False
+    await _popup(session, None, "https://by-hand.test")
+    assert (await _run(state, "title"))["output"] == "https://by-hand.test"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("shared", [False, True])
+@pytest.mark.parametrize("command", ["adopt", "tab-close"])
+async def test_a_page_that_tab_new_is_still_opening_cannot_be_taken(command, shared):
+    state, session, _ = await _state("https://mine.test")
+    if shared:
+        await _with_named_tab(state, session)
+    session.default_in_use = False
+    new, replies = _Page("https://new.test"), []
+
+    async def take():
+        index = str(session.pages.index(new))
+        replies.append(await _run(state, command, [index], **({"tab": "thief"} if command == "adopt" else {})))
+
+    _opens_then(session, new, take)
+    assert (await _run(state, "tab-new"))["success"] is True
+    assert replies[0]["success"] is False and "still opening" in replies[0]["output"]
+    new.close.assert_not_awaited()
+    assert "thief" not in session.tabs
+    assert (await _run(state, "title"))["output"] == "https://new.test"
+
+
+@pytest.mark.asyncio
+async def test_adopt_refuses_a_tab_that_tab_select_is_still_moving_to():
+    state, session, (_, spare) = await _state("https://launch.test", "https://spare.test")
+    session.default_in_use = False
+    release = asyncio.Event()
+
+    async def slow_bring_to_front():
+        await release.wait()
+
+    spare.bring_to_front = slow_bring_to_front
+    running = asyncio.ensure_future(_run(state, "tab-select", ["1"]))
+    await asyncio.sleep(0)
+    await _popup(session, spare)  # the default tab moves on, the command does not
+    assert (await _run(state, "adopt", ["1"], tab="work"))["success"] is False
+    release.set()
+    assert (await running)["success"] is True
+
+
+@pytest.mark.asyncio
+async def test_adopt_refuses_the_popup_a_running_default_command_moved_to():
+    state, session, (launch,) = await _state("https://launch.test")
+    session.default_in_use = False
+    release = asyncio.Event()
+
+    async def slow_reload():
+        await release.wait()
+
+    launch.reload = slow_reload
+    running = asyncio.ensure_future(_run(state, "reload"))
+    await asyncio.sleep(0)
+    await _popup(session, launch)
+    assert (await _run(state, "adopt", ["1"], tab="work"))["success"] is False
+    release.set()
+    await running
+
+
+@pytest.mark.asyncio
+async def test_a_page_that_arrived_during_a_failed_named_open_is_an_ordinary_one():
+    state, session, _ = await _state("https://mine.test")
+
+    async def new_page():
+        await _popup(session, None, "https://by-hand.test")
+        raise RuntimeError("no page")
+
+    session.context.new_page = new_page
+    assert (await _run(state, "open", tab="inbox"))["success"] is False
+    assert (await _run(state, "tab-close", ["0"]))["success"] is True
+    assert (await _run(state, "title"))["output"] == "https://by-hand.test"

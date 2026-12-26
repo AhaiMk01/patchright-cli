@@ -212,7 +212,7 @@ drop <ref> --path=./file.png  # Drop file onto element (HTML5 drop from outside)
 drop <ref> --data="text/plain=hello"  # Drop arbitrary MIME data
 ```
 
-On a link, `click` waits until the page it leads to has loaded, and fails when no page answers within `--timeout-navigation`. A page that answered but still loads by then is no failure. If the click opens a new tab (`target="_blank"`, a script, or `--modifiers=ControlOrMeta`), the reply names the tab under `### New tab`. The default tab moves to it, and `tab-select <index>` goes back. A tab opened with `--tab` stays on its page. The reply does not name a window that was already open and that the link reuses, or a tab that a script opens after the click returned. With `attach --context=host`, a tab from `--modifiers` or a middle click belongs to the user's browser, so the default tab does not move to it. To follow a link without a click, for example when something covers it, read its URL from the snapshot and run `goto <url>`.
+On a link, `click` waits until the page it leads to has loaded, and fails when no page answers within `--timeout-navigation`. A page that answered but still loads by then is no failure. If the click opens a new tab (`target="_blank"`, a script, or `--modifiers=ControlOrMeta`), the reply names the tab under `### New tab`. The default tab moves to it, and `tab-select <index>` goes back. A tab opened with `--tab` stays on its page; `--tab=<new-name> adopt <index>` gives the new tab a name to work in it, as the click loaded it. The reply does not name a window that was already open and that the link reuses, or a tab that a script opens after the click returned. With `attach --context=host`, a tab from `--modifiers` or a middle click belongs to the user's browser, so the default tab does not move to it. To follow a link without a click, for example when something covers it, read its URL from the snapshot and run `goto <url>`.
 
 `click`, `hover`, `check` and `drag` scroll the element into view first. `--scroll=none` fails instead when the element is off-screen; use it when the viewport must not move.
 
@@ -265,10 +265,13 @@ keydown <key> / keyup <key>   # Hold/release key
 ```bash
 tab-list                      # List open tabs
 tab-new <url>                 # Open new tab
-tab-select <index>            # Switch to tab (default tab only; a --tab
-                              # caller is pinned to its own page)
+tab-select <index>            # Switch to an unnamed tab (default tab only;
+                              # a --tab caller is pinned to its own page)
 tab-close [index]             # Close tab (with --context=host, only tabs this session opened;
-                              # a named-tab caller needs an index, or `close --tab <name>`)
+                              # a named-tab caller needs an index, or `close --tab <name>`;
+                              # another caller's named tab closes only by name)
+adopt <index>                 # With --tab=<new-name>: give an open unnamed tab that name,
+                              # without reloading it (not the default tab's page)
 ```
 
 ### Parallel agents: --tab
@@ -341,6 +344,10 @@ highlight <ref> --hide        # Remove overlay; `highlight --hide` clears all
 
 A request keeps its `#<id>` for the whole session, also after `network --clear`. A
 session keeps its latest 1000 requests and its latest 1000 console messages.
+
+The log has the requests of a tab that a click opens, from its first one. The
+exception is a tab from a middle click or `--modifiers=ControlOrMeta`: Chrome
+sends its first request before Patchright can see it, so the log starts after it.
 
 The first `console` call starts CDP Runtime capture across this session's existing
 and future pages, including popups. Earlier messages are unavailable: call it
@@ -509,6 +516,7 @@ tab-list                                # List tabs
 tab-new [url]                           # Open new tab
 tab-close [index]                       # Close tab (no index: default tab only)
 tab-select <index>                      # Switch to tab (default tab only)
+adopt <index>                           # Give an open unnamed tab the name in --tab, without reloading it
 
 # Dialog
 dialog-accept [text]                    # Accept next dialog

@@ -1013,12 +1013,16 @@ LINKS_PAGE = """<title>links</title>
 <a href="/hang" onclick="setTimeout(() => { document.querySelector('iframe').src = '/other' }, 100)">hang</a><br>
 <a href="#" onclick="document.querySelector('iframe').src = '/slow'; setTimeout(() => window.open('/quick'), 300)">delayed</a><br>
 <a href="/204">nothing</a><br>
+<a href="/popup" target="_blank">popup</a><br>
 <a href="/plain" onclick="event.preventDefault(); setTimeout(() => window.open('/quick'), 500)">later</a><br>
 <a href="file:///secret">secret</a><br>
 <a href="/blank" target="_blank"><span id="host"></span></a>
 <script>host.attachShadow({mode: "open"}).innerHTML = "<button>shadow</button>"</script>
 <svg width="99" height="20"><a xlink:href="/blank" target="_blank"><text y="15">vector</text></a></svg>
 <button onclick="history.pushState(0, '', '/state')">push</button>
+<button onclick="window.open('/popup')">window</button>
+<button onclick="window.open('/popup', '_blank', 'noopener')">detached</button>
+<button onclick="window.open('/blank')">lazy</button>
 <iframe src="/frame"></iframe>
 """
 
@@ -1060,6 +1064,8 @@ def links_site(_links_requests):
                 "/frame": '<a href="/slow">framed</a>',
                 "/slow": "<title>slow</title><img src='/image'>",
                 "/file": "a,b",
+                "/popup": """<title>popup</title><script>
+                    const xhr = new XMLHttpRequest(); xhr.open('GET', '/popup-data', false); xhr.send()</script>""",
             }.get(self.path, f"<title>{self.path[1:]}</title><p>{self.headers.get('Referer')}</p>")
             self.send_response(204 if self.path == "/204" else 200)
             self.send_header("Content-Type", "text/html")
@@ -1170,6 +1176,78 @@ class TestLinkClicks:
         named.join()
         assert self.title() == "quick"
         assert self.title(tab="inbox") == "links"
+
+    @pytest.mark.parametrize("tab", [{}, {"tab": "inbox"}])
+    def test_the_log_has_a_new_tabs_requests_from_its_first(self, tab):
+        if tab:
+            self.run("open", self.site, **tab)
+        self.run("network", clear=True)
+        self.click("popup", **tab)
+        logged = {r["url"].removeprefix(self.site): r["status"] for r in self.run("network")["data"]}
+        assert logged == {"/popup": 200, "/popup-data": 200}
+
+    def test_closing_the_default_tab_leaves_a_named_tabs_page_alone(self):
+        self.run("open", self.site, tab="inbox")
+        refused = self.run("tab-close", "1")
+        assert refused["success"] is False and "close --tab inbox" in refused["output"]
+        assert self.run("tab-close", "0")["success"] is True
+        assert self.run("goto", f"{self.site}/plain")["code"] == "target_closed"
+        assert self.title(tab="inbox") == "links"
+        self.run("tab-new", f"{self.site}/plain")
+        assert self.title() == "plain"
+
+    @pytest.mark.parametrize("name", ["window", "detached"])
+    def test_a_window_from_a_button_moves_only_the_tab_that_clicked(self, name):
+        self.run("open", f"{self.site}/plain", tab="other")
+        self.run("open", self.site, tab="inbox")
+        for tab, title in ({"tab": "inbox"}, "links"), ({}, "popup"):
+            self.wait_for_tabs(self.press_button(name, **tab) + 1)
+            assert self.title() == title
+
+    def press_button(self, name, **tab):
+        """Click a button that opens a window. Returns how many tabs there were before."""
+        before = len(self.tabs())
+        ref = self.run("find", role="button", name=name, exact=True, **tab)["data"][0]["ref"]
+        assert self.run("click", ref, **tab)["success"] is True
+        return before
+
+    def wait_for_tabs(self, count):
+        deadline = time.monotonic() + 5
+        while len(self.tabs()) != count and time.monotonic() < deadline:
+            time.sleep(0.05)
+        assert len(self.tabs()) == count
+
+    def test_a_window_that_loads_after_its_named_tab_closed_does_not_move_the_default_tab(self, links_requests):
+        self.run("open", self.site, tab="inbox")
+        self.press_button("lazy", tab="inbox")
+        assert links_requests.wait_for("/blank")
+        assert self.run("close", tab="inbox")["success"] is True
+        assert self.tabs() == ["/"]  # the window has not answered yet
+        self.wait_for_tabs(2)
+        assert self.title() == "links"
+
+    def test_closing_the_default_tab_leaves_a_named_tabs_window_alone(self):
+        self.run("open", self.site, tab="inbox")
+        self.press_button("window", tab="inbox")
+        self.wait_for_tabs(3)
+        assert self.run("tab-close", "0")["success"] is True
+        assert self.run("title")["code"] == "target_closed"
+        refused = self.run("tab-select", "0")
+        assert refused["success"] is False and "--tab=inbox" in refused["output"]
+        assert self.run("tab-select", "1")["success"] is True
+        assert self.title() == "popup"
+
+    def test_adopt_works_in_the_tab_a_click_opened_as_it_loaded(self, links_requests):
+        self.run("open", self.site, tab="inbox")
+        output = self.click("quick", tab="inbox")
+        assert "`--tab=<new-name> adopt 2`" in output
+        assert self.run("adopt", "2", tab="report")["success"] is True
+        referer = self.run("eval", "document.querySelector('p').textContent", tab="report")["output"]
+        assert json.loads(referer) == f"{self.site}/"
+        assert links_requests.count("/quick") == 1
+        assert [self.title(), self.title(tab="inbox")] == ["links", "links"]
+        assert self.run("close", tab="report")["success"] is True
+        assert self.tabs() == ["/", "/"]
 
     def ref_in_snapshot(self, name):
         """The ref of a link, also of one in the iframe, where `find` does not look."""
