@@ -1022,6 +1022,7 @@ LINKS_PAGE = """<title>links</title>
 <button onclick="history.pushState(0, '', '/state')">push</button>
 <button onclick="window.open('/popup')">window</button>
 <button onclick="window.open('/popup', '_blank', 'noopener')">detached</button>
+<button onclick="window.open('/blank')">lazy</button>
 <iframe src="/frame"></iframe>
 """
 
@@ -1200,14 +1201,41 @@ class TestLinkClicks:
         self.run("open", f"{self.site}/plain", tab="other")
         self.run("open", self.site, tab="inbox")
         for tab, title in ({"tab": "inbox"}, "links"), ({}, "popup"):
-            before = len(self.tabs())
-            ref = self.run("find", role="button", name=name, exact=True, **tab)["data"][0]["ref"]
-            assert self.run("click", ref, **tab)["success"] is True
-            deadline = time.monotonic() + 5
-            while len(self.tabs()) == before and time.monotonic() < deadline:
-                time.sleep(0.05)
-            assert len(self.tabs()) == before + 1
+            self.wait_for_tabs(self.press_button(name, **tab) + 1)
             assert self.title() == title
+
+    def press_button(self, name, **tab):
+        """Click a button that opens a window. Returns how many tabs there were before."""
+        before = len(self.tabs())
+        ref = self.run("find", role="button", name=name, exact=True, **tab)["data"][0]["ref"]
+        assert self.run("click", ref, **tab)["success"] is True
+        return before
+
+    def wait_for_tabs(self, count):
+        deadline = time.monotonic() + 5
+        while len(self.tabs()) != count and time.monotonic() < deadline:
+            time.sleep(0.05)
+        assert len(self.tabs()) == count
+
+    def test_a_window_that_loads_after_its_named_tab_closed_does_not_move_the_default_tab(self, links_requests):
+        self.run("open", self.site, tab="inbox")
+        self.press_button("lazy", tab="inbox")
+        assert links_requests.wait_for("/blank")
+        assert self.run("close", tab="inbox")["success"] is True
+        assert self.tabs() == ["/"]  # the window has not answered yet
+        self.wait_for_tabs(2)
+        assert self.title() == "links"
+
+    def test_closing_the_default_tab_leaves_a_named_tabs_window_alone(self):
+        self.run("open", self.site, tab="inbox")
+        self.press_button("window", tab="inbox")
+        self.wait_for_tabs(3)
+        assert self.run("tab-close", "0")["success"] is True
+        assert self.run("title")["code"] == "target_closed"
+        refused = self.run("tab-select", "0")
+        assert refused["success"] is False and "--tab=inbox" in refused["output"]
+        assert self.run("tab-select", "1")["success"] is True
+        assert self.title() == "popup"
 
     def test_adopt_works_in_the_tab_a_click_opened_as_it_loaded(self, links_requests):
         self.run("open", self.site, tab="inbox")

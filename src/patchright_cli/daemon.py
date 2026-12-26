@@ -162,13 +162,20 @@ class Session:
         # otherwise slide onto a neighbour, and the next command would run on
         # someone else's tab. Cleared only by select_page.
         self._current_gone = False
-        # Named tabs being opened right now. Their pages arrive through the
-        # context's page event like any other; they must not become the
-        # default tab's page.
-        self._opening_named = 0
-        # Named tabs' pages, and the popups that came from them. A popup of one
-        # of these is not the default caller's.
+        # Names of the tabs being opened right now, and the pages that arrived
+        # meanwhile and may be theirs. Such a page is in `pages`, but `tabs`
+        # does not name its owner yet.
+        self._opening_names: list[str] = []
+        self._arriving_pages: weakref.WeakSet = weakref.WeakSet()
+        # Named tabs' pages, and the popups that came from them. The default
+        # tab never moves to one of these on its own.
         self._named_callers_pages: weakref.WeakSet = weakref.WeakSet()
+        self._had_named_tabs = False
+        # New pages whose owner is still being looked up. A popup waits here for
+        # its opener's, since it inherits it.
+        self._placing: dict[object, asyncio.Event] = {}
+        # How many commands are running in the default tab right now.
+        self._default_commands = 0
         self.link_clicks = LinkClicks()
         # A renderer crash leaves page.is_closed() False, so crashes are remembered here.
         self._crashed: weakref.WeakSet = weakref.WeakSet()
@@ -276,12 +283,20 @@ class Session:
         self._watch_page(page)
         if self._is_dead(page):
             return
-        link, named = await self._link_that_opened(page)
+        self._placing[page] = asyncio.Event()
+        link = None
         try:
+            link, named = await self._link_that_opened(page)
             await self._take_in_page(page, link, named)
         finally:
+            self._placed(page)
             if link is not None:
                 link.tab_ready(page)
+
+    def _placed(self, page) -> None:
+        """The owner of `page` is settled: let the popups it opened go on."""
+        if (placing := self._placing.pop(page, None)) is not None:
+            placing.set()
 
     async def _link_that_opened(self, page) -> tuple[LinkClick | None, bool | None]:
         """See LinkClicks.take_tab."""
@@ -302,24 +317,33 @@ class Session:
             opener = await page.opener()
         except Exception:
             opener = None
+        if (placing := self._placing.get(opener)) is not None:
+            await placing.wait()
         if self.uses_host_context and opener is not None and opener in self.own_pages:
             self.own_pages.add(page)
+        tracked = page in self.pages
+        if not tracked:
+            if opener is None and self._opening_names:
+                self._arriving_pages.add(page)
+            if named is None:
+                # A page without an opener: one that a command or a person
+                # opened, or a popup whose opener closed before it loaded. The
+                # last may be a named tab's, so it is not taken for the default's.
+                named = self._had_named_tabs if opener is None else opener in self._named_callers_pages
+            if named:
+                self._named_callers_pages.add(page)
+        self._placed(page)
         self._claim_requests(page)
         if self._is_dead(page):
             if page in self._crashed and self.may_close_page(page):
                 # Ownership is only known now, after the crash handler ran.
                 asyncio.ensure_future(self._close_quietly(page))
             return
-        if page not in self.pages:
+        if not tracked:
             # A named tab's page belongs to that tab. While the default tab's
             # page is gone, a new page came from some other tab. Taking either
             # would put the default caller on someone else's tab.
             # A tab the Host opened is not the default caller's either.
-            if named is None:
-                # A page that a command opens has no opener.
-                named = self._opening_named > 0 if opener is None else opener in self._named_callers_pages
-            if named:
-                self._named_callers_pages.add(page)
             if self._current_gone or named or self._is_host_page(page):
                 self.pages.append(page)
             else:
@@ -468,6 +492,11 @@ class Session:
             self.network_log += [e for e in waiting if self._page_of(e["_request"]) is page]
             self.network_log.sort(key=lambda e: e["id"])
             del self.network_log[:-MAX_LOG_ENTRIES]
+
+    def clear_requests(self) -> None:
+        """Empty the request log, including requests whose page is not known yet."""
+        self.network_log.clear()
+        self._unclaimed_requests.clear()
 
     def _on_request(self, req):
         if req.service_worker:
@@ -641,11 +670,15 @@ class Session:
             return existing
         # Leaves the default tab's page alone: whatever it does meanwhile (a
         # close outside, a tab-select) stands.
-        self._opening_named += 1
+        self._had_named_tabs = True
+        self._opening_names.append(name)
         try:
             page = await self.new_page(background=background)
         finally:
-            self._opening_named -= 1
+            self._opening_names.remove(name)
+            if not self._opening_names:
+                self._arriving_pages.clear()
+        self._arriving_pages.discard(page)
         tab = Tab(name, page)
         if self._is_dead(page):
             tab.gone = True
@@ -655,8 +688,20 @@ class Session:
         self._named_callers_pages.add(page)
         return tab
 
+    def named_owner(self, page) -> str | None:
+        """The name of the named tab that `page` belongs to, if any."""
+        return next((name for name, tab in self.tabs.items() if tab.page is page), None)
+
+    def is_opening(self, name: str) -> bool:
+        return name in self._opening_names
+
+    def may_be_opening(self, page) -> bool:
+        """Whether `page` may belong to a named tab that is still being opened."""
+        return page in self._arriving_pages
+
     def adopt_page(self, name: str, page) -> None:
         """Make `page`, which no named tab owns, the named tab `name`."""
+        self._had_named_tabs = True
         was_default = page is self._default_page
         self.tabs[name] = Tab(name, page)
         self._named_callers_pages.add(page)
@@ -704,6 +749,20 @@ class Session:
         others = sum(1 for page in self.pages if id(page) not in named)
         return (len(named) + others, 0) if self.default_in_use else (len(named), others)
 
+    @contextlib.contextmanager
+    def default_tab_command(self):
+        """Hold the default tab's page for a command that works on it, until the command ends."""
+        self._default_commands += 1
+        try:
+            yield
+        finally:
+            self._default_commands -= 1
+
+    @property
+    def default_tab_busy(self) -> bool:
+        """Whether anyone works in the default tab, or a command is running there."""
+        return self.default_in_use or self._default_commands > 0
+
     def note_default_tab_use(self, succeeded: bool, pageless: bool) -> None:
         """Record that a command just worked in the default tab, if it really did.
 
@@ -727,16 +786,16 @@ class Session:
             self.pages.append(page)
         self.current_tab = self.pages.index(page)
         self._current_gone = False
-        if all(tab.page is not page for tab in self.tabs.values()):
+        if self.named_owner(page) is None:
             self._named_callers_pages.discard(page)
 
     def _forget_page(self, page, *, outside: bool = False) -> None:
         """Stop tracking `page`. Every removal goes through here; idempotent.
 
         When a command closed the default tab's page, the default tab moves on
-        to the nearest page no named tab owns. `outside` means Chrome reported
-        it closed or crashed instead: then the default tab does not move, and a
-        named tab on it is marked gone.
+        (see _move_default_near). `outside` means Chrome reported it closed or
+        crashed instead: then the default tab does not move, and a named tab on
+        it is marked gone.
         """
         self._console_sessions.pop(id(page), None)
         if outside:
@@ -760,12 +819,21 @@ class Session:
         self.current_tab = max(0, min(self.current_tab, len(self.pages) - 1))
 
     def _move_default_near(self, index: int) -> None:
-        """Move the default tab to the first page from `index` on that no named tab owns, else the last before it."""
-        named = [tab.page for tab in self.tabs.values()]
+        """Move the default tab to the first eligible page from `index` on, else the last before it.
+
+        Eligible is a page this session opened that did not come from a named
+        tab. Without one the default tab has no page, and the caller picks.
+        """
         candidates = itertools.chain(range(index, len(self.pages)), range(index - 1, -1, -1))
-        successor = next((i for i in candidates if self.pages[i] not in named), None)
-        # While a named tab opens, one of the pages may be its own, not in `tabs` yet.
-        if successor is None or self._opening_named:
+        successor = next(
+            (
+                i
+                for i in candidates
+                if self.pages[i] not in self._named_callers_pages and not self._is_host_page(self.pages[i])
+            ),
+            None,
+        )
+        if successor is None:
             self._current_gone = True
         else:
             self.current_tab = successor
@@ -3110,6 +3178,13 @@ async def cmd_tab_new(session: Session, page, args: list, options: dict, cwd: st
     return await _page_info(session, cwd)
 
 
+def _still_opening_reply(idx: int) -> dict:
+    return {
+        "success": False,
+        "output": f"Tab {idx} may belong to a named tab that is still opening.\nhelp: run `tab-list`, then try again",
+    }
+
+
 @register("tab-close")
 async def cmd_tab_close(session: Session, page, args: list, options: dict, cwd: str | None, state: DaemonState) -> dict:
     name = session.active_tab.name
@@ -3138,7 +3213,9 @@ async def cmd_tab_close(session: Session, page, args: list, options: dict, cwd: 
             "success": False,
             "output": f"Tab {idx} belongs to the Host; this session uses the Host Context and only closes its own.",
         }
-    owner = next((name for name, tab in session.tabs.items() if tab.page is page), None)
+    if session.may_be_opening(page):
+        return _still_opening_reply(idx)
+    owner = session.named_owner(page)
     if owner is not None and owner != name:
         # Indexes shift when any caller opens or closes a tab, so this one may
         # have meant another page when the caller read it.
@@ -3176,11 +3253,23 @@ async def cmd_tab_select(
             ),
         }
     idx = int(args[0])
-    if 0 <= idx < len(session.pages):
-        session.select_page(session.pages[idx])
-        await session.pages[idx].bring_to_front()
-        return await _page_info(session, cwd)
-    return {"success": False, "output": f"Invalid tab index: {idx}"}
+    if not (0 <= idx < len(session.pages)):
+        return {"success": False, "output": f"Invalid tab index: {idx}"}
+    target = session.pages[idx]
+    if session.may_be_opening(target):
+        return _still_opening_reply(idx)
+    owner = session.named_owner(target)
+    if owner is not None:
+        return {
+            "success": False,
+            "output": (
+                f"Tab {idx} is the named tab '{owner}', and the default tab only moves to unnamed tabs.\n"
+                f"help: run `--tab={owner} <command>` to work in it"
+            ),
+        }
+    session.select_page(target)
+    await target.bring_to_front()
+    return await _page_info(session, cwd)
 
 
 # -- Cookies -----------------------------------------------------------------
@@ -3504,7 +3593,7 @@ async def cmd_network(session: Session, page, args: list, options: dict, cwd: st
         lines.append(f"#{r['id']} {r['method']}{status_part} {r['url']} [{r['resource']}]")
         data.append({"id": r["id"], "method": r["method"], "status": status, "url": r["url"]})
     if options.get("clear"):
-        session.network_log.clear()
+        session.clear_requests()
     if not lines:
         hint = "" if include_static else " (static resources hidden; add --static to include them)"
         lines = [f"0 network requests in this session{hint}"]
@@ -4875,17 +4964,19 @@ async def _adopt(session: Session, name: str, idx: int, cwd: str | None) -> dict
     if name == DEFAULT_TAB:
         return refuse(f"adopt needs a name for the tab.\nhelp: run `--tab=<new-name> adopt {idx}`", exit_code=2)
     taken = session.tabs.get(name)
-    if taken is not None and not taken.gone:
+    if session.is_opening(name) or (taken is not None and not taken.gone):
         return refuse(f"Tab '{name}' is already open.\nhelp: run `--tab=<new-name> adopt {idx}` with a new name")
     if not (0 <= idx < len(session.pages)):
         return refuse(f"Invalid tab index: {idx}")
     page = session.pages[idx]
     if session._is_host_page(page):
         return refuse(f"Tab {idx} belongs to the Host; adopt only takes tabs this session opened.")
-    owner = next((n for n, tab in session.tabs.items() if tab.page is page), None)
+    if session.may_be_opening(page):
+        return _still_opening_reply(idx)
+    owner = session.named_owner(page)
     if owner is not None:
         return refuse(f"Tab {idx} is already the named tab '{owner}'.\nhelp: run `--tab={owner} <command>` to use it")
-    if page is session._default_page and session.default_in_use:
+    if page is session._default_page and session.default_tab_busy:
         return refuse(
             f"Tab {idx} is the default tab's page, which callers without --tab work on.\n"
             "help: move the default tab off it first, with `tab-select <index>` or `tab-new`"
@@ -5383,18 +5474,20 @@ async def _run_command(state: DaemonState, msg: dict) -> dict:
         if page is None and cmd not in _PAGELESS:
             return _no_page_reply()
 
-        if page is not None:
-            await _apply_timeouts(page, options)
-            await _draw_action_callout(session, page, cmd, args)
-        succeeded = False
-        try:
-            result = await handler(session, page, args, options, cwd, state)
-            succeeded = bool(result.get("success"))
-        finally:
-            if tab_name == DEFAULT_TAB and cmd in _PAGE_COMMANDS:
-                # Someone works in the default tab now, even if the session was
-                # opened only through --tab: closing the last named tab must not end it.
-                session.note_default_tab_use(succeeded, cmd in _PAGELESS)
+        in_default_tab = tab_name == DEFAULT_TAB and cmd in _PAGE_COMMANDS
+        with session.default_tab_command() if in_default_tab else contextlib.nullcontext():
+            if page is not None:
+                await _apply_timeouts(page, options)
+                await _draw_action_callout(session, page, cmd, args)
+            succeeded = False
+            try:
+                result = await handler(session, page, args, options, cwd, state)
+                succeeded = bool(result.get("success"))
+            finally:
+                if in_default_tab:
+                    # Someone works in the default tab now, even if the session was
+                    # opened only through --tab: closing the last named tab must not end it.
+                    session.note_default_tab_use(succeeded, cmd in _PAGELESS)
         if result.get("success") and session._codegen is not None and cmd in _CODEGEN_RECORDABLE:
             args_quoted = [f'"{a}"' if " " in a else a for a in args]
             opt_parts = []

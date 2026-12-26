@@ -1,3 +1,4 @@
+import asyncio
 from unittest.mock import AsyncMock, MagicMock
 
 import pytest
@@ -198,3 +199,36 @@ async def test_a_host_pages_own_requests_are_not_kept(host):
     context.request("https://bank.example/login", theirs)
     assert await _urls(state) == []
     assert session._unclaimed_requests == []
+
+
+@pytest.mark.asyncio
+async def test_clear_also_drops_requests_whose_tab_is_not_known_yet(host):
+    state, session, context, _theirs, ours = host
+    popup = _Page()
+    popup.opener = AsyncMock(return_value=ours)
+    context.request("https://site.example/before", popup)
+    await _run(state, "requests", clear=True)
+    context.request("https://site.example/after", popup)
+    await session._on_new_page(popup)
+    assert await _urls(state) == ["https://site.example/after"]
+
+
+@pytest.mark.asyncio
+async def test_a_popup_of_our_popup_is_ours_even_when_it_is_looked_up_first(host):
+    state, session, context, _theirs, ours = host
+    first, second, found = _Page(), _Page(), asyncio.Event()
+
+    async def look_up():
+        await found.wait()
+        return ours
+
+    first.opener = look_up
+    second.opener = AsyncMock(return_value=first)
+    context.request("https://site.example/second", second)
+    arrivals = [asyncio.ensure_future(session._on_new_page(p)) for p in (first, second)]
+    for _ in range(5):
+        await asyncio.sleep(0)
+    found.set()
+    await asyncio.gather(*arrivals)
+    assert await _urls(state) == ["https://site.example/second"]
+    assert session.may_close_page(second)

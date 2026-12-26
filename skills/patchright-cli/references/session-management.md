@@ -138,8 +138,9 @@ What counts as in use:
 `tab-close <index>` refuses another caller's named tab, because indexes shift
 when anyone opens or closes a tab. Close a named tab by name. When `tab-close`
 closes the default tab's page, the default tab moves to the nearest unnamed
-page. If only named tabs are left, it has no page, and commands without `--tab`
-fail until `tab-new` or `tab-select`.
+page. It does not move to a tab that a named tab opened, or to one of the Host's
+tabs. If nothing else is left, it has no page, and commands without `--tab` fail
+until `tab-new` or `tab-select`.
 
 If `tab-close` removes the default tab's last page, only the named tabs keep
 the session open, and closing the last of them closes it. If `tab-close`
@@ -152,8 +153,9 @@ someone else's page.
 Named tabs are pinned to their own page, so `tab-select` and popups cannot move
 them; `tab-select` addressed to a named tab is refused rather than silently
 moving somebody else's page. The default tab still follows the index-based
-`tab-select`, and the popups of its own page. A popup that came from a named tab
-stays unnamed and does not move the default tab.
+`tab-select`, which refuses a named tab, and the popups of its own page. A popup
+that came from a named tab stays unnamed and does not move the default tab. Nor
+does a tab that a person opens by hand, once the session has had a named tab.
 
 `--tab=<new-name> adopt <index>` gives an open unnamed tab a name, so its caller
 can work in it. The page is not loaded again, so what the click sent (the
