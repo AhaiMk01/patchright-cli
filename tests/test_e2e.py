@@ -1226,6 +1226,15 @@ class TestLinkClicks:
         self.wait_for_tabs(2)
         assert self.title() == "links"
 
+    def test_a_window_that_loads_after_the_default_page_closed_is_the_default_callers(self, links_requests):
+        self.run("open", self.site, tab="inbox")
+        self.run("tab-new", self.site)
+        self.press_button("lazy")
+        assert links_requests.wait_for("/blank")
+        assert self.run("tab-close")["success"] is True
+        self.wait_for_tabs(3)
+        assert self.title() == "blank"
+
     def test_closing_the_default_tab_leaves_a_named_tabs_window_alone(self):
         self.run("open", self.site, tab="inbox")
         self.press_button("window", tab="inbox")

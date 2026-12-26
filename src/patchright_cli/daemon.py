@@ -32,7 +32,7 @@ from urllib.parse import unquote, urlparse
 from patchright_cli import daemon_pid, protocol, snapshot_text, values
 from patchright_cli.background import browser_context_id, launch_background, new_background_page
 from patchright_cli.debugger import SessionDebugger
-from patchright_cli.link_click import LinkClick, LinkClicks, target_id
+from patchright_cli.link_click import LinkClick, LinkClicks, detach_soon, target_info
 from patchright_cli.protocol import DEFAULT_PICK_WAIT, DEFAULT_PORT, read_daemon_token, token_path
 from patchright_cli.snapshot import EMPTY_SNAPSHOT, ai_snapshot, is_target_closed, probe_ref, save_snapshot
 from patchright_cli.snapshot_text import SnapshotIndex, has_ref, normalize_ref, render_hits
@@ -72,6 +72,8 @@ def register(name: str):
 DEFAULT_TAB = "default"
 
 MAX_LOG_ENTRIES = 1000
+# How many closed pages a session remembers, for popups of theirs that have not loaded yet.
+MAX_CLOSED_OPENERS = 100
 
 DOWNLOAD_WAIT_SECONDS = 5.0
 # `attach --context=`: "new" creates an Isolated Context inside the Host's
@@ -174,6 +176,9 @@ class Session:
         # New pages whose owner is still being looked up. A popup waits here for
         # its opener's, since it inherits it.
         self._placing: dict[object, asyncio.Event] = {}
+        # Pages by the id of their main frame. A popup still names its opener's
+        # frame when the opener has closed and Patchright no longer knows it.
+        self._pages_by_frame: dict[str, object] = {}
         # The page of each command running in the default tab right now. The
         # default tab can move on to a popup before the command ends.
         self._default_command_pages: list = []
@@ -287,8 +292,8 @@ class Session:
         self._placing[page] = asyncio.Event()
         link = None
         try:
-            link, named = await self._link_that_opened(page)
-            await self._take_in_page(page, link, named)
+            opener, link, named = await self._origin_of(page)
+            await self._take_in_page(page, opener, link, named)
         finally:
             self._placed(page)
             if link is not None:
@@ -299,37 +304,58 @@ class Session:
         if (placing := self._placing.pop(page, None)) is not None:
             placing.set()
 
-    async def _link_that_opened(self, page) -> tuple[LinkClick | None, bool | None]:
-        """See LinkClicks.take_tab."""
-        if self.link_clicks.expects_tabs:
-            with contextlib.suppress(Exception):
-                cdp = await self.context.new_cdp_session(page)
-                try:
-                    link, named = self.link_clicks.take_tab(await target_id(cdp))
-                    with contextlib.suppress(Exception):
-                        await self.link_clicks.forget_closed(cdp)
-                    return link, named
-                finally:
-                    await cdp.detach()
-        return None, None
-
-    async def _take_in_page(self, page, link: LinkClick | None, named: bool | None) -> None:
+    async def _origin_of(self, page) -> tuple[object | None, LinkClick | None, bool | None]:
+        """The page that opened `page`, and the link click that did (see LinkClicks.take_tab)."""
+        info, link, named = await self._identify(page)
         try:
             opener = await page.opener()
         except Exception:
             opener = None
+        if opener is None:
+            # An iframe's frame is not among these, so its popup stays unknown.
+            opener = self._pages_by_frame.get(info.get("openerFrameId"))
+        return opener, link, named
+
+    async def _identify(self, page) -> tuple[dict, LinkClick | None, bool | None]:
+        """Remember `page` by its main frame. Returns its CDP target info, and the click that waits for it.
+
+        Does nothing in a session where every page is the default caller's: no CDP session without a use for it.
+        """
+        shared = self.uses_host_context or self._had_named_tabs or self._named_tab_opening
+        if not (shared or self.link_clicks.expects_tabs):
+            return {}, None, None
+        with contextlib.suppress(Exception):
+            cdp = await self.context.new_cdp_session(page)
+            try:
+                info = await target_info(cdp)
+                link, named = self.link_clicks.take_tab(info["targetId"])
+                with contextlib.suppress(Exception):
+                    await self.link_clicks.forget_closed(cdp)
+            finally:
+                detach_soon(cdp)
+            # A page's target has the id of its main frame, also after it went to another site.
+            self._pages_by_frame[info["targetId"]] = page
+            closed = [frame for frame, known in self._pages_by_frame.items() if self._is_dead(known)]
+            for frame in closed[:-MAX_CLOSED_OPENERS]:
+                del self._pages_by_frame[frame]
+            return info, link, named
+        return {}, None, None
+
+    async def _take_in_page(self, page, opener, link: LinkClick | None, named: bool | None) -> None:
         if (placing := self._placing.get(opener)) is not None:
             await placing.wait()
         if self.uses_host_context and opener is not None and opener in self.own_pages:
             self.own_pages.add(page)
         tracked = page in self.pages
         if not tracked:
-            if opener is None and self._opening:
+            # A link click already knows its tab, which has no opener after a Ctrl+click.
+            arriving = opener is None and named is None and bool(self._opening)
+            if arriving:
                 self._arriving_pages.add(page)
             if named is None:
                 # A page without an opener: one that a command or a person
-                # opened, or a popup whose opener closed before it loaded. The
-                # last may be a named tab's, so it is not taken for the default's.
+                # opened, or a popup of an iframe whose page has closed. The last
+                # may be a named tab's, so it is not taken for the default's.
                 if opener is None:
                     named = self._had_named_tabs or self._named_tab_opening
                 else:
@@ -347,8 +373,9 @@ class Session:
             # A named tab's page belongs to that tab. While the default tab's
             # page is gone, a new page came from some other tab. Taking either
             # would put the default caller on someone else's tab.
-            # A tab the Host opened is not the default caller's either.
-            if self._current_gone or named or self._is_host_page(page):
+            # A tab the Host opened is not the default caller's either. One that a
+            # command is opening is that command's to select, once it is ready.
+            if self._current_gone or named or arriving or self._is_host_page(page):
                 self.pages.append(page)
             else:
                 self.select_page(page)
