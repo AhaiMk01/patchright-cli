@@ -19,6 +19,7 @@ from pathlib import Path
 
 from patchright_cli import __version__, protocol, values
 from patchright_cli.protocol import (
+    DEFAULT_CDP_TIMEOUT,
     DEFAULT_PICK_WAIT,
     DEFAULT_PORT,
     PROTOCOL_VERSION,
@@ -540,9 +541,12 @@ def _socket_timeout(command: str, options: dict, args: list | tuple = ()) -> flo
     elif command == "show" and options.get("annotate"):
         default_wait = 300
     else:
-        limits = [_milliseconds(options.get(flag)) for flag in _page_waits(command, args, options)]
         if command == "attach":
-            limits.append(_milliseconds(options.get("cdp-timeout")))
+            # A guarded attach spends the CDP timeout twice: on /json/version, then on the WebSocket.
+            guarded = options.get("web-only") or options.get("block-networks") not in (None, "", "none")
+            limits = [_milliseconds(options.get("cdp-timeout", DEFAULT_CDP_TIMEOUT))] * (2 if guarded else 1)
+        else:
+            limits = [_milliseconds(options.get(flag)) for flag in _page_waits(command, args, options)]
         if 0 in limits:
             return None
         if command == "wait" and args:

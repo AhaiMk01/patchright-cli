@@ -73,7 +73,9 @@ snapshot.
 limit. Commands that act on or read an element or the page, such as `click`,
 `fill` and `snapshot`, wait up to `timeout-action`. Navigations (`open`, `goto`,
 `go-back`, `go-forward`, `reload`, `tab-new`, `wait` with `url`, and `click` on a
-link) wait up to `timeout-navigation`. A reply can take those
+link) wait up to `timeout-navigation`. `attach` waits up to `cdp-timeout`
+(default 30000, `0` means no limit), and twice that on an `http(s)` endpoint when
+`web-only` is set or `block-networks` is not `none`. A reply can take those
 limits plus up to 60 seconds, which `open` and `attach` may spend waiting for
 another command to open their session, so set the client's own read timeout
 above that.

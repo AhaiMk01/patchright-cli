@@ -1594,7 +1594,8 @@ def _cli_wait(name: str, params: dict[str, Any]) -> float | None:
     if name == "patchright_wait":
         return _socket_timeout("wait", {}, [params["milliseconds"]])
     if name == "patchright_attach":
-        return _socket_timeout("attach", {"cdp-timeout": params["cdp_timeout"]})
+        # Every call carries --web-only, so the attach is a guarded one.
+        return _socket_timeout("attach", {"cdp-timeout": params["cdp_timeout"], "web-only": True})
     if name == "patchright_pick_locator":
         return _socket_timeout("pick-locator", {"wait": params["wait"], "cancel": params["cancel"]})
     if name == "patchright_show":

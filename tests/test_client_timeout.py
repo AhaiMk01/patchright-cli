@@ -10,12 +10,13 @@ import struct
 import sys
 import threading
 import time
+from http.server import BaseHTTPRequestHandler, HTTPServer
 from unittest.mock import AsyncMock, MagicMock
 
 import pytest
 
 from patchright_cli import cli, mcp_server, protocol
-from patchright_cli.daemon import DaemonState, Session, handle_command
+from patchright_cli.daemon import DaemonState, Session, _fetch_cdp_version, handle_command
 
 
 @pytest.mark.parametrize(
@@ -64,14 +65,46 @@ def test_a_timeout_of_zero_is_no_limit(flag, zero):
         ("wait", ["100"], {"timeout-navigation": "0"}),
         ("goto", [], {"timeout-action": "0"}),  # a navigation
         ("a-command-added-later", [], {"timeout-action": "0", "timeout-navigation": "600000"}),
+        ("attach", [], {"block-networks": "none"}),
     ],
 )
 def test_other_requests_keep_the_wait_that_notices_a_wedged_daemon(command, args, options):
     assert cli._socket_timeout(command, options, args) == cli.DEFAULT_SOCKET_TIMEOUT
 
 
+@pytest.mark.parametrize("guard", [{"web-only": True}, {"block-networks": "link-local"}])
+def test_the_wait_outlasts_both_phases_of_a_guarded_attach(guard):
+    both = 2 * protocol.DEFAULT_CDP_TIMEOUT / 1000 + protocol.SESSION_START_WAIT_SECONDS
+
+    assert cli._socket_timeout("attach", guard) > both
+    assert cli._socket_timeout("attach", {**guard, "cdp-timeout": "600000"}) > 1200
+
+
 def test_every_command_with_a_longer_wait_exists():
     assert cli._PAGE_WAITS.keys() <= cli.COMMAND_SPECS.keys()
+
+
+async def test_the_daemon_asks_a_cdp_endpoint_without_limit_for_a_timeout_of_zero():
+    class Endpoint(BaseHTTPRequestHandler):
+        def do_GET(self):
+            time.sleep(0.2)
+            self.send_response(200)
+            self.end_headers()
+            self.wfile.write(json.dumps({"webSocketDebuggerUrl": "ws://x/devtools/browser/1"}).encode())
+
+        def log_message(self, *args):
+            pass
+
+    server = HTTPServer(("127.0.0.1", 0), Endpoint)
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    try:
+        reply = await _fetch_cdp_version(f"http://127.0.0.1:{server.server_port}", {}, timeout=0)
+    finally:
+        server.shutdown()
+        server.server_close()
+
+    assert reply == {"webSocketDebuggerUrl": "ws://x/devtools/browser/1"}
 
 
 @contextlib.contextmanager
@@ -162,7 +195,7 @@ def test_ctrl_c_ends_a_wait_without_a_limit(ctrl_c_raises):
     ("tool", "params", "seconds"),
     [
         ("patchright_wait", {"milliseconds": 600000, "url_pattern": ""}, 600),
-        ("patchright_attach", {"cdp_url": "http://127.0.0.1:1", "cdp_timeout": 600000}, 600),
+        ("patchright_attach", {"cdp_url": "http://127.0.0.1:1", "cdp_timeout": 600000}, 1200),  # guarded: two phases
     ],
 )
 def test_the_mcp_server_outlasts_the_cli(monkeypatch, tool, params, seconds):

@@ -39,6 +39,7 @@ from patchright_cli.debugger import SessionDebugger
 from patchright_cli.link_click import LinkClick, LinkClicks, detach_soon, target_info
 from patchright_cli.output_files import output_file
 from patchright_cli.protocol import (
+    DEFAULT_CDP_TIMEOUT,
     DEFAULT_PICK_WAIT,
     DEFAULT_PORT,
     SESSION_START_WAIT_SECONDS,
@@ -1559,7 +1560,8 @@ async def _fetch_cdp_version(cdp_endpoint: str, headers: dict | None, timeout: f
 
     def fetch() -> dict:
         request = urllib.request.Request(cdp_endpoint.rstrip("/") + "/json/version", headers=headers or {})
-        with urllib.request.build_opener(_NoRedirect).open(request, timeout=timeout) as response:
+        # 0 is no limit, as for Playwright; to urlopen it would be a non-blocking socket.
+        with urllib.request.build_opener(_NoRedirect).open(request, timeout=timeout or None) as response:
             return json.loads(response.read().decode("utf-8"))
 
     return await asyncio.to_thread(fetch)
@@ -1709,7 +1711,7 @@ class DaemonState:
         grant_permissions: str | None = None,
         cdp_endpoint: str | None = None,
         cdp_headers: dict | None = None,
-        cdp_timeout: int = 30000,
+        cdp_timeout: int = DEFAULT_CDP_TIMEOUT,
         context_mode: str = "new",
         profile_base: str | None = None,
         block_networks: str | None = None,
@@ -5576,7 +5578,7 @@ async def _run_command(state: DaemonState, msg: dict) -> dict:
                 headless=headless,
                 cdp_endpoint=cdp,
                 cdp_headers=options.get("cdp-headers"),
-                cdp_timeout=int(options.get("cdp-timeout", 30000)),
+                cdp_timeout=int(options.get("cdp-timeout", DEFAULT_CDP_TIMEOUT)),
                 context_mode=options.get("context", "new"),
                 device=options.get("device"),
                 mobile=bool(options.get("mobile", False)),
