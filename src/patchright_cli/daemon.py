@@ -3464,7 +3464,8 @@ async def cmd_tab_list(session: Session, page, args: list, options: dict, cwd: s
         lines.append(f"  [{i}]{marker}{label} {p.url} — {t}")
         data.append({"index": i, "title": t, "url": p.url, "active": active})
     if not data:
-        lines.append("  0 tabs in this session (`open [url]` opens one)")
+        step = f"`{_restart_step(session)}` starts the browser again" if _is_stale(session) else "`open <url>` opens one"
+        lines.append(f"  0 tabs in this session ({step})")
     return {"success": True, "output": "\n".join(lines), "data": data}
 
 
@@ -5457,13 +5458,24 @@ def _background_ignored(state: DaemonState, msg: dict) -> bool:
     return state.opens_headless(name, None if headless is None else bool(headless))
 
 
+def _restart_step(session: Session) -> str:
+    """The command that starts a Session again whose browser has ended."""
+    if not session.is_attached:
+        return "open [url]"
+    mode = " --context=host" if session.uses_host_context else ""
+    return f"attach --cdp={session.cdp_endpoint}{mode}"
+
+
 def _point_at_restart(state: DaemonState, msg: dict, reply: dict) -> None:
     """When the Session's browser has ended, `tab-new` and `tab-select` cannot help: name the step that does."""
     name = (msg.get("options") or {}).get("session") or "default"
     session = state.sessions.get(name)
     if session is None or not _is_stale(session):
         return
-    step = f"attach --cdp={session.cdp_endpoint}" if session.is_attached else "open [url]"
+    # A launched session's `--tab x open <url>` starts it again, so that hint stands.
+    if reply["code"] == TAB_NOT_OPEN and not session.is_attached:
+        return
+    step = _restart_step(session)
     reply["output"] = f"The browser of session '{name}' has ended.\nhelp: run `{step}` to start the session again"
 
 
@@ -5472,7 +5484,7 @@ async def _dispatch_command(state: DaemonState, msg: dict) -> dict:
     # where a failed open would leave it for the next command to print.
     ignored = _background_ignored(state, msg)
     reply = await _run_command(state, msg)
-    if reply.get("code") in (NO_PAGE, TARGET_CLOSED):
+    if reply.get("code") in (NO_PAGE, TARGET_CLOSED, TAB_NOT_OPEN):
         _point_at_restart(state, msg, reply)
     if ignored and isinstance(reply.get("output", ""), str):
         note = f"Note: {BACKGROUND_IGNORED_NOTE}"

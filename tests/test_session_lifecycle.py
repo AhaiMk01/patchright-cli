@@ -291,6 +291,45 @@ async def test_an_ended_attached_session_names_attach():
     assert "help: run `attach --cdp=http://127.0.0.1:9222`" in reply["output"]
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize("context_mode", ["new", "host"])
+async def test_a_named_tab_of_an_ended_attached_session_names_attach(context_mode):
+    """`open <url>` there would swap the attachment for a launched browser."""
+    state, session = await _state(_Page())
+    session.is_attached, session.cdp_endpoint = True, "http://127.0.0.1:9222"
+    session.uses_host_context = context_mode == "host"
+    _end(session.context)
+
+    reply = await _run(state, "title", tab="inbox")
+
+    step = "attach --cdp=http://127.0.0.1:9222" + (" --context=host" if context_mode == "host" else "")
+    assert reply["code"] == "tab_not_open"
+    assert f"help: run `{step}` to start" in reply["output"], reply
+
+
+@pytest.mark.asyncio
+async def test_tab_list_of_a_session_with_no_page_names_a_command_that_opens_one():
+    page = _Page()
+    state, _ = await _state(page)
+    page.fire("close")
+
+    reply = await _run(state, "tab-list")
+
+    assert "(`open <url>` opens one)" in reply["output"], reply
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("attached, step", [(False, "open [url]"), (True, "attach --cdp=http://127.0.0.1:9222")])
+async def test_tab_list_of_an_ended_session_names_the_step_that_starts_it_again(attached, step):
+    state, session = await _state()
+    session.is_attached, session.cdp_endpoint = attached, "http://127.0.0.1:9222" if attached else None
+    _end(session.context)
+
+    reply = await _run(state, "tab-list")
+
+    assert f"(`{step}` starts the browser again)" in reply["output"], reply
+
+
 # -- tabs that are still opening ----------------------------------------------
 
 
