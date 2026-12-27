@@ -2258,35 +2258,37 @@ class DaemonState:
         )
         notices.append(f"Replaced stale session '{name}': {why}.")
 
-    async def close_session(self, name: str, *, unused: Session | None = None) -> bool:
-        """End the session `name`. With `unused`, only if that Session is still the open one and no tab of it is in use."""
-        session = self.sessions.get(name)
-        if session is None:
-            return False
+    async def close_session(self, session: Session, *, if_unused: bool = False) -> bool:
+        """End `session` if it is still open. With `if_unused`, only while no tab of it is in use.
+
+        It takes the Session because its name can go to another one meanwhile, when an `attach` replaces it.
+        """
+
+        def may_end() -> bool:
+            return self.sessions.get(session.name) is session and not (if_unused and session.tab_counts()[0])
+
         if session.is_attached and _is_stale(session):
             # No Chrome or Profile to wait for. An `attach` that is to replace it may hold the lock for long.
-            if unused is not None and (session is not unused or session.tab_counts()[0]):
+            if not may_end():
                 return False
-            del self.sessions[name]
+            del self.sessions[session.name]
             await session.end()
             return True
         # Held until the old Chrome is gone, so an `open` of this name starts after it,
         # and the release below cannot drop the new Session's claim on the Profile.
-        lock = self._session_locks.setdefault(name, asyncio.Lock())
+        lock = self._session_locks.setdefault(session.name, asyncio.Lock())
         async with lock:
-            if self.sessions.get(name) is not session:
+            if not may_end():
                 return False
-            if unused is not None and (session is not unused or session.tab_counts()[0]):
-                return False
-            del self.sessions[name]
+            del self.sessions[session.name]
             await session.end()
             if session.profile is not None:
                 self._release_profile(session.profile)
         return True
 
     async def shutdown(self):
-        for name in list(self.sessions):
-            await self.close_session(name)
+        while self.sessions:
+            await self.close_session(next(iter(self.sessions.values())))
         if self.playwright:
             await self.playwright.stop()
             self.playwright = None
@@ -2304,7 +2306,7 @@ async def _opening_tab(state: DaemonState, session: Session, name: str):
     except BaseException:
         if session.close_waits_for_opens:
             session.close_waits_for_opens = session.has_pending_opens
-            await state.close_session(session.name, unused=session)
+            await state.close_session(session, if_unused=True)
         raise
     if name == DEFAULT_TAB:
         # Only now: an open that failed leaves the default tab as unused as it was.
@@ -6062,7 +6064,7 @@ async def _run_command(state: DaemonState, msg: dict) -> dict:
                     ),
                 }
             if target is not None:
-                await state.close_session(session_name)
+                await state.close_session(target)
             return await _profile_delete(state, [session_name])
 
         if cmd == "profile-list":
@@ -6090,22 +6092,22 @@ async def _run_command(state: DaemonState, msg: dict) -> dict:
             return {"success": True, "output": "\n".join(lines), "data": data}
 
         if cmd == "close-all":
-            names = list(state.sessions.keys())
-            for n in names:
-                await state.close_session(n)
-            return {"success": True, "output": f"Closed {len(names)} session(s)."}
+            sessions = list(state.sessions.values())
+            for session in sessions:
+                await state.close_session(session)
+            return {"success": True, "output": f"Closed {len(sessions)} session(s)."}
 
         if cmd == "kill-all":
             # First: a session that is still starting is not in the list below, and would keep the daemon up.
             state.stop_starting()
-            names = list(state.sessions.keys())
-            for n in names:
+            sessions = list(state.sessions.values())
+            for session in sessions:
                 # close_session ends each Session the way it is allowed to
                 # (Detach from a Host Context) and frees its Profile.
-                await state.close_session(n)
+                await state.close_session(session)
             if state.shutdown_event:
                 state.shutdown_event.set()
-            return {"success": True, "output": f"Killed {len(names)} session(s) and stopping daemon."}
+            return {"success": True, "output": f"Killed {len(sessions)} session(s) and stopping daemon."}
 
         if cmd in ("close", "detach") and session_name not in state.sessions:
             return {"success": True, "output": f"Session '{session_name}' is not open (no-op)"}
@@ -6150,7 +6152,7 @@ async def _run_command(state: DaemonState, msg: dict) -> dict:
             if named_tab:
                 in_use_left = await session.close_tab(tab_name)
                 # Decided again under the lock: an `open` may have come, or the session may be another one by now.
-                if not in_use_left and await state.close_session(session_name, unused=session):
+                if not in_use_left and await state.close_session(session, if_unused=True):
                     return {
                         "success": True,
                         "output": (
@@ -6178,7 +6180,7 @@ async def _run_command(state: DaemonState, msg: dict) -> dict:
                         "`close` without --tab closes the session."
                     ),
                 }
-            if not await state.close_session(session_name):
+            if not await state.close_session(session):
                 return {"success": True, "output": f"Session '{session_name}' is not open (no-op)"}
             return {"success": True, "output": f"Session '{session_name}' closed."}
 

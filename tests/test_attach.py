@@ -298,6 +298,30 @@ async def test_an_attach_whose_chrome_closes_meanwhile_does_not_name_the_old_end
 
 
 @pytest.mark.asyncio
+async def test_close_all_leaves_a_session_that_was_attached_after_it_began(no_page_info):
+    state, _ = _state_with_browser([])
+    slow = await state.get_or_create_session("a", cdp_endpoint="http://cdp")
+    ended = await state.get_or_create_session("b", cdp_endpoint="http://cdp")
+    ending, go_on = asyncio.Event(), asyncio.Event()
+
+    async def end():
+        ending.set()
+        await go_on.wait()
+
+    slow.end = end
+    closing = asyncio.ensure_future(_run(state, "close-all"))
+    await asyncio.wait_for(ending.wait(), 5)
+    ended.browser = _fake_browser([])
+    ended.browser.is_connected.return_value = False
+    assert (await _run(state, "attach", session="b", cdp="http://cdp"))["success"] is True
+    again = state.sessions["b"]
+    go_on.set()
+
+    assert (await closing)["success"] is True
+    assert again is not ended and state.sessions == {"b": again}
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("command", ["close", "close-all"])
 async def test_a_close_during_a_reattach_leaves_the_new_session_alone(no_page_info, command):
     """It neither waits for the attach nor ends what the attach brings."""
@@ -628,7 +652,7 @@ async def test_bulk_close_of_a_host_session_detaches_and_keeps_host_pages():
     session = await _host_session(state)
     ours = (await session.open_tab("worker")).page
 
-    assert await state.close_session("s") is True
+    assert await state.close_session(state.sessions["s"]) is True
 
     host.close.assert_not_awaited()
     host_page.close.assert_not_awaited()
@@ -641,7 +665,7 @@ async def test_closing_an_isolated_session_closes_its_context_and_disconnects():
     state, browser = _state_with_browser([_fake_context()])
     session = await state.get_or_create_session("s", cdp_endpoint="http://cdp")
 
-    await state.close_session("s")
+    await state.close_session(state.sessions["s"])
 
     session.context.close.assert_awaited_once()
     browser.close.assert_awaited_once()

@@ -172,7 +172,7 @@ async def test_concurrent_opens_cannot_both_claim_a_profile(state):
 @pytest.mark.asyncio
 async def test_closing_a_session_frees_its_profile(state):
     await state.get_or_create_session("a", profile="work")
-    await state.close_session("a")
+    await state.close_session(state.sessions["a"])
 
     assert (await state.get_or_create_session("b", profile="work")).profile.name == "work"
 
