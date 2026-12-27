@@ -555,6 +555,7 @@ async def test_close_does_not_wait_for_an_open_that_asks_the_browser_for_its_con
 async def test_kill_all_gives_up_a_session_that_is_still_starting(launching):
     """Its client got no answer, and the daemon stayed up for it after `kill-all` had replied."""
     state, _ = launching
+
     async def never(*_args, **_kwargs):
         await asyncio.Event().wait()
 
@@ -569,3 +570,163 @@ async def test_kill_all_gives_up_a_session_that_is_still_starting(launching):
     assert reply["success"] is False and "daemon is stopping" in reply["output"], reply
     assert later["success"] is False and "daemon is stopping" in later["output"], later
     assert not state.sessions and not state.profile_owners
+
+
+# -- who is using a session ----------------------------------------------------
+
+
+def _holds_the_navigation_guard(monkeypatch, *, refuse: bool = False) -> asyncio.Event:
+    """The session's check of a URL answers when the test lets it."""
+    answer = asyncio.Event()
+
+    async def check_navigation(_session, url, _web_only=False):
+        await answer.wait()
+        if refuse:
+            raise ValueError(f"URL {url} is refused")
+
+    monkeypatch.setattr(Session, "check_navigation", check_navigation)
+    return answer
+
+
+@pytest.mark.asyncio
+async def test_an_open_sent_before_the_last_tab_closes_keeps_its_tab(launching, monkeypatch):
+    """The `close` counted no tab in use, waited for the `open`, and then ended the session with its new tab."""
+    state, _ = launching
+    await _run(state, "open", tab="a")
+    answer = _never_answers_for_proxies(monkeypatch)
+    opening = asyncio.ensure_future(
+        _run(state, "open", tab="b", block_networks="private", proxy="http://proxy.example")
+    )
+    await _settle()
+    closing = asyncio.ensure_future(_run(state, "close", tab="a"))
+    await _settle()
+    answer.set()
+
+    assert (await opening)["success"] is True and (await closing)["success"] is True
+    assert "b" in state.sessions["default"].tabs
+
+
+@pytest.mark.asyncio
+async def test_closing_a_tab_leaves_a_later_session_of_the_same_name(launching):
+    state, launched = launching
+    await _run(state, "open", tab="a")
+    page_closed = asyncio.Event()
+    launched[0].opened[0].close.side_effect = page_closed.wait
+    closing = asyncio.ensure_future(_run(state, "close", tab="a"))
+    await _settle()
+
+    await _run(state, "close")
+    await _run(state, "open")
+    page_closed.set()
+    reply = await closing
+
+    assert reply["output"] == "Tab 'a' closed; its session 'default' had already closed."
+    assert "default" in state.sessions
+    launched[1].close.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("command", ["open", "tab-new"])
+async def test_a_default_tab_about_to_open_keeps_the_session(launching, monkeypatch, command):
+    state, _ = launching
+    await _run(state, "open", tab="a")
+    answer = _holds_the_navigation_guard(monkeypatch)
+    opening = asyncio.ensure_future(_run(state, command, URL))
+    await _settle()
+
+    closed = await _run(state, "close", tab="a")
+    answer.set()
+    reply = await opening
+
+    assert "1 tab(s) still in use" in closed["output"], closed
+    assert reply["success"] is True and "default" in state.sessions, reply
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("failure", ["refused", "cancelled"])
+@pytest.mark.parametrize("command, options", [("open", {"tab": "b"}), ("open", {}), ("tab-new", {})])
+async def test_a_failed_open_that_alone_kept_the_session_ends_it(launching, monkeypatch, command, options, failure):
+    state, launched = launching
+    await _run(state, "open", tab="a")
+    answer = _holds_the_navigation_guard(monkeypatch, refuse=True)
+    opening = asyncio.ensure_future(_run(state, command, URL, **options))
+    await _settle()
+    closed = await _run(state, "close", tab="a")
+    assert "still in use" in closed["output"], closed
+
+    if failure == "refused":
+        answer.set()
+    else:
+        opening.cancel()
+    await asyncio.wait({opening}, timeout=5)
+
+    assert opening.done() and not state.sessions and not state.profile_owners
+    launched[0].close.assert_awaited_once()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("command, options", [("open", {"tab": "b"}), ("tab-new", {})])
+async def test_an_open_that_gets_no_page_ends_the_session_it_alone_kept(launching, command, options):
+    state, launched = launching
+    await _run(state, "open", tab="a")
+    fail = asyncio.Event()
+
+    async def no_page():
+        await fail.wait()
+        raise RuntimeError("no page")
+
+    launched[0].new_page.side_effect = no_page
+    opening = asyncio.ensure_future(_run(state, command, **options))
+    await _settle()
+    await _run(state, "close", tab="a")
+    fail.set()
+
+    assert (await opening)["success"] is False and not state.sessions
+
+
+@pytest.mark.asyncio
+async def test_a_failed_open_leaves_a_session_that_nobody_closed_a_tab_of(launching, monkeypatch):
+    state, _ = launching
+    await _run(state, "open", tab="a")
+    _holds_the_navigation_guard(monkeypatch, refuse=True).set()
+
+    reply = await _run(state, "open", URL, tab="b")
+
+    assert reply["success"] is False and "default" in state.sessions
+
+
+@pytest.mark.asyncio
+async def test_a_failed_open_leaves_a_session_that_another_tab_uses(launching, monkeypatch):
+    state, _ = launching
+    await _run(state, "open", tab="a")
+    await _run(state, "open", tab="c")
+    answer = _holds_the_navigation_guard(monkeypatch, refuse=True)
+    opening = asyncio.ensure_future(_run(state, "open", URL, tab="b"))
+    await _settle()
+    await _run(state, "close", tab="a")
+    answer.set()
+
+    assert (await opening)["success"] is False and "c" in state.sessions["default"].tabs
+
+
+@pytest.mark.asyncio
+async def test_the_last_of_several_pending_opens_to_fail_ends_the_session(launching, monkeypatch):
+    state, _ = launching
+    await _run(state, "open", tab="a")
+    answers = {name: asyncio.Event() for name in ("b", "c")}
+
+    async def check_navigation(_session, url, _web_only=False):
+        await answers[url[-1]].wait()
+        raise ValueError("refused")
+
+    monkeypatch.setattr(Session, "check_navigation", check_navigation)
+    opening = {name: asyncio.ensure_future(_run(state, "open", URL + name, tab=name)) for name in answers}
+    await _settle()
+    await _run(state, "close", tab="a")
+
+    answers["b"].set()
+    await opening["b"]
+    assert "default" in state.sessions
+    answers["c"].set()
+    await opening["c"]
+    assert not state.sessions
