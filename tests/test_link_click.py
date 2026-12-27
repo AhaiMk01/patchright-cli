@@ -89,16 +89,24 @@ async def test_staying_on_a_page_that_asks_ends_the_wait(click):
     assert await task is None
 
 
-async def test_a_click_knows_whether_the_page_left_for_it():
-    def leaves(click):
-        click.emit("Page.frameRequestedNavigation", frameId="opener", disposition="currentTab")
-        click.emit("Page.javascriptDialogClosed", result=False)
-
-    left, stayed = Click(), Click()
-    await left.run(AsyncMock(side_effect=lambda: leaves(left)))
-    await stayed.run()
-    leaves(stayed)  # by itself, or by a later command
-    assert (left.link.left_page, stayed.link.left_page) == (True, False)
+@pytest.mark.parametrize("other", [None, "a click", "keys nothing waits after"])
+async def test_a_click_knows_whether_another_one_sent_the_page_elsewhere(other):
+    clicks, page = LinkClicks(), MagicMock()
+    first = Click(clicks, page)
+    task = await start(first, "newTab")
+    leaves = {"frameId": "opener", "disposition": "currentTab"}
+    if other == "a click":
+        second = Click(clicks, page)
+        await second.run(AsyncMock(side_effect=lambda: first.emit("Page.frameRequestedNavigation", **leaves)))
+    elif other:
+        async with clicks.unwatched(page):
+            first.emit("Page.frameRequestedNavigation", **leaves)
+    else:
+        # Also without any event: Chrome does not announce a step in the history.
+        assert first.link.overtaken is False
+        first.emit("Page.frameRequestedNavigation", **leaves)
+    assert first.link.overtaken is bool(other)
+    task.cancel()
 
 
 async def test_a_tab_someone_else_opens_is_not_the_links(click):

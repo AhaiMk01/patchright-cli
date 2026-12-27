@@ -25,11 +25,11 @@ class _Turn:
     """Lets clicks through one at a time. `owner` stays the last one let through until it ends."""
 
     def __init__(self) -> None:
-        self.owner: LinkClick | None = None
+        self.owner: object | None = None
         self._free = asyncio.Event()
         self._free.set()
 
-    async def take(self, click: LinkClick, deadline: float) -> None:
+    async def take(self, click: object, deadline: float) -> None:
         """Take the turn once it is free, or at `deadline` (event loop time) whoever has it."""
         with contextlib.suppress(TimeoutError):
             async with asyncio.timeout_at(deadline):
@@ -42,7 +42,7 @@ class _Turn:
         if self.owner is click:
             self._free.set()
 
-    def leave(self, click: LinkClick) -> None:
+    def leave(self, click: object) -> None:
         if self.owner is click:
             self._free.set()
             self.owner = None
@@ -97,6 +97,16 @@ class LinkClicks:
     def turn_on(self, page) -> _Turn:
         return self._pages.setdefault(page, _Turn())
 
+    @contextlib.asynccontextmanager
+    async def unwatched(self, page):
+        """For keys that nothing waits after: what they start is not taken for an earlier click's."""
+        turn, this = self.turn_on(page), object()
+        await turn.take(this, asyncio.get_running_loop().time() + TURN_SECONDS)
+        try:
+            yield
+        finally:
+            turn.leave(this)
+
     @property
     def expects_tabs(self) -> bool:
         return bool(self.tabs or self.late or self.opened_from)
@@ -133,8 +143,8 @@ class LinkClick:
         self.followed = False
         # Whether a tab it opened closed without ever having a page, as one does whose address is a file.
         self.tab_was_file = False
-        # Whether it sent the page itself to another address. If not, a failure there is another command's.
-        self.left_page = False
+        # Whether another click or key press sent the page somewhere meanwhile. A failure there is not this one's.
+        self.overtaken = False
         self._clicks = clicks
         self._turn = clicks.turn_on(page)
         self._turns = [self._turn, clicks.new_tab_turn] if new_tab else [self._turn]
@@ -275,13 +285,14 @@ class LinkClick:
 
     def _on_requested(self, event: dict) -> None:
         frame_id, disposition = event["frameId"], event["disposition"]
+        if frame_id == self._page_target and disposition == "currentTab" and self._started:
+            self.overtaken = not self._owns_events()
         if frame_id not in self._frames and (self._settled or not self._owns_events()):
             return
         if disposition == "currentTab":
             # The next page's own frames load as part of it.
             if self._page_target not in self._frames or frame_id == self._page_target:
                 self._frames[frame_id] = False
-                self.left_page = self.left_page or frame_id == self._page_target
         elif disposition in ("newTab", "newWindow"):
             self._tabs_requested += 1
         self._changed.set()

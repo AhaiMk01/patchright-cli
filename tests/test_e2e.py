@@ -540,8 +540,11 @@ def error_site():
         "document.querySelector('iframe').src = location.origin.replace('127.0.0.1', 'localhost') + '/inner';"
         "addEventListener('keydown', event => {"
         " if (event.key == 'o') window.open('/ok?' + document.title);"
-        " if (event.key == 'w') window.open('/slow') })</script>",
-        "/inner": "<title>inner</title><form action='/slow'><input aria-label='inner'></form>",
+        f" if (event.key == 'r') location.href = '{dead}';"
+        " if (event.key == 'w') window.open('/slow') });"
+        "onmessage = event => { document.title = event.data }</script>",
+        "/inner": "<title>inner</title><form action='/slow'><input aria-label='inner'></form><script>"
+        "addEventListener('keydown', event => { if (event.key == 'i') parent.postMessage('heard', '*') })</script>",
     }
     visits = []
 
@@ -734,7 +737,26 @@ class TestErrorPage:
             reply = _cmd(daemon, "press", ["o"], named)
             assert reply["success"] is True, reply
             assert _outcome(leaves.result()) == (False, f"Error: net::ERR_EMPTY_RESPONSE at {site}/drop?")
-        assert f"{site}/ok?keys" in [tab["url"] for tab in _cmd(daemon, "tab-list", options=named)["data"]]
+            assert f"{site}/ok?keys" in [tab["url"] for tab in _cmd(daemon, "tab-list", options=named)["data"]]
+
+            # A key that sends the page elsewhere meanwhile: its failure is not the first one's.
+            assert _cmd(daemon, "goto", [f"{site}/keys"], named)["success"] is True
+            overtaken = other.submit(send, "drop")
+            time.sleep(1)
+            _cmd(daemon, "press", ["r"], named)
+            assert overtaken.result()["success"] is True, overtaken.result()
+
+    def test_a_key_goes_to_a_frame_that_waits_for_its_next_page(self, daemon, error_site, session):
+        site, _ = error_site
+        opened = _cmd(daemon, "open", [f"{site}/keys"], session)
+        assert opened["success"] is True, opened
+        snapshot = Path(_cmd(daemon, "snapshot", options=session)["snapshot_path"]).read_text(encoding="utf-8")
+        ref = re.search(r'textbox "inner".*?\[ref=(\w+)\]', snapshot)[1]
+        with ThreadPoolExecutor(1) as other:
+            other.submit(_cmd, daemon, "fill", [ref, "x"], {**session, "submit": True})
+            time.sleep(0.7)
+            assert _cmd(daemon, "press", ["i"], session)["success"] is True
+        assert _cmd(daemon, "title", options=session)["output"] == "heard"
 
     def test_the_navigation_timeout_covers_a_form_in_a_frame_of_another_site(self, daemon, error_site, session):
         site, _ = error_site

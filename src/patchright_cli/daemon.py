@@ -242,7 +242,7 @@ class Session:
         # known whether the Host or this Session opened it. They wait here, out
         # of every command's reach, until _claim_requests.
         self._unclaimed_requests: list[dict] = []
-        # Each page's own navigation that no server has answered yet.
+        # By frame, the navigation that no server has answered yet.
         self._unanswered: weakref.WeakKeyDictionary[object, object] = weakref.WeakKeyDictionary()
         self._known_pages: weakref.WeakSet = weakref.WeakSet()
         self.unreported_downloads: list = []
@@ -679,16 +679,16 @@ class Session:
 
     def _on_navigating(self, request) -> None:
         with contextlib.suppress(Exception):  # a new tab's request may not know its frame yet
-            if request.is_navigation_request() and request.frame.parent_frame is None:
-                self._unanswered[request.frame.page] = request
+            if request.is_navigation_request():
+                self._unanswered[request.frame] = request
 
     def _on_answered(self, request) -> None:
-        for page in [page for page, waiting in self._unanswered.items() if waiting is request]:
-            del self._unanswered[page]
+        for frame in [frame for frame, waiting in self._unanswered.items() if waiting is request]:
+            del self._unanswered[frame]
 
-    def is_leaving(self, page) -> bool:
-        """Whether `page` waits for its next page to answer. Chrome runs no script in it until then."""
-        return page in self._unanswered
+    def is_leaving(self, frame) -> bool:
+        """Whether `frame` waits for its next page to answer. Chrome may run no script in it until then."""
+        return frame in self._unanswered
 
     def _on_response(self, resp):
         try:
@@ -3002,7 +3002,7 @@ async def _follow(session: Session, page, frame, act, options: dict, check_error
             f"{silent} within {timeout:g}s\n"
             "help: run `snapshot` to see where the page is, or raise --timeout-navigation=<ms>"
         ) from None
-    if link.left_page:
+    if not link.overtaken:
         check_error_page(page)
     if new_tab and (link.tab_was_file if opened is None else opened.is_closed() and not opened.url):
         return link, None, _file_tab_lines(session, page)
@@ -3083,11 +3083,11 @@ _FOCUSED_JS = """() => {
 }"""
 
 
-async def _focused_frame(page):
-    """The frame that gets the keys."""
+async def _focused_frame(session: Session, page):
+    """The frame that gets the keys. It stops at one that is leaving, which cannot say what has the focus."""
     frame = page.main_frame
     with contextlib.suppress(Exception):  # it left meanwhile
-        while frame.child_frames:
+        while frame.child_frames and not session.is_leaving(frame):
             focused = (await frame.evaluate_handle(_FOCUSED_JS)).as_element()
             inner = await focused.content_frame() if focused else None
             if inner is None:
@@ -3102,11 +3102,12 @@ async def _press_keys(session: Session, page, press, options: dict, cwd: str | N
     Playwright waits for that after a click, but not after a key press. `new_tab`: a modifier key is held, so
     Enter on a link opens a tab.
     """
-    if session.is_leaving(page):
+    frame = await _focused_frame(session, page)
+    if session.is_leaving(frame):
         # Setting up the wait would hold the keys back until the next page is there, and they are not meant for that.
-        await press()
+        async with session.link_clicks.unwatched(page):
+            await press()
         return await _page_info(session, cwd)
-    frame = await _focused_frame(page)
     with _error_page_watch(page.context) as check_error_page:
         _, opened, unlisted = await _follow(
             session,
