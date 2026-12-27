@@ -109,6 +109,24 @@ async def test_a_click_knows_whether_another_one_sent_the_page_elsewhere(other):
     task.cancel()
 
 
+@pytest.mark.parametrize("arrived", [True, False])
+async def test_a_page_that_goes_on_by_itself_stays_the_clicks_that_led_there(arrived):
+    clicks, page = LinkClicks(), MagicMock()
+    first = Click(clicks, page)
+    leaves = {"frameId": "opener", "disposition": "currentTab"}
+    leave = AsyncMock(side_effect=lambda: first.emit("Page.frameRequestedNavigation", **leaves))
+    task = asyncio.create_task(first.run(leave))
+    await first.settle()
+    async with clicks.unwatched(page):
+        pass  # keys that lead nowhere
+    if arrived:
+        first.emit("Page.frameNavigated", frame={"id": "opener"})
+    # Before that, it is the old page that goes elsewhere, because of those keys.
+    first.emit("Page.frameRequestedNavigation", **leaves)
+    assert first.link.overtaken is not arrived
+    task.cancel()
+
+
 async def test_a_tab_someone_else_opens_is_not_the_links(click):
     task = await start(click, "newTab")
     click.target("daemons", url="about:blank")

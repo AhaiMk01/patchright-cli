@@ -3002,7 +3002,7 @@ async def _follow(session: Session, page, frame, act, options: dict, check_error
             f"{silent} within {timeout:g}s\n"
             "help: run `snapshot` to see where the page is, or raise --timeout-navigation=<ms>"
         ) from None
-    if not link.overtaken:
+    if link.page_moved and not link.overtaken:
         check_error_page(page)
     if new_tab and (link.tab_was_file if opened is None else opened.is_closed() and not opened.url):
         return link, None, _file_tab_lines(session, page)

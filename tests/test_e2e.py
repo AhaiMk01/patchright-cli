@@ -519,6 +519,7 @@ def error_site():
     leaves = f"<title>js</title><p>hi</p><script>location.href = '{dead}'</script>"
     pages = {
         "/js": leaves,
+        "/leads": leaves,
         "/iframe": f"<title>iframe</title><iframe src='{dead}'></iframe>",
         "/cancel": f"<title>cancel</title><script>location.href = '{dead}'; location.href = '/ok'</script>",
         "/links": f"<title>links</title><a href='{dead}'>same</a> <a href='/moved'>redirected</a> "
@@ -535,7 +536,7 @@ def error_site():
         f"<input aria-label='script' onkeydown=\"if (event.key == 'Enter') location.href = '{dead}'\">"
         "<form action='/slow'><input aria-label='slow'></form><form action='/file'><input aria-label='file'></form>"
         "<input aria-label='dialog' onkeydown=\"if (event.key == 'Enter') alert('hi')\"><input aria-label='plain'>"
-        "<form action='/drop'><input aria-label='drop'></form>"
+        "<form action='/drop'><input aria-label='drop'></form><form action='/leads'><input aria-label='leads'></form>"
         "<iframe></iframe><script>"
         "document.querySelector('iframe').src = location.origin.replace('127.0.0.1', 'localhost') + '/inner';"
         "addEventListener('keydown', event => {"
@@ -555,7 +556,7 @@ def error_site():
         def do_GET(self) -> None:
             self.path = self.path.removesuffix("?")  # a form without fields to send adds it
             body = pages.get(self.path, f"<title>{self.path[1:]}</title>")
-            if self.path == "/slow":
+            if self.path in ("/slow", "/leads"):
                 time.sleep(1.5)
             if self.path == "/drop":
                 time.sleep(1.5)
@@ -745,6 +746,24 @@ class TestErrorPage:
             time.sleep(1)
             _cmd(daemon, "press", ["r"], named)
             assert overtaken.result()["success"] is True, overtaken.result()
+
+            # A key that leads nowhere does not hide where the page goes that the first one led to.
+            assert _cmd(daemon, "goto", [f"{site}/keys"], named)["success"] is True
+            leads = other.submit(send, "leads")
+            time.sleep(1)
+            _cmd(daemon, "press", ["a"], named)
+            assert _outcome(leads.result()) == (False, f"Error: net::ERR_CONNECTION_REFUSED at {dead}")
+
+    def test_keys_on_the_error_page_are_not_blamed_for_it(self, daemon, error_site, session):
+        """Chrome tries its address again by itself after a second, here while the keys go in."""
+        site, _ = error_site
+        opened = _cmd(daemon, "open", [f"{site}/one"], session)
+        assert opened["success"] is True, opened
+        assert _cmd(daemon, "goto", [f"{site}/js"], session)["success"] is False
+        started = time.monotonic()
+        reply = _cmd(daemon, "type", ["x" * 8000], session)
+        assert time.monotonic() - started > 1.5, "the keys went in before Chrome tried again"
+        assert reply["success"] is True, reply
 
     def test_a_key_goes_to_a_frame_that_waits_for_its_next_page(self, daemon, error_site, session):
         site, _ = error_site
