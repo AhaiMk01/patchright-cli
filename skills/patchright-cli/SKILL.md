@@ -130,6 +130,7 @@ open [url]                    # Launch browser and load the URL, if one is given
 open --profile=work           # Run on a named profile (cookies with an expiry and storage persist; one session at a time)
 open --headless               # Headless mode
 open --no-snapshot            # Do not write a snapshot file; `snapshot` takes one later
+open --no-downloads <url>     # This tab and its popups save no download (see Downloads)
 open --background             # Headed, but the window and its new tabs do not take desktop focus
                               # (also opens tabs in the background on an attached session); ignored with a note on launched headless sessions
 attach --cdp=<url>            # Attach to existing Chrome via CDP (fresh, isolated context)
@@ -431,7 +432,11 @@ When a page downloads a file, the reply saves it in `.patchright-cli/` under the
 - Saved to /work/.patchright-cli/report.csv
 ```
 
-This works for `open` or `goto` with a file URL, and for `click` and other actions that start a download. A reply waits up to 5 seconds for the file. If it prints `still downloading`, run `wait 5000` until it prints the path: only `wait`, `snapshot` and commands that print the page save the file, and closing the session first loses it. In a session attached with `--context=host`, the browser saves downloads to its own folder, replies do not name them, and `goto` with a file URL fails with `download is starting`.
+This works for `open` or `goto` with a file URL, and for `click` and other actions that start a download. A reply waits up to 5 seconds for the file. If it prints `still downloading`, run `wait 5000` until it prints the path: only `wait`, `snapshot` and commands that print the page save the file, and closing the session first loses it. `--json` also lists the files in `downloads`, each with a `state`.
+
+`open --no-downloads` cancels the downloads of the tab it opens or uses, and of its popups, until that tab closes. The reply prints `- report.csv was refused (--no-downloads)`, so a file URL is still recognisable as one. One case is not covered: a popup opened from inside an iframe, on a page that closes before the popup has arrived, still saves its downloads. A Ctrl+click straight to a file neither saves it here nor lists it, with or without the flag; the browser keeps a temporary copy until it closes.
+
+In a session attached with `--context=host`, the browser saves downloads to its own folder and `--no-downloads` cannot work. Opening a file URL succeeds and says that the file went there; downloads that a page starts itself are not named.
 
 ### Network mocking
 
@@ -472,7 +477,7 @@ arguments shows whether the daemon is up and which sessions are open.
 <!-- BEGIN GENERATED: commands (scripts/gen_skill.py from COMMAND_SPECS; do not edit by hand) -->
 ```bash
 # Core
-open [url] [--block-networks] [--headed] [--background] [--no-snapshot] [--webmcp]  # Open browser, or use the open one, and load the URL (starts daemon if needed)
+open [url] [--block-networks] [--headed] [--background] [--no-snapshot] [--no-downloads] [--webmcp]  # Open browser, or use the open one, and load the URL (starts daemon if needed)
 attach --cdp=<url> [--cdp-headers] [--cdp-timeout] [--block-networks] [--no-snapshot]  # Attach to running Chrome via CDP
 goto <url>                              # Navigate to URL
 click <ref> [button] [--modifiers] [--scroll]  # Click element

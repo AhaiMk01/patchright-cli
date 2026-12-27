@@ -193,6 +193,7 @@ async def test_a_tab_that_closes_before_its_page_arrives_ends_the_wait(click):
     click.emit("Target.targetDestroyed", targetId="links")
     assert await task is None
     assert click.clicks.tabs == {}
+    assert not click.clicks.opened_from
 
 
 @pytest.mark.parametrize("disposition", ["currentTab", "newTab"])
@@ -253,4 +254,6 @@ async def test_a_click_that_gives_up_on_a_tab_leaves_only_a_named_tabs_id(monkey
     assert click.clicks.tabs == {}
     assert click.clicks.late == late
     assert click.clicks.take_tab("links") == (None, True if named else None)
+    # Where it came from is kept until the tab arrives, or the next new page shows that it is gone.
+    assert click.clicks.opened_from.pop("links") is click.link.page
     assert not click.clicks.expects_tabs

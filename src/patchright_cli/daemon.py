@@ -86,7 +86,7 @@ DEFAULT_TAB = "default"
 MAX_LOG_ENTRIES = 1000
 # How many closed pages a session remembers, for popups of theirs that have not loaded yet.
 MAX_CLOSED_OPENERS = 100
-# How long `detach` waits for new tabs whose owner is still being looked up.
+# How long a command waits for the lookup of a page or of its owner.
 PLACING_SECONDS = 2.0
 
 DOWNLOAD_WAIT_SECONDS = 5.0
@@ -131,6 +131,13 @@ class Tab:
         # next command reports it as not open, so a command still running on it
         # never falls back to the default tab's page.
         self.gone = False
+
+
+@dataclass(frozen=True, eq=False)
+class _HostDownload:
+    """A file's URL opened in a Host Context: that Chrome saves the file and reports no download."""
+
+    page: object
 
 
 class Session:
@@ -223,6 +230,11 @@ class Session:
         self._unclaimed_requests: list[dict] = []
         self._known_pages: weakref.WeakSet = weakref.WeakSet()
         self.unreported_downloads: list = []
+        # Pages of `open --no-downloads` and their popups.
+        self._no_download_pages: weakref.WeakSet = weakref.WeakSet()
+        # The downloads to refuse, and per download the task that settles it.
+        self._refused: weakref.WeakSet = weakref.WeakSet()
+        self._settling: weakref.WeakKeyDictionary = weakref.WeakKeyDictionary()
         self._pending_dialog_action: tuple | None = None
         # Media features set by `set-color-scheme` and friends, as emulate_media
         # keyword arguments. emulate_media is per Page, so every Page this
@@ -346,13 +358,16 @@ class Session:
         Does nothing in a session where every page is the default caller's: no CDP session without a use for it.
         """
         shared = self.uses_host_context or self._had_named_tabs or self._named_tab_opening
-        if not (shared or self.link_clicks.expects_tabs):
+        # A popup inherits `--no-downloads`, also from an opener that has closed meanwhile.
+        if not (shared or self.link_clicks.expects_tabs or self._no_download_pages):
             return {}, None, None
         with contextlib.suppress(Exception):
             cdp = await self.context.new_cdp_session(page)
             try:
                 info = await target_info(cdp)
                 link, named = self.link_clicks.take_tab(info["targetId"])
+                # A Ctrl+click's tab has no opener, so only the click says where it came from.
+                self._inherit_refusal(page, self.link_clicks.opened_from.pop(info["targetId"], None))
                 with contextlib.suppress(Exception):
                     await self.link_clicks.forget_closed(cdp)
             finally:
@@ -368,6 +383,7 @@ class Session:
             await placing.wait()
         if self.uses_host_context and opener is not None and opener in self.own_pages:
             self.own_pages.add(page)
+        self._inherit_refusal(page, opener)
         tracked = page in self.pages
         if not tracked:
             # A link click already knows its tab, which has no opener after a Ctrl+click.
@@ -519,6 +535,54 @@ class Session:
     def _on_download(self, download) -> None:
         if not self._is_host_page(download.page):
             self.unreported_downloads.append(download)
+            # Refused now where that is known, so that a later `--no-downloads` leaves this download alone. A page
+            # that is still being placed may be a popup that has not inherited it yet.
+            placing = self._placing.get(download.page)
+            if placing is None:
+                self._refuse_if_marked(download)
+            self._settling[download] = asyncio.ensure_future(self._settle_download(download, placing))
+
+    async def refuse_downloads(self, page) -> None:
+        """Save no download of `page`, or of the popups it opens from now on."""
+        self._no_download_pages.add(page)
+        # Records its frame, by which a popup still knows it after it has closed. A busy page may not answer.
+        with contextlib.suppress(TimeoutError):
+            async with asyncio.timeout(PLACING_SECONDS):
+                await self._identify(page)
+
+    def _inherit_refusal(self, page, source) -> None:
+        """A popup takes no download if `source`, the page that opened it, takes none."""
+        if source in self._no_download_pages:
+            self._no_download_pages.add(page)
+
+    def _refuse_if_marked(self, download) -> None:
+        if download.page in self._no_download_pages:
+            self._refused.add(download)
+
+    async def _settle_download(self, download, placing: asyncio.Event | None) -> dict | None:
+        """Refuse `download` if asked to, else wait for its end. Returns its entry, or None for one to save."""
+        if placing is not None:
+            await placing.wait()
+            self._refuse_if_marked(download)
+        if download not in self._refused:
+            with contextlib.suppress(Exception):
+                await download.failure()
+            return None
+        name = download.suggested_filename
+        try:
+            await _discard(download)
+        except Exception as exc:
+            return {"state": "failed", "suggested_filename": name, "error": str(exc).partition("\n")[0]}
+        return {"state": "refused", "suggested_filename": name}
+
+    def settling(self, download) -> asyncio.Future | None:
+        return self._settling.get(download)
+
+    def file_left_to_host(self, page) -> Callable[[], None] | None:
+        """For `_load`: in a Host Context, list a file's URL for the next reply, since Chrome reports no download."""
+        if not self.uses_host_context:
+            return None
+        return lambda: self.unreported_downloads.append(_HostDownload(page))
 
     def take_downloads(self) -> list:
         tab = self.active_tab
@@ -1042,7 +1106,9 @@ class Session:
         call), so it holds for this navigation without changing the session's guard.
         `timeout` (ms) likewise: the page's default, which other commands share, stays.
         """
-        await _guarded_goto(self.network_guard, page, url, web_only, self.debugging, timeout)
+        await _guarded_goto(
+            self.network_guard, page, url, web_only, self.debugging, timeout, self.file_left_to_host(page)
+        )
 
     def push_history(self, url: str) -> None:
         """Record a URL in our navigation history."""
@@ -1248,6 +1314,7 @@ def _is_stale(session: Session) -> bool:
 
 # `--background` only means "do not take desktop focus", which a browser with no window already honours.
 BACKGROUND_IGNORED_NOTE = "--background ignored: the browser is headless, so it has no window to take focus."
+NO_DOWNLOADS_IGNORED_NOTE = "--no-downloads ignored: with --context=host, that Chrome saves downloads itself."
 
 
 def _with_notices(session: Session, result: dict) -> dict:
@@ -1477,14 +1544,20 @@ async def _guarded_goto(
     web_only: bool = False,
     debugging: Callable[[], bool] = lambda: False,
     timeout: float | None = None,
+    host_file: Callable[[], None] | None = None,
 ) -> None:
     """Navigate `page` to `url` once `guard` (if any) and the request's `web_only` allow it."""
     await _check_navigation(guard, url, web_only)
     limit = {} if timeout is None else {"timeout": timeout}
-    await _load(page, lambda: page.goto(url, **limit), debugging)
+    await _load(page, lambda: page.goto(url, **limit), debugging, host_file)
 
 
-async def _load(page, navigate: Callable[[], Awaitable], debugging: Callable[[], bool]) -> None:
+async def _load(
+    page,
+    navigate: Callable[[], Awaitable],
+    debugging: Callable[[], bool],
+    host_file: Callable[[], None] | None = None,
+) -> None:
     """Run `navigate`, a navigation of `page`, until the page has loaded or turned out to be a file.
 
     Chrome stops loading a page that goes to a file meanwhile: the document is complete, but its `load` event, which
@@ -1532,9 +1605,14 @@ async def _load(page, navigate: Callable[[], Awaitable], debugging: Callable[[],
             await navigation
     except Exception as exc:
         # The URL was a file: the page stays where it was and the reply names the file.
-        if "Download is starting" not in str(exc):
+        # The first line only: the call log quotes the URL.
+        if "Download is starting" not in str(exc).partition("\n")[0]:
             raise
-        # goto can fail before Chrome reports the download. A Host Context never reports it.
+        # A Host Context never reports the download (`host_file` is given there). Elsewhere goto can fail before
+        # Chrome reports it.
+        if host_file is not None:
+            host_file()
+            return
         try:
             await asyncio.wait_for(downloading.wait(), DOWNLOAD_WAIT_SECONDS)
         except TimeoutError:
@@ -2146,7 +2224,8 @@ def _claim_file(directory: Path, name: str) -> Path:
             return path
 
 
-async def _save_download(download, directory: Path) -> str:
+async def _save_download(download, directory: Path) -> dict:
+    """Save a finished download, and return its `downloads` entry."""
     name = download.suggested_filename
     path = None
     try:
@@ -2155,12 +2234,41 @@ async def _save_download(download, directory: Path) -> str:
             path = _claim_file(directory, name)
             await download.save_as(path)
             await download.delete()
-            return f"- Saved to {path}"
+            return {"state": "saved", "path": str(path), "suggested_filename": name}
     except Exception as exc:
         if path is not None:
             path.unlink(missing_ok=True)
         error = str(exc).splitlines()[0]
-    return f"- {name} failed: {error}"
+    return {"state": "failed", "suggested_filename": name, "error": error}
+
+
+async def _discard(download) -> None:
+    """Leave no file of `download`. Raises when that is not sure."""
+    with contextlib.suppress(Exception):
+        await download.cancel()
+    # Waits for its end: after a cancel that failed it is still running, and one that came too late left the file.
+    if await download.failure() is None:
+        path = Path(await download.path())
+        await download.delete()
+        # Playwright says nothing when it cannot delete the file.
+        if path.exists():
+            raise OSError(f"could not delete {path}")
+
+
+def _download_line(entry: dict) -> str:
+    """The text of one `downloads` entry."""
+    name = entry.get("suggested_filename")
+    match entry["state"]:
+        case "saved":
+            return f"- Saved to {entry['path']}"
+        case "failed":
+            return f"- {name} failed: {entry['error']}"
+        case "downloading":
+            return f"- {name} is still downloading; run `wait 5000` to check again"
+        case "refused":
+            return f"- {name} was refused (--no-downloads)"
+        case "left_to_host":
+            return "- The URL is a file: that Chrome saves it in its own download folder (--context=host)"
 
 
 async def _with_downloads(session: Session, cwd: str | None, reply: dict) -> dict:
@@ -2168,18 +2276,20 @@ async def _with_downloads(session: Session, cwd: str | None, reply: dict) -> dic
     if not downloads:
         return reply
     directory = Path(cwd or Path.cwd()) / ".patchright-cli"
-    lines = ["### Downloads"]
-    finished = {d: asyncio.ensure_future(d.failure()) for d in downloads}
-    await asyncio.wait(finished.values(), timeout=DOWNLOAD_WAIT_SECONDS)
-    for download, task in finished.items():
-        if task.done():
-            task.exception()
-            lines.append(await _save_download(download, directory))
+    # One wait for all, which leaves the tasks running: what is not settled by then is in a later reply.
+    if settling := [task for d in downloads if (task := session.settling(d)) is not None]:
+        await asyncio.wait(settling, timeout=DOWNLOAD_WAIT_SECONDS)
+    entries = []
+    for download in downloads:
+        if isinstance(download, _HostDownload):
+            entries.append({"state": "left_to_host"})
+        elif (task := session.settling(download)).done():
+            entries.append(task.result() or await _save_download(download, directory))
         else:
-            task.cancel()
             session.unreported_downloads.append(download)
-            lines.append(f"- {download.suggested_filename} is still downloading; run `wait 5000` to check again")
-    return {**reply, "output": "\n".join([reply["output"], *lines])}
+            entries.append({"state": "downloading", "suggested_filename": download.suggested_filename})
+    lines = ["### Downloads", *map(_download_line, entries)]
+    return {**reply, "output": "\n".join([reply["output"], *lines]), "downloads": entries}
 
 
 async def _page_info(session: Session, cwd: str | None = None, *, snapshot: bool = True) -> dict:
@@ -2358,11 +2468,20 @@ async def _open_in_default_tab(session: Session, url: str, options: dict):
     # The Host's own page is someone else's browsing, which nobody asked to replace.
     if page is None or not session.may_close_page(page):
         async with session.opening_default_page() as page:
-            await _load_url(session, page, url, options)
+            await _open_in(session, page, url, options)
     else:
         with session.default_tab_command(page):
-            await _load_url(session, page, url, options)
+            await _open_in(session, page, url, options)
     return page
+
+
+async def _open_in(session: Session, page, url: str | None, options: dict) -> None:
+    """What `open` does to the page of its tab."""
+    # Before the load: the URL may be the file.
+    if options.get("no-downloads"):
+        await session.refuse_downloads(page)
+    if url:
+        await _load_url(session, page, url, options)
 
 
 # Left out of a script: where it runs is chosen at replay, and the last seven steer the CLI, not the command.
@@ -2449,7 +2568,7 @@ async def cmd_go_forward(
 
 @register("reload")
 async def cmd_reload(session: Session, page, args: list, options: dict, cwd: str | None, state: DaemonState) -> dict:
-    await _load(page, page.reload, session.debugging)
+    await _load(page, page.reload, session.debugging, session.file_left_to_host(page))
     return await _page_info(session, cwd)
 
 
@@ -5420,28 +5539,33 @@ async def handle_command(state: DaemonState, msg: dict) -> dict:
     return await debugger.run(label, _dispatch_command(state, msg))
 
 
-def _background_ignored(state: DaemonState, msg: dict) -> bool:
-    """Whether `msg` is an `open --background` that meets a headless browser, judged before it runs."""
+def _ignored_open_flags(state: DaemonState, msg: dict) -> list[str]:
+    """Why flags of this `open` will do nothing, judged before it runs."""
     cmd = msg.get("command", "")
     options = msg.get("options") or {}
     if cmd not in ("open", "background-open") or not isinstance(options, dict):
-        return False
-    if cmd == "open" and not options.get("background"):
-        return False
+        return []
     name = options.get("session") or "default"
     if not isinstance(name, str):
-        return False
-    headless = False if options.get("headed") else options.get("headless")
-    return state.opens_headless(name, None if headless is None else bool(headless))
+        return []
+    notes = []
+    if cmd == "background-open" or options.get("background"):
+        headless = False if options.get("headed") else options.get("headless")
+        if state.opens_headless(name, None if headless is None else bool(headless)):
+            notes.append(BACKGROUND_IGNORED_NOTE)
+    session = state.sessions.get(name)
+    if options.get("no-downloads") and session is not None and session.uses_host_context and not _is_stale(session):
+        notes.append(NO_DOWNLOADS_IGNORED_NOTE)
+    return notes
 
 
 async def _dispatch_command(state: DaemonState, msg: dict) -> dict:
-    # The note is tied to this reply, success or failure, and is never stored on the Session,
+    # A note is tied to this reply, success or failure, and is never stored on the Session,
     # where a failed open would leave it for the next command to print.
-    ignored = _background_ignored(state, msg)
+    ignored = _ignored_open_flags(state, msg)
     reply = await _run_command(state, msg)
     if ignored and isinstance(reply.get("output", ""), str):
-        note = f"Note: {BACKGROUND_IGNORED_NOTE}"
+        note = "\n".join(f"Note: {n}" for n in ignored)
         output = reply.get("output", "")
         if reply.get("success", True):
             reply["output"] = f"{note}\n{output}"
@@ -5515,8 +5639,8 @@ async def _run_command(state: DaemonState, msg: dict) -> dict:
                     # The URL goes to a page of its own. Nobody asked for the default tab, so it
                     # must not keep the session alive once the named tabs are all closed.
                     new.default_in_use = False
-                elif url:
-                    await _load_url(new, page, url, options)
+                else:
+                    await _open_in(new, page, url, options)
 
             session = await state.get_or_create_session(
                 session_name,
@@ -5540,6 +5664,9 @@ async def _run_command(state: DaemonState, msg: dict) -> dict:
                 promote_background=not named_tab,
                 first_load=first_load,
             )
+            # An `open` without a URL uses the default tab's page as it is.
+            if not url and not named_tab and session.page is not None:
+                await _open_in(session, session.page, None, options)
             if protected_background and session.background and existed and not named_tab and not url:
                 return {
                     "success": True,
@@ -5556,8 +5683,7 @@ async def _run_command(state: DaemonState, msg: dict) -> dict:
                 tab = await session.open_tab(tab_name, background=tab_background)
                 if tab_background:
                     session.background = True
-                if url:
-                    await _load_url(session, tab.page, url, options)
+                await _open_in(session, tab.page, url, options)
                 session.activate_tab(tab_name)
                 page = session.page
             else:

@@ -1,5 +1,6 @@
 import asyncio
 import itertools
+import json
 from pathlib import Path
 from unittest.mock import AsyncMock, MagicMock
 
@@ -7,6 +8,7 @@ import pytest
 
 from patchright_cli import daemon
 from patchright_cli.daemon import DaemonState, Session, handle_command
+from tests.test_cli_axi import _run_reply
 
 
 class _Page:
@@ -32,10 +34,12 @@ class _Page:
                 await finished.wait()
             return error
 
-        item = MagicMock(page=self, suggested_filename=name, failure=failure, delete=AsyncMock())
+        item = MagicMock(page=self, suggested_filename=name, failure=failure, delete=AsyncMock(), cancel=AsyncMock())
+        item.path = AsyncMock(return_value=Path("no-such-artifact"))
         item.save_as = AsyncMock(side_effect=lambda path: Path(path).write_bytes(content))
         for handler in self.handlers.get("download", []):
             handler(item)
+        return item
 
 
 async def _open(*pages, uses_host_context=False):
@@ -69,7 +73,9 @@ async def test_goto_a_download_saves_the_file_and_stays_on_the_page(tmp_path):
 
     assert reply["success"] is True
     assert _saved(tmp_path) == {"report.csv": b"a,b\n"}
-    assert str(tmp_path / ".patchright-cli" / "report.csv") in reply["output"]
+    path = str(tmp_path / ".patchright-cli" / "report.csv")
+    assert f"### Downloads\n- Saved to {path}" in reply["output"]
+    assert reply["downloads"] == [{"state": "saved", "path": path, "suggested_filename": "report.csv"}]
     assert "Page URL: https://site.example/\n" in reply["output"]
 
 
@@ -121,7 +127,9 @@ async def test_each_download_is_reported_once(tmp_path):
     state, _ = await _open(page)
     page.download("report.csv")
     assert "report.csv" in (await _run(state, tmp_path, "wait", ["0"]))["output"]
-    assert "report.csv" not in (await _run(state, tmp_path, "wait", ["0"]))["output"]
+    second = await _run(state, tmp_path, "wait", ["0"])
+    assert "report.csv" not in second["output"]
+    assert "downloads" not in second
 
 
 @pytest.mark.asyncio
@@ -132,7 +140,9 @@ async def test_an_unfinished_download_is_saved_by_a_later_command(tmp_path, monk
     finished = asyncio.Event()
     page.download("big.zip", finished=finished)
 
-    assert "big.zip is still downloading" in (await _run(state, tmp_path, "snapshot"))["output"]
+    reply = await _run(state, tmp_path, "snapshot")
+    assert "big.zip is still downloading" in reply["output"]
+    assert reply["downloads"] == [{"state": "downloading", "suggested_filename": "big.zip"}]
     assert _saved(tmp_path) == {}
     finished.set()
     await _run(state, tmp_path, "wait", ["0"])
@@ -146,6 +156,7 @@ async def test_a_failed_download_is_reported_and_leaves_no_file(tmp_path):
     page.download("report.csv", error="canceled")
     reply = await _run(state, tmp_path, "snapshot")
     assert "report.csv failed: canceled" in reply["output"]
+    assert reply["downloads"] == [{"state": "failed", "suggested_filename": "report.csv", "error": "canceled"}]
     assert _saved(tmp_path) == {}
 
 
@@ -191,14 +202,346 @@ async def test_go_back_after_a_download_returns_to_the_page_before(tmp_path):
 
 
 @pytest.mark.asyncio
-async def test_goto_a_download_the_host_keeps_fails_instead_of_looking_done(tmp_path, monkeypatch):
-    monkeypatch.setattr(daemon, "DOWNLOAD_WAIT_SECONDS", 0.01)
+@pytest.mark.parametrize("command", ["goto", "reload", "tab-new", "open"])
+async def test_a_file_url_in_a_host_context_succeeds_at_once(tmp_path, command):
+    """That Chrome saves the file and reports no download, and the command waited 5 s for one (#94)."""
+    page = _site("https://site.example/", reports=False)
+    page.reload = AsyncMock(side_effect=RuntimeError("Page.reload: Download is starting"))
+    state, session, _ = await _browser(page, uses_host_context=True)
+    if command == "reload":
+        session.own_pages.add(page)
+    args = [] if command == "reload" else ["https://site.example/f.csv"]
+
+    reply = await asyncio.wait_for(_run(state, tmp_path, command, args), 1)
+
+    assert reply["success"] is True, reply
+    assert reply["downloads"] == [{"state": "left_to_host"}]
+    assert "that Chrome saves it in its own download folder" in reply["output"]
+
+
+@pytest.mark.asyncio
+async def test_a_navigation_that_fails_in_a_host_context_still_fails(tmp_path):
     page = _Page()
-    page.goto = AsyncMock(side_effect=RuntimeError("Page.goto: Download is starting"))
-    state, _ = await _open(page, uses_host_context=True)
-    reply = await _run(state, tmp_path, "goto", ["https://site.example/f.csv"])
+    page.goto = AsyncMock(side_effect=RuntimeError("Page.goto: net::ERR_NAME_NOT_RESOLVED"))
+    state, session = await _open(page, uses_host_context=True)
+    session.own_pages.add(page)
+    reply = await _run(state, tmp_path, "goto", ["https://nope.example/"])
     assert reply["success"] is False
-    assert "download is starting" in reply["output"].lower()
+    assert "downloads" not in reply
+
+
+def _site(url="about:blank", *, reports=True):
+    """A page of a site where a `.zip` URL is a file. A Host Context `reports` no download."""
+    page = _Page(url)
+    page.files = []
+
+    async def goto(address, **_options):
+        if address.endswith((".zip", ".csv")):
+            if reports:
+                page.files.append(page.download(address.rsplit("/", 1)[1], b"zip"))
+            raise RuntimeError("Page.goto: Download is starting")
+        page.url = address
+
+    page.goto = AsyncMock(side_effect=goto)
+    return page
+
+
+async def _browser(page, **session_options):
+    """A daemon with one running session on `page`; new pages arrive as Chrome's do."""
+    state = DaemonState()
+    session = Session("default", MagicMock(), [page], **session_options)
+    await session.setup_listeners()
+    state.sessions["default"] = session
+    on = {call.args[0]: call.args[1] for call in session.context.on.call_args_list}
+
+    async def new_page():
+        opened = _site(reports=not session.uses_host_context)
+        opened.opener = AsyncMock(return_value=None)
+        on["page"](opened)
+        await asyncio.sleep(0)
+        return opened
+
+    session.context.new_page = AsyncMock(side_effect=new_page)
+    session.context.new_cdp_session = AsyncMock(side_effect=RuntimeError("no CDP here"))
+    return state, session, on["page"]
+
+
+ZIP = "https://site.example/f.zip"
+REFUSED = [{"state": "refused", "suggested_filename": "f.zip"}]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "command, options",
+    [("open", {}), ("open", {"tab": "work"}), ("background-open", {})],
+    ids=["default-tab", "named-tab", "background-open"],
+)
+async def test_open_no_downloads_of_a_file_succeeds_and_saves_nothing(tmp_path, command, options):
+    state, session, _ = await _browser(_site())
+
+    reply = await _run(state, tmp_path, command, [ZIP], **options, **{"no-downloads": True})
+
+    assert reply["success"] is True, reply
+    assert reply["downloads"] == REFUSED
+    assert "- f.zip was refused (--no-downloads)" in reply["output"]
+    assert _saved(tmp_path) == {}
+    download = session.tabs[options.get("tab", "default")].page or session.page
+    download.files[0].cancel.assert_awaited()
+    download.files[0].delete.assert_awaited()
+    download.files[0].save_as.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("command", ["open", "background-open"])
+async def test_open_no_downloads_without_a_url_holds_for_the_tab_it_is_on(tmp_path, command):
+    page = _site()
+    state, session, _ = await _browser(page)
+    session.background = command == "background-open"
+
+    assert (await _run(state, tmp_path, command, **{"no-downloads": True}))["success"] is True
+    reply = await _run(state, tmp_path, "goto", [ZIP])
+
+    assert reply["downloads"] == REFUSED
+
+
+@pytest.mark.asyncio
+async def test_no_downloads_holds_until_the_tab_closes(tmp_path):
+    state, _, _ = await _browser(_site())
+    await _run(state, tmp_path, "open", tab="work", **{"no-downloads": True})
+
+    again = await _run(state, tmp_path, "open", [ZIP], tab="work")
+    assert again["downloads"] == REFUSED
+
+    await _run(state, tmp_path, "close", tab="work")
+    reopened = await _run(state, tmp_path, "open", [ZIP], tab="work")
+    assert reopened["downloads"][0]["state"] == "saved"
+
+
+@pytest.mark.asyncio
+async def test_no_downloads_leaves_other_tabs_alone(tmp_path):
+    state, _, _ = await _browser(_site())
+    await _run(state, tmp_path, "open", tab="quiet", **{"no-downloads": True})
+
+    reply = await _run(state, tmp_path, "goto", [ZIP])
+
+    assert reply["downloads"][0]["state"] == "saved"
+    assert _saved(tmp_path) == {"f.zip": b"zip"}
+
+
+@pytest.mark.asyncio
+async def test_a_download_from_before_no_downloads_is_still_saved(tmp_path, monkeypatch):
+    monkeypatch.setattr(daemon, "DOWNLOAD_WAIT_SECONDS", 0.01)
+    page = _site()
+    state, _, _ = await _browser(page)
+    finished = asyncio.Event()
+    item = page.download("big.zip", finished=finished)
+    await _run(state, tmp_path, "snapshot")
+
+    await _run(state, tmp_path, "open", **{"no-downloads": True})
+    finished.set()
+    reply = await _run(state, tmp_path, "wait", ["0"])
+
+    assert reply["downloads"][0]["state"] == "saved"
+    item.cancel.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("flag", [True, False], ids=["no-downloads", "plain"])
+async def test_a_popup_takes_downloads_as_its_opener_does(tmp_path, flag):
+    """Also a download that starts before the daemon knows which page opened the popup."""
+    page, popup = _site(), _site("https://site.example/popup")
+    state, _, arrive = await _browser(page)
+    await _run(state, tmp_path, "open", **({"no-downloads": True} if flag else {}))
+    known = asyncio.Event()
+
+    async def opener():
+        await known.wait()
+        return page
+
+    popup.opener = opener
+    arrive(popup)
+    await asyncio.sleep(0)
+    item = popup.download("f.zip", b"zip")
+    known.set()
+    reply = await _run(state, tmp_path, "snapshot")
+
+    assert [d["state"] for d in reply["downloads"]] == ["refused" if flag else "saved"]
+    assert item.cancel.await_count == (1 if flag else 0)
+
+
+@pytest.mark.asyncio
+async def test_no_downloads_cannot_work_in_a_host_context_and_says_so(tmp_path):
+    state, _, _ = await _browser(_site(reports=False), uses_host_context=True)
+
+    reply = await _run(state, tmp_path, "open", [ZIP], **{"no-downloads": True})
+
+    assert reply["success"] is True, reply
+    assert reply["output"].startswith(f"Note: {daemon.NO_DOWNLOADS_IGNORED_NOTE}\n")
+    assert reply["downloads"] == [{"state": "left_to_host"}]
+
+
+async def _marked(page=None):
+    """A daemon whose default tab, on `page`, takes no downloads."""
+    page = page or _site()
+    state, session, arrive = await _browser(page)
+    return state, session, arrive, page
+
+
+def _popup_of(opener, arrive, known=None):
+    """A popup that arrives as Chrome's do. Its opener is looked up once `known` is set."""
+    popup = _site("https://site.example/popup")
+
+    async def look_up():
+        if known is not None:
+            await known.wait()
+        return opener
+
+    popup.opener = look_up
+    arrive(popup)
+    return popup
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("stalled", ["placement", "cancel", "delete"])
+async def test_no_reply_waits_longer_for_a_refusal_than_for_a_download(tmp_path, monkeypatch, stalled):
+    monkeypatch.setattr(daemon, "DOWNLOAD_WAIT_SECONDS", 0.05)
+    state, _, arrive, page = await _marked()
+    await _run(state, tmp_path, "open", **{"no-downloads": True})
+    free = asyncio.Event()
+
+    async def stall():
+        await free.wait()
+
+    if stalled == "placement":
+        page = _popup_of(page, arrive, known=free)
+        await asyncio.sleep(0)
+    item = page.download("f.zip", b"zip")
+    if stalled != "placement":
+        getattr(item, stalled).side_effect = stall
+
+    first = await asyncio.wait_for(_run(state, tmp_path, "wait", ["0"]), 1)
+    assert first["downloads"] == [{"state": "downloading", "suggested_filename": "f.zip"}]
+    free.set()
+    then = await asyncio.wait_for(_run(state, tmp_path, "wait", ["0"]), 1)
+    assert then["downloads"] == REFUSED
+    assert _saved(tmp_path) == {}
+
+
+def _artifact(item, tmp_path, *, deletable=True):
+    """Give `item` the file Chrome wrote for it."""
+    artifact = tmp_path / "artifact"
+    artifact.write_bytes(b"zip")
+    item.path.return_value = artifact
+    if deletable:
+        item.delete.side_effect = lambda: artifact.unlink(missing_ok=True)
+    return artifact
+
+
+@pytest.mark.asyncio
+async def test_a_cancel_that_fails_does_not_keep_the_file(tmp_path):
+    state, _, _, page = await _marked()
+    await _run(state, tmp_path, "open", **{"no-downloads": True})
+    item = page.download("f.zip")
+    item.cancel.side_effect = RuntimeError("no such download")
+    artifact = _artifact(item, tmp_path)
+
+    reply = await _run(state, tmp_path, "wait", ["0"])
+
+    assert reply["downloads"] == REFUSED
+    assert not artifact.exists()
+
+
+@pytest.mark.asyncio
+async def test_a_refused_file_that_cannot_be_deleted_is_not_called_refused(tmp_path):
+    """Playwright says nothing when its delete fails."""
+    state, _, _, page = await _marked()
+    await _run(state, tmp_path, "open", **{"no-downloads": True})
+    item = page.download("f.zip")
+    artifact = _artifact(item, tmp_path, deletable=False)
+
+    reply = await _run(state, tmp_path, "wait", ["0"])
+
+    [entry] = reply["downloads"]
+    assert entry["state"] == "failed"
+    assert str(artifact) in entry["error"]
+    assert "f.zip failed: could not delete" in reply["output"]
+
+
+@pytest.mark.asyncio
+async def test_the_flag_leaves_a_download_that_started_in_the_same_turn(tmp_path):
+    state, _, _, page = await _marked()
+    opening = asyncio.ensure_future(_run(state, tmp_path, "open", **{"no-downloads": True}))
+    # The `open` has not run yet.
+    item = page.download("f.zip", b"zip")
+
+    replies = [await opening, await _run(state, tmp_path, "wait", ["0"])]
+
+    assert [d["state"] for reply in replies for d in reply.get("downloads", [])] == ["saved"]
+    item.cancel.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("flag", [True, False], ids=["refused", "saved"])
+async def test_a_popups_download_is_listed_by_the_page_that_started_it(tmp_path, flag):
+    state, session, arrive, _ = await _marked()
+    await _run(state, tmp_path, "open", tab="work", **({"no-downloads": True} if flag else {}))
+    popup = session.tabs["work"].page
+    for _ in range(2):
+        popup = _popup_of(popup, arrive)
+        await asyncio.sleep(0.01)
+    session.context.pages = [*session.context.pages, popup]
+
+    async def listed(**tab):
+        reply = await _run(state, tmp_path, "wait", ["0"], **tab)
+        return [d["state"] for d in reply.get("downloads", [])]
+
+    expected = ["refused" if flag else "saved"]
+    popup.download("f.zip", b"zip")
+    assert await listed(tab="work") == []
+    assert await listed() == expected
+
+    index = str(session.pages.index(popup))
+    assert (await _run(state, tmp_path, "adopt", [index], tab="child"))["success"] is True
+    popup.download("g.zip", b"zip")
+    assert await listed() == []
+    assert await listed(tab="child") == expected
+
+
+@pytest.mark.asyncio
+async def test_a_page_that_does_not_answer_does_not_hold_up_the_open(tmp_path, monkeypatch):
+    monkeypatch.setattr(daemon, "PLACING_SECONDS", 0.05)
+    state, session, _ = await _browser(_site())
+
+    async def silent(_page):
+        await asyncio.Event().wait()
+
+    session.context.new_cdp_session = AsyncMock(side_effect=silent)
+
+    reply = await asyncio.wait_for(_run(state, tmp_path, "open", [ZIP], **{"no-downloads": True}), 1)
+
+    assert reply["downloads"] == REFUSED
+
+
+@pytest.mark.asyncio
+async def test_a_phrase_in_a_call_log_does_not_make_a_failure_a_file(tmp_path):
+    page = _Page()
+    log = 'Call log:\n  - navigating to "https://site.example/Download is starting"'
+    page.goto = AsyncMock(side_effect=RuntimeError(f"Page.goto: net::ERR_EMPTY_RESPONSE\n{log}"))
+    state, session = await _open(page, uses_host_context=True)
+    session.own_pages.add(page)
+
+    reply = await _run(state, tmp_path, "goto", ["https://site.example/Download is starting"])
+
+    assert reply["success"] is False
+    assert "downloads" not in reply
+
+
+def test_json_output_shows_the_downloads(monkeypatch, capsys):
+    downloads = [{"state": "saved", "path": "/work/.patchright-cli/f.zip", "suggested_filename": "f.zip"}]
+    reply = {"success": True, "output": "### Downloads", "downloads": downloads}
+    code, out = _run_reply(["goto", "https://site.example/f.zip", "--json"], reply, monkeypatch, capsys)
+    assert code == 0
+    assert json.loads(out)["downloads"] == downloads
 
 
 def _fire(page, event, value) -> None:
