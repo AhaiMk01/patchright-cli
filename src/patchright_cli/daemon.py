@@ -18,6 +18,7 @@ import logging
 import os
 import re
 import secrets
+import shlex
 import signal
 import socket
 import struct
@@ -2357,20 +2358,33 @@ async def _open_in_default_tab(session: Session, url: str, options: dict):
     return page
 
 
+def _script_line(cmd: str, args: list, options: dict) -> str:
+    """The bash line that runs this request again, every word quoted as it needs."""
+    words = ["patchright-cli"]
+    for key, value in options.items():
+        if key in ("session", "headless", "persistent", "profile", "proxy") or value is False or value is None:
+            continue
+        # The CLI sends these two parsed, so write them back as their flags take them.
+        if key == "viewport" and isinstance(value, dict):
+            key, value = "viewport-size", f"{value['width']}x{value['height']}"
+        elif key == "geolocation" and isinstance(value, dict):
+            value = f"{value['lat']},{value['lon']}"
+        if value is True:
+            words.append(f"--{key}")
+        else:
+            words += [f"--{key}={item}" for item in (value if isinstance(value, list) else [value])]
+    words.append(cmd)
+    args = [str(a) for a in args]
+    # `--` keeps the CLI from reading a positional like `--force` as a flag.
+    if any(a.startswith("-") for a in args):
+        words.append("--")
+    return shlex.join(words + args)
+
+
 def _record_codegen(session: Session, cmd: str, args: list, options: dict) -> None:
     """Add a command that just succeeded to the tab's `codegen` recording, if one runs."""
-    if session._codegen is None:
-        return
-    args_quoted = [f'"{a}"' if " " in a else a for a in args]
-    opt_parts = []
-    for k, v in options.items():
-        if k in ("session", "headless", "persistent", "profile", "proxy"):
-            continue
-        if v is True:
-            opt_parts.append(f"--{k}")
-        elif isinstance(v, str):
-            opt_parts.append(f"--{k}={v}")
-    session._codegen.append(" ".join(["patchright-cli"] + opt_parts + [cmd] + args_quoted))
+    if session._codegen is not None:
+        session._codegen.append(_script_line(cmd, args, options))
 
 
 @register("goto")
@@ -4958,8 +4972,7 @@ _CODEGEN_RECORDABLE = {
 async def cmd_codegen(session: Session, page, args: list, options: dict, cwd: str | None, state: DaemonState) -> dict:
     session._codegen = []
     if page:
-        url = page.url
-        session._codegen.append(f'patchright-cli open "{url}"')
+        session._codegen.append(_script_line("open", [page.url], {}))
     return {"success": True, "output": "Recording started. Run 'codegen-stop' to save the script."}
 
 
@@ -4977,7 +4990,8 @@ async def cmd_codegen_stop(
     snap_dir = base / ".patchright-cli"
     with output_file(snap_dir, "script", ".sh", args[0] if args else None) as filepath:
         Path(filepath).parent.mkdir(parents=True, exist_ok=True)
-        Path(filepath).write_text(script, encoding="utf-8")
+        # bash reads a CR as part of the word before it, so no CRLF on Windows.
+        Path(filepath).write_text(script, encoding="utf-8", newline="\n")
     return {"success": True, "output": f"Saved {len(lines) - 3} command(s) to {filepath}"}
 
 

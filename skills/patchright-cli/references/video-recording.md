@@ -62,7 +62,9 @@ patchright-cli codegen-stop                            # Stop and save to .patch
 patchright-cli codegen-stop script.sh                  # Save to custom path
 ```
 
-The generated script contains the patchright-cli commands that replay the recorded session.
+The generated script contains the patchright-cli commands that replay the recorded session, with every argument
+quoted for bash (LF line endings, on Windows too). It does not carry `-s`, `--tab`, `--profile`, `--proxy` or
+`--headless`: choose those when you replay it, e.g. with `PATCHRIGHT_CLI_SESSION` and `PATCHRIGHT_CLI_TAB`.
 
 ## Screenshots
 
