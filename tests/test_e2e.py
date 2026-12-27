@@ -481,6 +481,9 @@ def file_on_load():
                 "/moved": b"<body><button>go</button><script>onload = () => { const div = "
                 b"document.createElement('div'); document.documentElement.append(div); div.append(document.body) }"
                 b"</script>",
+                "/shadow": b"<body><button>go</button><script>onload = () => { const div = "
+                b"document.createElement('div'); document.documentElement.append(div); "
+                b"div.attachShadow({mode: 'open'}).append(document.body) }</script>",
             }.get(self.path, b"zip")
             if self.path in ("/late", "/slow.png"):
                 time.sleep(2)
@@ -671,12 +674,13 @@ class TestFileOnLoad:
         finally:
             _cmd(daemon, "close", options=tab)
 
-    def test_a_body_moved_under_another_element_is_still_read(self, daemon, file_on_load):
+    @pytest.mark.parametrize("page", ["moved", "shadow"])
+    def test_a_body_moved_under_another_element_is_still_read(self, daemon, file_on_load, page):
         """`document.body` is null there, while the snapshot's own `body` selector still finds it."""
         tab = {"tab": "moved-body"}
         assert _cmd(daemon, "open", ["about:blank"], tab)["success"] is True
         try:
-            reply = _cmd(daemon, "goto", [file_on_load + "moved"], tab)
+            reply = _cmd(daemon, "goto", [file_on_load + page], tab)
             assert 'button "go"' in Path(reply["snapshot_path"]).read_text(encoding="utf-8"), reply
         finally:
             _cmd(daemon, "close", options=tab)

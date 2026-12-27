@@ -2227,9 +2227,12 @@ async def _has_no_body(session: Session, page) -> bool:
     with contextlib.suppress(Exception):
         # Bounded, because a page held by a dialog or a long script does not answer.
         async with asyncio.timeout(1):
-            # What aria_snapshot looks for, anywhere: a body moved under another element is not `document.body`.
-            state, has_body = await page.evaluate("[document.readyState, !!document.querySelector('body,frameset')]")
-        return state == "complete" and not has_body
+            state, has_body = await page.evaluate("[document.readyState, !!document.body]")
+            if has_body or state != "complete":
+                return False
+            # aria_snapshot also finds a body moved elsewhere, such as into a shadow root. Its selector is ten times
+            # slower, so it is asked only here.
+            return not await page.locator("body,frameset").count()
     return False
 
 
