@@ -225,8 +225,9 @@ class Session:
         self.unreported_downloads: list = []
         # Pages of `open --no-downloads` and their popups.
         self._no_download_pages: weakref.WeakSet = weakref.WeakSet()
-        # Per download, whether it was refused. Decided as it starts, so a later `--no-downloads` leaves it alone.
-        self._refusals: weakref.WeakKeyDictionary = weakref.WeakKeyDictionary()
+        # The downloads to refuse, and per download the task that settles it.
+        self._refused: weakref.WeakSet = weakref.WeakSet()
+        self._settling: weakref.WeakKeyDictionary = weakref.WeakKeyDictionary()
         self._pending_dialog_action: tuple | None = None
         # Media features set by `set-color-scheme` and friends, as emulate_media
         # keyword arguments. emulate_media is per Page, so every Page this
@@ -527,27 +528,37 @@ class Session:
     def _on_download(self, download) -> None:
         if not self._is_host_page(download.page):
             self.unreported_downloads.append(download)
-            self._refusals[download] = asyncio.ensure_future(self._refuse_if_asked(download))
+            # Refused now where that is known, so that a later `--no-downloads` leaves this download alone. A page
+            # that is still being placed may be a popup that has not inherited it yet.
+            placing = self._placing.get(download.page)
+            if placing is None:
+                self._refuse_if_marked(download)
+            self._settling[download] = asyncio.ensure_future(self._settle_download(download, placing))
 
     def refuse_downloads(self, page) -> None:
         """Save no download of `page`, or of the popups it opens from now on."""
         self._no_download_pages.add(page)
 
-    async def _refuse_if_asked(self, download) -> bool:
-        """Cancel `download` if its page takes none, and say whether it was."""
-        # A popup knows it has inherited that only once its opener has been looked up.
-        if (placing := self._placing.get(download.page)) is not None:
+    def _refuse_if_marked(self, download) -> None:
+        if download.page in self._no_download_pages:
+            self._refused.add(download)
+
+    async def _settle_download(self, download, placing: asyncio.Event | None) -> dict | None:
+        """Refuse `download` if asked to, else wait for its end. Returns its entry, or None for one to save."""
+        if placing is not None:
             await placing.wait()
-        if download.page not in self._no_download_pages:
-            return False
+            self._refuse_if_marked(download)
+        if download not in self._refused:
+            with contextlib.suppress(Exception):
+                await download.failure()
+            return None
         with contextlib.suppress(Exception):
             await download.cancel()
             await download.delete()
-        return True
+        return {"state": "refused", "suggested_filename": download.suggested_filename}
 
-    async def was_refused(self, download) -> bool:
-        refusal = self._refusals.get(download)
-        return refusal is not None and await refusal
+    def settling(self, download) -> asyncio.Future | None:
+        return self._settling.get(download)
 
     def file_left_to_host(self, page) -> Callable[[], None] | None:
         """For `_load`: in a Host Context, list a file's URL for the next reply, since Chrome reports no download."""
@@ -2233,25 +2244,16 @@ async def _with_downloads(session: Session, cwd: str | None, reply: dict) -> dic
     if not downloads:
         return reply
     directory = Path(cwd or Path.cwd()) / ".patchright-cli"
-    refused = {d for d in downloads if await session.was_refused(d)}
-    finished = {
-        d: asyncio.ensure_future(d.failure())
-        for d in downloads
-        if d not in refused and not isinstance(d, _HostDownload)
-    }
-    if finished:
-        await asyncio.wait(finished.values(), timeout=DOWNLOAD_WAIT_SECONDS)
+    # One wait for all, which leaves the tasks running: what is not settled by then is in a later reply.
+    if settling := [task for d in downloads if (task := session.settling(d)) is not None]:
+        await asyncio.wait(settling, timeout=DOWNLOAD_WAIT_SECONDS)
     entries = []
     for download in downloads:
         if isinstance(download, _HostDownload):
             entries.append({"state": "left_to_host"})
-        elif download in refused:
-            entries.append({"state": "refused", "suggested_filename": download.suggested_filename})
-        elif finished[download].done():
-            finished[download].exception()
-            entries.append(await _save_download(download, directory))
+        elif (task := session.settling(download)).done():
+            entries.append(task.result() or await _save_download(download, directory))
         else:
-            finished[download].cancel()
             session.unreported_downloads.append(download)
             entries.append({"state": "downloading", "suggested_filename": download.suggested_filename})
     lines = ["### Downloads", *map(_download_line, entries)]

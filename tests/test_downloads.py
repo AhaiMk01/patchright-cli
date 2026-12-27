@@ -379,6 +379,66 @@ async def test_no_downloads_cannot_work_in_a_host_context_and_says_so(tmp_path):
     assert reply["downloads"] == [{"state": "left_to_host"}]
 
 
+async def _marked(page=None):
+    """A daemon whose default tab, on `page`, takes no downloads."""
+    page = page or _site()
+    state, session, arrive = await _browser(page)
+    return state, session, arrive, page
+
+
+def _popup_of(opener, arrive, known=None):
+    """A popup that arrives as Chrome's do. Its opener is looked up once `known` is set."""
+    popup = _site("https://site.example/popup")
+
+    async def look_up():
+        if known is not None:
+            await known.wait()
+        return opener
+
+    popup.opener = look_up
+    arrive(popup)
+    return popup
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("stalled", ["placement", "cancel", "delete"])
+async def test_no_reply_waits_longer_for_a_refusal_than_for_a_download(tmp_path, monkeypatch, stalled):
+    monkeypatch.setattr(daemon, "DOWNLOAD_WAIT_SECONDS", 0.05)
+    state, _, arrive, page = await _marked()
+    await _run(state, tmp_path, "open", **{"no-downloads": True})
+    free = asyncio.Event()
+
+    async def stall():
+        await free.wait()
+
+    if stalled == "placement":
+        page = _popup_of(page, arrive, known=free)
+        await asyncio.sleep(0)
+    item = page.download("f.zip", b"zip")
+    if stalled != "placement":
+        getattr(item, stalled).side_effect = stall
+
+    first = await asyncio.wait_for(_run(state, tmp_path, "wait", ["0"]), 1)
+    assert first["downloads"] == [{"state": "downloading", "suggested_filename": "f.zip"}]
+    free.set()
+    then = await asyncio.wait_for(_run(state, tmp_path, "wait", ["0"]), 1)
+    assert then["downloads"] == REFUSED
+    assert _saved(tmp_path) == {}
+
+
+@pytest.mark.asyncio
+async def test_the_flag_leaves_a_download_that_started_in_the_same_turn(tmp_path):
+    state, _, _, page = await _marked()
+    opening = asyncio.ensure_future(_run(state, tmp_path, "open", **{"no-downloads": True}))
+    # The `open` has not run yet.
+    item = page.download("f.zip", b"zip")
+
+    replies = [await opening, await _run(state, tmp_path, "wait", ["0"])]
+
+    assert [d["state"] for reply in replies for d in reply.get("downloads", [])] == ["saved"]
+    item.cancel.assert_not_awaited()
+
+
 @pytest.mark.asyncio
 async def test_a_phrase_in_a_call_log_does_not_make_a_failure_a_file(tmp_path):
     page = _Page()

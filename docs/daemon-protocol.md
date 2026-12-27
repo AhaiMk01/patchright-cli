@@ -157,13 +157,14 @@ commands that print the page, and to `snapshot` and `wait`.
 | `state` | Other fields | Meaning |
 | --- | --- | --- |
 | `saved` | `path`, `suggested_filename` | The file is at `path`. |
-| `downloading` | `suggested_filename` | Not finished. A later reply lists it again; send `wait` until it is `saved` or `failed`. |
+| `downloading` | `suggested_filename` | Not settled: still running, or still being refused. A later reply lists it again; send `wait` until it has another state. |
 | `failed` | `suggested_filename`, `error` | No file. |
 | `refused` | `suggested_filename` | The tab was opened with `no-downloads`: cancelled, no file. |
 | `left_to_host` | none | Only with `attach` and `context=host`: the URL opened was a file, and the Host's Chrome saves it in its own download folder. |
 
 More states can be added later. `suggested_filename` is the name the site gives
-the file; `path` can differ, since a download never replaces a file.
+the file; `path` can differ, since a download never replaces a file. A reply
+waits up to 5 seconds for its downloads.
 
 `open` and `background-open` with `"no-downloads": true` in `options` save no
 download of the tab they open or use, nor of its popups, until that tab closes.
