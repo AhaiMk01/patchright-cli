@@ -379,6 +379,20 @@ async def test_no_downloads_cannot_work_in_a_host_context_and_says_so(tmp_path):
     assert reply["downloads"] == [{"state": "left_to_host"}]
 
 
+@pytest.mark.asyncio
+async def test_a_phrase_in_a_call_log_does_not_make_a_failure_a_file(tmp_path):
+    page = _Page()
+    log = 'Call log:\n  - navigating to "https://site.example/Download is starting"'
+    page.goto = AsyncMock(side_effect=RuntimeError(f"Page.goto: net::ERR_EMPTY_RESPONSE\n{log}"))
+    state, session = await _open(page, uses_host_context=True)
+    session.own_pages.add(page)
+
+    reply = await _run(state, tmp_path, "goto", ["https://site.example/Download is starting"])
+
+    assert reply["success"] is False
+    assert "downloads" not in reply
+
+
 def test_json_output_shows_the_downloads(monkeypatch, capsys):
     downloads = [{"state": "saved", "path": "/work/.patchright-cli/f.zip", "suggested_filename": "f.zip"}]
     reply = {"success": True, "output": "### Downloads", "downloads": downloads}

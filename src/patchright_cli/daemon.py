@@ -1576,7 +1576,8 @@ async def _load(
             await navigation
     except Exception as exc:
         # The URL was a file: the page stays where it was and the reply names the file.
-        if "Download is starting" not in str(exc):
+        # The first line only: the call log quotes the URL.
+        if "Download is starting" not in str(exc).partition("\n")[0]:
             raise
         # A Host Context never reports the download (`host_file` is given there). Elsewhere goto can fail before
         # Chrome reports it.
