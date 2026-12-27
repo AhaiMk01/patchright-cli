@@ -110,9 +110,9 @@ async def test_a_click_to_a_page_that_chrome_blocks_before_any_request_fails(tmp
     chrome = use_link(page, locator, href)
     page.frames = [page.main_frame]
     use_refs(session, locator)
-    arrives = {"id": "opener", "url": "https://blocked.example/"}
+    arrives = {"id": "opener", "loaderId": "next", "url": "https://blocked.example/"}
     if blocked:
-        arrives = {"id": "opener", "url": ERROR_PAGE, "unreachableUrl": "https://blocked.example/"}
+        arrives = {"id": "opener", "loaderId": "next", "url": ERROR_PAGE, "unreachableUrl": "https://blocked.example/"}
 
     async def click(**_options):
         chrome.emit("Page.frameRequestedNavigation", frameId="opener", disposition="currentTab")

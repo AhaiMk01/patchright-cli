@@ -2624,6 +2624,22 @@ class TestLinkClicks:
         frame = "(d => [d.title, d.readyState])(document.querySelector('iframe').contentDocument)"
         assert json.loads(self.run("eval", frame)["output"]) == ["slow", "complete"]
 
+    def test_a_frame_that_comes_back_from_another_site_holds_up_no_click(self):
+        """Its loading starts in the process that it leaves, and the click waited 5 s for that."""
+        other = self.site.replace("127.0.0.1", "localhost")
+        frame = f"<iframe name=other src='{other}/other'></iframe><a href='/plain' target=other>comes back</a>"
+        self.run("eval", f"document.body.insertAdjacentHTML('beforeend', `{frame}`), 0")
+        deadline = time.monotonic() + 5
+        while not re.search(
+            r"- iframe .*\n +- paragraph", snapshot := Path(self.run("snapshot")["snapshot_path"]).read_text("utf-8")
+        ):
+            assert time.monotonic() < deadline, snapshot
+        started = time.monotonic()
+        self.click("comes back")
+        assert time.monotonic() - started < 3
+        text = "document.querySelector('[name=other]').contentDocument.title"
+        assert json.loads(self.run("eval", text)["output"]) == "plain"
+
     @pytest.mark.parametrize("name", ["report", "opener"])
     def test_the_reply_names_a_tab_opened_by_name_or_by_a_script(self, name):
         output = self.click(name)
