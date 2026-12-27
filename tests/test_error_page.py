@@ -4,6 +4,7 @@ from unittest.mock import AsyncMock, MagicMock
 
 import pytest
 
+from patchright_cli.daemon import Session
 from tests.test_downloads import _open, _Page, _run
 
 ERROR_PAGE = "chrome-error://chromewebdata/"
@@ -94,3 +95,11 @@ async def test_a_file_saved_from_an_error_page_is_no_failure(tmp_path):
     reply = await _run(state, tmp_path, "goto", ["https://site.example/report"])
 
     assert reply["success"] is True, reply
+
+
+def test_the_error_page_never_enters_the_history():
+    """A file saved by a page left on it, or an `attach` to such a tab, would record it, and going there fails."""
+    session = Session("s", MagicMock())
+    session.push_history("https://site.example/a")
+    session.push_history(ERROR_PAGE)
+    assert session._history == ["https://site.example/a"]

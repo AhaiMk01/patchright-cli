@@ -528,6 +528,8 @@ def error_site():
                 body = leaves if len(visits) > 1 else body
             self.send_response(200)
             self.send_header("Content-Type", "text/html")
+            if self.path == "/file":
+                self.send_header("Content-Disposition", "attachment; filename=error-site.csv")
             self.send_header("Content-Length", str(len(body)))
             self.end_headers()
             self.wfile.write(body.encode())
@@ -586,6 +588,18 @@ class TestErrorPage:
         assert _cmd(daemon, "goto", [f"{site}/js"], session)["success"] is False
         reply = _cmd(daemon, "goto", [f"{site}/fine"], session)
         assert reply["success"] is True and "- Page Title: fine" in reply["output"], reply
+
+    def test_a_file_saved_on_the_error_page_leaves_the_history_alone(self, daemon, error_site, session):
+        site, _ = error_site
+        assert _cmd(daemon, "open", [f"{site}/one"], session)["success"] is True
+        assert _cmd(daemon, "goto", [f"{site}/two"], session)["success"] is True
+        assert _cmd(daemon, "goto", [f"{site}/js"], session)["success"] is False
+        saved = _cmd(daemon, "goto", [f"{site}/file"], session)
+        assert saved["success"] is True, saved
+        Path(re.search(r"- Saved to (.+\.csv)", saved["output"])[1]).unlink()
+        assert "- Page Title: one" in _cmd(daemon, "go-back", options=session)["output"]
+        assert "- Page Title: two" in _cmd(daemon, "go-forward", options=session)["output"]
+        assert _cmd(daemon, "go-forward", options=session)["success"] is False
 
 
 @pytest.mark.e2e

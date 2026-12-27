@@ -1040,8 +1040,8 @@ class Session:
         await _guarded_goto(self.network_guard, page, url, web_only, self.debugging, timeout)
 
     def push_history(self, url: str) -> None:
-        """Record a URL in our navigation history."""
-        if self._history and self._history[self._history_index] == url:
+        """Record a URL in our navigation history. Chrome's error page is not one: there is nothing to go back to."""
+        if url.startswith("chrome-error:") or (self._history and self._history[self._history_index] == url):
             return
         self._history = self._history[: self._history_index + 1]
         history = self._history
