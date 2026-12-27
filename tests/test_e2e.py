@@ -19,6 +19,7 @@ from pathlib import Path
 from urllib.request import urlopen
 
 import pytest
+from patchright.sync_api import sync_playwright
 
 from patchright_cli.cli import ensure_daemon_running
 from patchright_cli.daemon import DaemonState, handle_command
@@ -2206,6 +2207,7 @@ LINKS_PAGE = """<title>links</title>
 <a href="/file" target="_blank">file</a><br>
 <a href="/slow-file">slow file</a><br>
 <a href="/closes">closes</a><br>
+<a href="/moved">moved</a><br>
 <a href="/quick" target="_blank">quick</a><br>
 <a href="/blank" target="report">report</a><br>
 <a href="/plain" onclick="event.preventDefault(); window.open('/blank')">opener</a><br>
@@ -2279,8 +2281,10 @@ def links_site(_links_requests):
                 "/popup": """<title>popup</title><script>
                     const xhr = new XMLHttpRequest(); xhr.open('GET', '/popup-data', false); xhr.send()</script>""",
             }.get(self.path, f"<title>{self.path[1:]}</title><p>{self.headers.get('Referer')}</p>")
-            self.send_response(204 if self.path == "/204" else 200)
+            self.send_response({"/204": 204, "/moved": 302}.get(self.path, 200))
             self.send_header("Content-Type", "text/html")
+            if self.path == "/moved":
+                self.send_header("Location", "/plain")
             if self.path in ("/file", "/slow-file"):
                 self.send_header("Content-Disposition", "attachment; filename=links.csv")
             self.send_header("Content-Length", str(len(body)))
@@ -2708,6 +2712,103 @@ class TestLinkClicks:
         self.click("plain")
         self.run("go-back")
         assert self.title() == "links"
+
+
+@pytest.mark.e2e
+class TestNewTabsInAHostContext:
+    """Whose a tab from a Ctrl+click is, when a person clicks in the same Chrome. `detach` must leave theirs open."""
+
+    @pytest.fixture(autouse=True)
+    def _session(self, daemon, links_site, links_requests, running_chrome):
+        self.port, self.site, self.requests, self.endpoint = daemon, links_site, links_requests, running_chrome
+        # The person has their own connection, so the daemon hears of their clicks only what Chrome tells anyone.
+        with sync_playwright() as playwright:
+            self.person = playwright.chromium.connect_over_cdp(running_chrome).contexts[0].pages[0]
+            self.person.goto(f"{links_site}/")
+            assert self.run("attach", cdp=running_chrome, context="host")["success"] is True
+            try:
+                yield
+            finally:
+                self.run("detach")
+
+    def run(self, command, *args, **options):
+        return _cmd(self.port, command, list(args), {"session": "host-tabs", **options})
+
+    def link(self, name, **tab):
+        assert self.run("open", f"{self.site}/", **tab)["success"] is True
+        return self.run("find", role="link", name=name, exact=True, **tab)["data"][0]["ref"]
+
+    def person_clicks(self, name):
+        self.person.get_by_role("link", name=name, exact=True).click(modifiers=["ControlOrMeta"], no_wait_after=True)
+
+    def index_of(self, path):
+        return next(str(tab["index"]) for tab in self.run("tab-list")["data"] if tab["url"] == f"{self.site}{path}")
+
+    def left_after_detach(self):
+        """The addresses of the tabs that are open after `detach`, once all have one."""
+        assert self.run("detach")["success"] is True
+        deadline = time.monotonic() + 5
+        while True:
+            with urlopen(f"{self.endpoint}/json/list", timeout=5) as targets:
+                left = sorted(t["url"].removeprefix(self.site) for t in json.load(targets) if t["type"] == "page")
+            if all(left) or time.monotonic() > deadline:
+                return left
+            time.sleep(0.05)
+
+    @pytest.mark.parametrize("name", ["plain", "moved"])
+    @pytest.mark.parametrize(
+        ("args", "options"), [([], {"modifiers": "ControlOrMeta"}), ([], {"modifiers": "Shift"}), (["middle"], {})]
+    )
+    def test_our_tab_is_ours_to_use_and_goes_with_us(self, name, args, options):
+        reply = self.run("click", self.link(name), *args, **options)
+        assert "You are now on it" in reply["output"], reply
+        assert self.run("title")["output"] == "plain"
+        assert self.left_after_detach() == ["/"]
+
+    def test_a_named_tabs_new_tab_can_be_adopted(self):
+        reply = self.run("click", self.link("plain", tab="work"), tab="work", modifiers="ControlOrMeta")
+        assert "adopt" in reply["output"], reply
+        assert self.run("adopt", self.index_of("/plain"), tab="new")["success"] is True
+        assert self.run("title", tab="new")["output"] == "plain"
+        assert self.left_after_detach() == ["/"]
+
+    def click_slow_while_the_person_clicks(self, name, before="0"):
+        ref = self.link("slow")
+        assert self.run("eval", before)["success"] is True
+        self.requests.clear()
+        with ThreadPoolExecutor() as pool:
+            clicked = pool.submit(self.run, "click", ref, modifiers="ControlOrMeta")
+            assert self.requests.wait_for("/slow")
+            self.person_clicks(name)
+        return clicked.result()
+
+    def test_the_persons_new_tab_is_left_alone(self):
+        reply = self.click_slow_while_the_person_clicks("plain")
+        assert reply["success"] is True and "You are now on it" in reply["output"], reply
+        assert self.run("title")["output"] == "slow"
+        for refused in (
+            self.run("adopt", self.index_of("/plain"), tab="theirs"),
+            self.run("tab-close", self.index_of("/plain")),
+        ):
+            assert refused["success"] is False and "belongs to the Host" in refused["output"], refused
+        assert self.left_after_detach() == ["/", "/plain"]
+
+    def test_of_two_tabs_with_the_same_address_neither_is_closed(self):
+        """Nothing tells which of them is the person's."""
+        self.click_slow_while_the_person_clicks("slow")
+        assert self.left_after_detach() == ["/", "/slow", "/slow"]
+
+    def test_the_persons_tab_is_not_taken_for_one_that_chrome_blocked(self):
+        """The click then waits for a tab that never comes, and theirs is the next one that Chrome reports."""
+        asks_for_two = """(() => { [...document.links].find(a => a.textContent == 'slow').onclick = event => {
+          const [slow, other] = [event.target, [...document.links].find(a => a.textContent == 'closes')];
+          if (event.isTrusted) for (const link of [slow, other])
+            link.dispatchEvent(new MouseEvent('click', {bubbles: true, cancelable: true, ctrlKey: true, metaKey: true}));
+          if (event.isTrusted) event.preventDefault();
+        }})()"""
+        self.click_slow_while_the_person_clicks("plain", before=asks_for_two)
+        assert "/closes" not in self.requests
+        assert "/plain" in self.left_after_detach()
 
 
 @pytest.mark.e2e
