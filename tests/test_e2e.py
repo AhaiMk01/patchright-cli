@@ -1265,14 +1265,17 @@ def _driver(port, session):
         assert reply["success"] is True, reply
         return reply
 
-    def press(role, name, **options):
+    def press(role, name, *, closes_its_page=False, **options):
         # By text, which also looks into frames; a popup may still be loading.
         deadline = time.monotonic() + 5
         while True:
             hits = run("find", name, **options)["data"]
             ref = next((h["ref"] for h in hits if (h["role"], h["name"]) == (role, name)), None)
             if ref or time.monotonic() > deadline:
-                return run("click", ref, **options)
+                reply = _cmd(port, "click", [ref], {**session, **options})
+                # Such a click succeeds, or now and then reports that the page is gone.
+                assert reply["success"] or (closes_its_page and reply["code"] == "target_closed"), reply
+                return reply
             time.sleep(0.1)
 
     def downloads_within(seconds, **options):
@@ -1303,7 +1306,7 @@ class TestNoDownloads:
             assert downloads_within(5) == REFUSED
             run("tab-select", "0")
             press("button", "chain")
-            press("button", "go")
+            press("button", "go", closes_its_page=True)
             run("tab-select", "0")
             assert downloads_within(5) == REFUSED
 
@@ -1320,7 +1323,7 @@ class TestNoDownloads:
         try:
             press("button", "chain")
             run("open", **{"no-downloads": True})
-            press("button", "go")
+            press("button", "go", closes_its_page=True)
             run("tab-select", "0")
             assert downloads_within(6) == REFUSED
         finally:
