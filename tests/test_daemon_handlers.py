@@ -33,7 +33,6 @@ def mock_session():
     session.context = MagicMock()
     session.page = MagicMock()
     session.page.goto = AsyncMock()
-    session.page.wait_for_load_state = AsyncMock()
     session.page.url = "https://example.com"
     session.page.title = AsyncMock(return_value="Example")
     session._codegen = None
@@ -44,7 +43,6 @@ def mock_session():
     session.activate_tab = MagicMock()
     session.uses_host_context = False
     session.network_guard = None
-    session.debugger = None
     session.goto = partial(Session.goto, session)
     session.check_navigation = partial(Session.check_navigation, session)
     return session
@@ -76,7 +74,7 @@ async def test_goto_calls_page_goto(mock_state, mock_session):
         with patch("patchright_cli.daemon.save_snapshot", return_value="/tmp/snap.yml"):
             response = await handle_command(mock_state, {"command": "goto", "args": ["https://example.com"]})
     assert response["success"] is True
-    mock_session.page.goto.assert_awaited_once_with("https://example.com", wait_until="commit")
+    mock_session.page.goto.assert_awaited_once_with("https://example.com")
 
 
 @pytest.mark.asyncio

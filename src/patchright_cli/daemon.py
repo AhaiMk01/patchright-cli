@@ -81,6 +81,7 @@ PLACING_SECONDS = 2.0
 DOWNLOAD_WAIT_SECONDS = 5.0
 # How long after a document is complete its `load` event may still be on its way.
 LOAD_EVENT_SECONDS = 0.5
+_REDIRECTS = frozenset({301, 302, 303, 307, 308})
 # `attach --context=`: "new" creates an Isolated Context inside the Host's
 # Chrome; "host" uses the Host Context (see GLOSSARY.md).
 CDP_CONTEXT_MODES = ("new", "host")
@@ -1015,6 +1016,10 @@ class Session:
         if self.browser is not None:
             await self._unattended(_disconnect_quietly(self.browser))
 
+    def debugging(self) -> bool:
+        """Whether the debugger is armed or holds a call."""
+        return self.debugger is not None and (self.debugger.armed or self.debugger.paused)
+
     async def check_navigation(self, url: str, web_only: bool = False) -> None:
         """Raise when this Session's guard, or a request's `--web-only`, refuses navigating to `url`."""
         await _check_navigation(self.network_guard, url, web_only)
@@ -1025,7 +1030,7 @@ class Session:
         `web_only` comes from the request (the MCP server sends `--web-only` on every
         call), so it holds for this navigation without changing the session's guard.
         """
-        await _guarded_goto(self.network_guard, page, url, web_only, self.debugger)
+        await _guarded_goto(self.network_guard, page, url, web_only, self.debugging)
 
     def push_history(self, url: str) -> None:
         """Record a URL in our navigation history."""
@@ -1448,26 +1453,63 @@ async def _check_navigation(guard: NetworkGuard | None, url: str, web_only: bool
 
 
 async def _guarded_goto(
-    guard: NetworkGuard | None, page, url: str, web_only: bool = False, debugger: SessionDebugger | None = None
+    guard: NetworkGuard | None,
+    page,
+    url: str,
+    web_only: bool = False,
+    debugging: Callable[[], bool] = lambda: False,
 ) -> None:
     """Navigate `page` to `url` once `guard` (if any) and the request's `web_only` allow it."""
     await _check_navigation(guard, url, web_only)
-    await _load(page, functools.partial(page.goto, url), debugger)
+    await _load(page, lambda: page.goto(url), debugging)
 
 
-async def _load(page, navigate: Callable[..., Awaitable], debugger: SessionDebugger | None) -> None:
-    """Run `navigate`, a navigation of `page`, until the page has loaded or turned out to be a file."""
+async def _load(page, navigate: Callable[[], Awaitable], debugging: Callable[[], bool]) -> None:
+    """Run `navigate`, a navigation of `page`, until the page has loaded or turned out to be a file.
+
+    Chrome stops loading a page that goes to a file meanwhile: the document is complete, but its `load` event, which
+    `navigate` waits for, never comes. This notices that. It stays out of the way while `debugging`, when `navigate`
+    may not even have been sent and a check would be the next call to pause.
+    """
     downloading = asyncio.Event()
+    answered = False
+    arrived = asyncio.Event()
 
     def on_download(_download) -> None:
         downloading.set()
 
-    page.on("download", on_download)
-    started = time.monotonic()
+    def on_response(response) -> None:
+        nonlocal answered
+        with contextlib.suppress(Exception):
+            if response.request.is_navigation_request() and response.frame == page.main_frame and not debugging():
+                answered = response.status not in _REDIRECTS
+
+    def on_navigated(frame) -> None:
+        # The page before this one can change its own address, but not once the answer for the new one is here.
+        if answered and frame == page.main_frame:
+            arrived.set()
+
+    async def cut_short() -> None:
+        await arrived.wait()
+        # The event comes right after the document is complete, so seeing that twice means it is not coming.
+        seen = 0
+        while seen < 2:
+            await asyncio.sleep(LOAD_EVENT_SECONDS)
+            complete = False
+            if not debugging():
+                with contextlib.suppress(Exception):
+                    complete = await page.evaluate("document.readyState") == "complete"
+            seen = seen + 1 if complete else 0
+
+    listeners = {"download": on_download, "response": on_response, "framenavigated": on_navigated}
+    for event, listener in listeners.items():
+        page.on(event, listener)
+    navigation = asyncio.ensure_future(navigate())
+    stopped = asyncio.create_task(cut_short())
     try:
-        # Not until "load" in one go: `_wait_for_load` must not take the page before this one for it.
-        await navigate(wait_until="commit")
-        await _wait_for_load(page, started, debugger)
+        await asyncio.wait({navigation, stopped}, return_when=asyncio.FIRST_COMPLETED)
+        if navigation.done():
+            await navigation
     except Exception as exc:
         # The URL was a file: the page stays where it was and the reply names the file.
         if "Download is starting" not in str(exc):
@@ -1478,43 +1520,10 @@ async def _load(page, navigate: Callable[..., Awaitable], debugger: SessionDebug
         except TimeoutError:
             raise exc from None
     finally:
-        page.remove_listener("download", on_download)
-
-
-async def _wait_for_load(page, started: float, debugger: SessionDebugger | None) -> None:
-    """Wait for the `load` event of the page that just arrived, or until it is clear that none will come."""
-
-    async def cut_short() -> None:
-        # Chrome stops loading a page that goes to a file meanwhile: the document is complete, but its `load` event
-        # never comes. Otherwise the event comes at once, so seeing "complete" twice means it is not coming.
-        seen = 0
-        while seen < 2:
-            await asyncio.sleep(LOAD_EVENT_SECONDS)
-            if debugger is not None and debugger.armed:
-                # The pause is for the next call of a command, not for this one.
-                seen = 0
-                continue
-            try:
-                seen = seen + 1 if await page.evaluate("document.readyState") == "complete" else 0
-            except Exception:
-                seen = 0
-
-    # What the navigation left of its timeout; 0 means none.
-    timeout = _navigation_timeout(page)
-    left = max(1.0, timeout - (time.monotonic() - started) * 1000) if timeout else 0
-    event = asyncio.ensure_future(page.wait_for_load_state("load", timeout=left))
-    stopped = asyncio.create_task(cut_short())
-    try:
-        await asyncio.wait({event, stopped}, return_when=asyncio.FIRST_COMPLETED)
-        if event.done():
-            await event
-    except Exception as exc:
-        if _TIMEOUT_MS.search(str(exc)):
-            raise TimeoutError(f"Timeout {timeout:g}ms exceeded.") from exc
-        raise
-    finally:
-        event.cancel()
+        navigation.cancel()
         stopped.cancel()
+        for event, listener in listeners.items():
+            page.remove_listener(event, listener)
 
 
 async def _fetch_cdp_version(cdp_endpoint: str, headers: dict | None, timeout: float = 5) -> dict:
@@ -2265,28 +2274,16 @@ async def _refs_of(session: Session, page, locators: list) -> list[str | None]:
     return refs
 
 
-# What `_apply_timeouts` set on each page. Patchright does not say what applies to a page.
-_timeouts: weakref.WeakKeyDictionary[object, dict[str, float]] = weakref.WeakKeyDictionary()
-
-
-def _navigation_timeout(page) -> float:
-    """The timeout of `page`'s navigations in ms, by Patchright's own rule. 0 means none."""
-    timeouts = _timeouts.get(page, {})
-    return timeouts.get("navigation", timeouts.get("action", 30_000.0))
-
-
 async def _apply_timeouts(page, options: dict) -> None:
     """Apply per-command timeout overrides from CLI options."""
     if options.get("timeout-action"):
         try:
             page.set_default_timeout(float(options["timeout-action"]))
-            _timeouts.setdefault(page, {})["action"] = float(options["timeout-action"])
         except Exception:
             pass
     if options.get("timeout-navigation"):
         try:
             page.set_default_navigation_timeout(float(options["timeout-navigation"]))
-            _timeouts.setdefault(page, {})["navigation"] = float(options["timeout-navigation"])
         except Exception:
             pass
 
@@ -2336,7 +2333,7 @@ async def cmd_go_forward(
 
 @register("reload")
 async def cmd_reload(session: Session, page, args: list, options: dict, cwd: str | None, state: DaemonState) -> dict:
-    await _load(page, page.reload, session.debugger)
+    await _load(page, page.reload, session.debugging)
     return await _page_info(session, cwd)
 
 

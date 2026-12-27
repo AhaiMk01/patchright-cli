@@ -15,7 +15,6 @@ def _fake_page(url="https://example.com"):
     page.is_closed = MagicMock(return_value=False)
     page.close = AsyncMock()
     page.goto = AsyncMock()
-    page.wait_for_load_state = AsyncMock()
     page.title = AsyncMock(return_value="Example")
     page.bring_to_front = AsyncMock()
     return page

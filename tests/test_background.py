@@ -141,7 +141,6 @@ def _cdp_context(
         page = MagicMock(url=url)
         page.is_closed.return_value = False
         page.goto = AsyncMock()
-        page.wait_for_load_state = AsyncMock()
         page.close = AsyncMock()
         page.emulate_media = AsyncMock()
         return page
@@ -298,7 +297,7 @@ async def test_attached_host_session_opens_named_tab_in_background(state, monkey
     tab_page = session.tabs["side"].page
     assert tab_page in session.own_pages
     assert session.may_close_page(tab_page) is True
-    tab_page.goto.assert_awaited_once_with("https://example.com/", wait_until="commit")
+    tab_page.goto.assert_awaited_once_with("https://example.com/")
 
 
 @pytest.mark.asyncio

@@ -10,7 +10,7 @@ from tests.ref_helpers import use_link, use_refs
 
 
 def _page(url="http://example.test/"):
-    return MagicMock(url=url, goto=AsyncMock(), wait_for_load_state=AsyncMock())
+    return MagicMock(url=url, goto=AsyncMock())
 
 
 def _session(guard=None, page=None):
@@ -61,13 +61,13 @@ async def test_session_goto_refuses_before_navigating():
         await session.goto(page, "file:///etc/passwd")
     page.goto.assert_not_awaited()
     await session.goto(page, "https://example.test/")
-    page.goto.assert_awaited_once_with("https://example.test/", wait_until="commit")
+    page.goto.assert_awaited_once_with("https://example.test/")
 
 
 async def test_unrestricted_session_goes_anywhere():
     page = _page()
     await _session(None, page).goto(page, "file:///etc/passwd")
-    page.goto.assert_awaited_once_with("file:///etc/passwd", wait_until="commit")
+    page.goto.assert_awaited_once_with("file:///etc/passwd")
 
 
 @pytest.mark.parametrize("direction", ["go_back", "go_forward"])
@@ -199,7 +199,7 @@ async def test_plain_session_has_no_guard(monkeypatch):
     monkeypatch.setattr(state, "_claim_profile", MagicMock())
     session = await state.get_or_create_session("s", url="file:///tmp/page.html")
     assert session.network_guard is None
-    context.pages[0].goto.assert_awaited_once_with("file:///tmp/page.html", wait_until="commit")
+    context.pages[0].goto.assert_awaited_once_with("file:///tmp/page.html")
 
 
 async def test_reopening_with_another_policy_is_refused():
@@ -322,7 +322,7 @@ async def test_plain_cli_history_still_replays_file_entries(command, url):
     with patch("patchright_cli.daemon._page_info", new=AsyncMock(return_value={"success": True, "output": ""})):
         response = await handle_command(state, {"command": command, "args": [], "options": {"session": "s"}})
     assert response["success"] is True
-    page.goto.assert_awaited_once_with(url, wait_until="commit")
+    page.goto.assert_awaited_once_with(url)
 
 
 async def test_plain_cli_click_after_a_web_only_request_still_follows_file_links():

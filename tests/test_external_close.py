@@ -17,7 +17,6 @@ class _Page:
         self.title = AsyncMock(return_value=url)
         self.bring_to_front = AsyncMock()
         self.close = AsyncMock()
-        self.wait_for_load_state = AsyncMock()
         self.aria_snapshot = AsyncMock(return_value=f'- heading "{url}" [ref=e1]')
 
     def on(self, event, handler):
@@ -150,7 +149,7 @@ async def test_a_running_command_stays_on_its_tab_when_another_request_drops_it(
     await _run(state, "open", tab="inbox")
     release = asyncio.Event()
 
-    async def slow_reload(**_options):
+    async def slow_reload():
         await release.wait()
 
     inbox.reload = slow_reload
@@ -704,7 +703,7 @@ async def test_adopt_refuses_a_page_that_a_default_command_is_working_on():
     session.default_in_use = False
     release = asyncio.Event()
 
-    async def slow_reload(**_options):
+    async def slow_reload():
         await release.wait()
 
     launch.reload = slow_reload
@@ -721,7 +720,7 @@ async def test_adopt_refuses_a_page_whose_default_command_still_runs_after_a_pop
     state, session, (mine,) = await _state("https://mine.test")
     release = asyncio.Event()
 
-    async def slow_reload(**_options):
+    async def slow_reload():
         await release.wait()
 
     mine.reload = slow_reload
@@ -809,7 +808,7 @@ async def test_adopt_refuses_the_popup_a_running_default_command_moved_to():
     session.default_in_use = False
     release = asyncio.Event()
 
-    async def slow_reload(**_options):
+    async def slow_reload():
         await release.wait()
 
     launch.reload = slow_reload
@@ -900,7 +899,7 @@ async def test_a_command_stays_on_its_page_while_tab_new_opens_another():
     mine.reload = AsyncMock()
     new, titles = _Page("https://new.test"), []
 
-    async def reload(**_options):
+    async def reload():
         assert new in session.pages
         await _run(state, "reload")
         titles.append((await _run(state, "title"))["output"])
