@@ -126,6 +126,13 @@ class Tab:
         self.gone = False
 
 
+@dataclass(frozen=True, eq=False)
+class _HostDownload:
+    """A file's URL opened in a Host Context: that Chrome saves the file and reports no download."""
+
+    page: object
+
+
 class Session:
     """A single browser session (one persistent context, multiple pages/tabs)."""
 
@@ -512,6 +519,12 @@ class Session:
     def _on_download(self, download) -> None:
         if not self._is_host_page(download.page):
             self.unreported_downloads.append(download)
+
+    def file_left_to_host(self, page) -> Callable[[], None] | None:
+        """For `_load`: in a Host Context, list a file's URL for the next reply, since Chrome reports no download."""
+        if not self.uses_host_context:
+            return None
+        return lambda: self.unreported_downloads.append(_HostDownload(page))
 
     def take_downloads(self) -> list:
         tab = self.active_tab
@@ -1035,7 +1048,9 @@ class Session:
         call), so it holds for this navigation without changing the session's guard.
         `timeout` (ms) likewise: the page's default, which other commands share, stays.
         """
-        await _guarded_goto(self.network_guard, page, url, web_only, self.debugging, timeout)
+        await _guarded_goto(
+            self.network_guard, page, url, web_only, self.debugging, timeout, self.file_left_to_host(page)
+        )
 
     def push_history(self, url: str) -> None:
         """Record a URL in our navigation history."""
@@ -1470,14 +1485,20 @@ async def _guarded_goto(
     web_only: bool = False,
     debugging: Callable[[], bool] = lambda: False,
     timeout: float | None = None,
+    host_file: Callable[[], None] | None = None,
 ) -> None:
     """Navigate `page` to `url` once `guard` (if any) and the request's `web_only` allow it."""
     await _check_navigation(guard, url, web_only)
     limit = {} if timeout is None else {"timeout": timeout}
-    await _load(page, lambda: page.goto(url, **limit), debugging)
+    await _load(page, lambda: page.goto(url, **limit), debugging, host_file)
 
 
-async def _load(page, navigate: Callable[[], Awaitable], debugging: Callable[[], bool]) -> None:
+async def _load(
+    page,
+    navigate: Callable[[], Awaitable],
+    debugging: Callable[[], bool],
+    host_file: Callable[[], None] | None = None,
+) -> None:
     """Run `navigate`, a navigation of `page`, until the page has loaded or turned out to be a file.
 
     Chrome stops loading a page that goes to a file meanwhile: the document is complete, but its `load` event, which
@@ -1527,7 +1548,11 @@ async def _load(page, navigate: Callable[[], Awaitable], debugging: Callable[[],
         # The URL was a file: the page stays where it was and the reply names the file.
         if "Download is starting" not in str(exc):
             raise
-        # goto can fail before Chrome reports the download. A Host Context never reports it.
+        # A Host Context never reports the download (`host_file` is given there). Elsewhere goto can fail before
+        # Chrome reports it.
+        if host_file is not None:
+            host_file()
+            return
         try:
             await asyncio.wait_for(downloading.wait(), DOWNLOAD_WAIT_SECONDS)
         except TimeoutError:
@@ -2166,6 +2191,8 @@ def _download_line(entry: dict) -> str:
             return f"- {name} failed: {entry['error']}"
         case "downloading":
             return f"- {name} is still downloading; run `wait 5000` to check again"
+        case "left_to_host":
+            return "- The URL is a file: that Chrome saves it in its own download folder (--context=host)"
 
 
 async def _with_downloads(session: Session, cwd: str | None, reply: dict) -> dict:
@@ -2173,11 +2200,14 @@ async def _with_downloads(session: Session, cwd: str | None, reply: dict) -> dic
     if not downloads:
         return reply
     directory = Path(cwd or Path.cwd()) / ".patchright-cli"
-    finished = {d: asyncio.ensure_future(d.failure()) for d in downloads}
-    await asyncio.wait(finished.values(), timeout=DOWNLOAD_WAIT_SECONDS)
+    finished = {d: asyncio.ensure_future(d.failure()) for d in downloads if not isinstance(d, _HostDownload)}
+    if finished:
+        await asyncio.wait(finished.values(), timeout=DOWNLOAD_WAIT_SECONDS)
     entries = []
     for download in downloads:
-        if finished[download].done():
+        if isinstance(download, _HostDownload):
+            entries.append({"state": "left_to_host"})
+        elif finished[download].done():
             finished[download].exception()
             entries.append(await _save_download(download, directory))
         else:
@@ -2419,7 +2449,7 @@ async def cmd_go_forward(
 
 @register("reload")
 async def cmd_reload(session: Session, page, args: list, options: dict, cwd: str | None, state: DaemonState) -> dict:
-    await _load(page, page.reload, session.debugging)
+    await _load(page, page.reload, session.debugging, session.file_left_to_host(page))
     return await _page_info(session, cwd)
 
 

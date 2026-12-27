@@ -775,6 +775,10 @@ def running_chrome(tmp_path):
     if not (chrome := _chrome()):
         pytest.skip("Google Chrome not found")
     profile = tmp_path / "chrome"
+    # What it downloads by itself must not land in the person's own Downloads folder.
+    (profile / "Default").mkdir(parents=True)
+    preferences = {"download": {"default_directory": str(tmp_path / "host-downloads"), "prompt_for_download": False}}
+    (profile / "Default" / "Preferences").write_text(json.dumps(preferences))
     flags = ["--headless=new", "--remote-debugging-port=0", f"--user-data-dir={profile}", "--no-first-run"]
     process = subprocess.Popen([chrome, *flags, "about:blank"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
     try:
@@ -1207,6 +1211,63 @@ def test_open_and_click_save_a_downloaded_file(daemon, http_origin):
             Path(path[1]).unlink()
     finally:
         _cmd(daemon, "close", options=session)
+
+
+FILE_PAGES = {"/": "<title>files</title>"}
+
+
+@pytest.fixture
+def files_site():
+    """Pages that lead to `/f.zip`, which is a file."""
+
+    class Site(SimpleHTTPRequestHandler):
+        def log_message(self, *_args) -> None:
+            pass
+
+        def do_GET(self) -> None:
+            file = self.path == "/f.zip"
+            body = FILE_PAGES.get(self.path, "zip").encode()
+            self.send_response(200)
+            self.send_header("Content-Type", "application/zip" if file else "text/html")
+            if file:
+                self.send_header("Content-Disposition", "attachment; filename=f.zip")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+    with ThreadingHTTPServer(("127.0.0.1", 0), Site) as server:
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+        yield f"http://127.0.0.1:{server.server_port}"
+        server.shutdown()
+
+
+@pytest.mark.e2e
+class TestHostFile:
+    def test_a_file_url_in_a_host_context(self, daemon, files_site, running_chrome, tmp_path):
+        """That Chrome keeps the file, and the reply says so at once (#94)."""
+
+        def run(command, *args, **options):
+            return _cmd(daemon, command, list(args), {"session": "host-file", **options})
+
+        attached = run("attach", cdp=running_chrome, context="host")
+        assert attached["success"] is True, attached
+        try:
+            started = time.monotonic()
+            replies = [
+                run("goto", f"{files_site}/f.zip"),
+                run("open", f"{files_site}/f.zip", tab="own"),
+            ]
+            assert time.monotonic() - started < 4
+            for reply in replies:
+                assert reply["success"] is True, reply
+                assert reply["downloads"] == [{"state": "left_to_host"}]
+
+            deadline = time.monotonic() + 5
+            while len(list((tmp_path / "host-downloads").glob("*.zip"))) < 2 and time.monotonic() < deadline:
+                time.sleep(0.1)
+            assert len(list((tmp_path / "host-downloads").glob("*.zip"))) == 2
+        finally:
+            run("detach")
 
 
 LINKS_PAGE = """<title>links</title>

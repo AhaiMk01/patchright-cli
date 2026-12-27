@@ -86,6 +86,8 @@ With `--context=host`:
   they spawn). Plain `close` and `delete-data` are refused, and `tab-close`
   refuses the Host's own tabs: use `detach`. `detach`, `close-all` and
   `kill-all` close your Pages and leave the Host's tabs and state untouched.
+- That Chrome saves downloads in its own download folder. Opening a file's URL
+  succeeds and says so.
 - `open <url>` never replaces one of the Host's tabs. When the default tab is on
   one, it loads the URL in a new tab.
 - If the Host restarts Chrome, re-run the same `attach`: the stale session is

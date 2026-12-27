@@ -34,10 +34,11 @@ class _Page:
                 await finished.wait()
             return error
 
-        item = MagicMock(page=self, suggested_filename=name, failure=failure, delete=AsyncMock())
+        item = MagicMock(page=self, suggested_filename=name, failure=failure, delete=AsyncMock(), cancel=AsyncMock())
         item.save_as = AsyncMock(side_effect=lambda path: Path(path).write_bytes(content))
         for handler in self.handlers.get("download", []):
             handler(item)
+        return item
 
 
 async def _open(*pages, uses_host_context=False):
@@ -200,14 +201,68 @@ async def test_go_back_after_a_download_returns_to_the_page_before(tmp_path):
 
 
 @pytest.mark.asyncio
-async def test_goto_a_download_the_host_keeps_fails_instead_of_looking_done(tmp_path, monkeypatch):
-    monkeypatch.setattr(daemon, "DOWNLOAD_WAIT_SECONDS", 0.01)
+@pytest.mark.parametrize("command", ["goto", "reload", "tab-new", "open"])
+async def test_a_file_url_in_a_host_context_succeeds_at_once(tmp_path, command):
+    """That Chrome saves the file and reports no download, and the command waited 5 s for one (#94)."""
+    page = _site("https://site.example/", reports=False)
+    page.reload = AsyncMock(side_effect=RuntimeError("Page.reload: Download is starting"))
+    state, session, _ = await _browser(page, uses_host_context=True)
+    if command == "reload":
+        session.own_pages.add(page)
+    args = [] if command == "reload" else ["https://site.example/f.csv"]
+
+    reply = await asyncio.wait_for(_run(state, tmp_path, command, args), 1)
+
+    assert reply["success"] is True, reply
+    assert reply["downloads"] == [{"state": "left_to_host"}]
+    assert "that Chrome saves it in its own download folder" in reply["output"]
+
+
+@pytest.mark.asyncio
+async def test_a_navigation_that_fails_in_a_host_context_still_fails(tmp_path):
     page = _Page()
-    page.goto = AsyncMock(side_effect=RuntimeError("Page.goto: Download is starting"))
-    state, _ = await _open(page, uses_host_context=True)
-    reply = await _run(state, tmp_path, "goto", ["https://site.example/f.csv"])
+    page.goto = AsyncMock(side_effect=RuntimeError("Page.goto: net::ERR_NAME_NOT_RESOLVED"))
+    state, session = await _open(page, uses_host_context=True)
+    session.own_pages.add(page)
+    reply = await _run(state, tmp_path, "goto", ["https://nope.example/"])
     assert reply["success"] is False
-    assert "download is starting" in reply["output"].lower()
+    assert "downloads" not in reply
+
+
+def _site(url="about:blank", *, reports=True):
+    """A page of a site where a `.zip` URL is a file. A Host Context `reports` no download."""
+    page = _Page(url)
+    page.files = []
+
+    async def goto(address, **_options):
+        if address.endswith((".zip", ".csv")):
+            if reports:
+                page.files.append(page.download(address.rsplit("/", 1)[1], b"zip"))
+            raise RuntimeError("Page.goto: Download is starting")
+        page.url = address
+
+    page.goto = AsyncMock(side_effect=goto)
+    return page
+
+
+async def _browser(page, **session_options):
+    """A daemon with one running session on `page`; new pages arrive as Chrome's do."""
+    state = DaemonState()
+    session = Session("default", MagicMock(), [page], **session_options)
+    await session.setup_listeners()
+    state.sessions["default"] = session
+    on = {call.args[0]: call.args[1] for call in session.context.on.call_args_list}
+
+    async def new_page():
+        opened = _site(reports=not session.uses_host_context)
+        opened.opener = AsyncMock(return_value=None)
+        on["page"](opened)
+        await asyncio.sleep(0)
+        return opened
+
+    session.context.new_page = AsyncMock(side_effect=new_page)
+    session.context.new_cdp_session = AsyncMock(side_effect=RuntimeError("no CDP here"))
+    return state, session, on["page"]
 
 
 def _fire(page, event, value) -> None:
