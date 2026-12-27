@@ -1382,10 +1382,6 @@ def _is_stale(session: Session) -> bool:
         return True
 
 
-class AttachedBrowserEnded(Exception):
-    """An `open` of an Attached Session whose browser is gone. A launched one would lack the Host's logins (#103)."""
-
-
 # `--background` only means "do not take desktop focus", which a browser with no window already honours.
 BACKGROUND_IGNORED_NOTE = "--background ignored: the browser is headless, so it has no window to take focus."
 NO_DOWNLOADS_IGNORED_NOTE = "--no-downloads ignored: with --context=host, that Chrome saves downloads itself."
@@ -1910,7 +1906,8 @@ class DaemonState:
             raise RuntimeError(stopped) from None
         except Exception as exc:
             # A session that never got registered was never open, so there is no target to recover.
-            if is_target_closed(exc) and name not in self.sessions:
+            # A failed attach can leave the ended one that it was to replace.
+            if is_target_closed(exc) and (cdp_endpoint or name not in self.sessions):
                 raise RuntimeError(f"Chrome closed while opening session '{name}': {exc}") from exc
             raise
         finally:
@@ -1965,12 +1962,13 @@ class DaemonState:
         existing = self.sessions.get(name)
         ended = None
         if existing is not None:
-            if _is_stale(existing) and cdp_endpoint:
+            if _is_stale(existing) and existing.is_attached:
+                if not cdp_endpoint:
+                    # A launched browser would lack the Host's logins (#103).
+                    raise RuntimeError(f"The browser of session '{name}' has ended.")
                 # Replaced only once attached: after an attach that fails, an `open` must still find it.
                 ended = existing
             elif _is_stale(existing):
-                if existing.is_attached:
-                    raise AttachedBrowserEnded(f"The browser of session '{name}' has ended.")
                 await self._drop_stale(name, existing, notices)
             else:
                 if cdp_endpoint:
@@ -2889,7 +2887,7 @@ UNKNOWN_COMMAND = "unknown_command"
 def _error_reply(cmd: str, args: list, options: dict, exc: Exception, *extra: str) -> dict:
     message, helps = _error_message(cmd, args, options, exc)
     reply = {"success": False, "output": "\n".join([f"Error: {message}", *extra, *helps])}
-    if is_target_closed(exc) or isinstance(exc, AttachedBrowserEnded):
+    if is_target_closed(exc):
         reply["code"] = TARGET_CLOSED
     return reply
 
@@ -5809,10 +5807,22 @@ def _restart_step(session: Session) -> str:
 
 
 def _point_at_restart(state: DaemonState, msg: dict, reply: dict) -> None:
-    """When the Session's browser has ended, `tab-new` and `tab-select` cannot help: name the step that does."""
+    """When the Session's browser has ended, `tab-new` and `tab-select` cannot help: name the step that does.
+
+    An `open` of an Attached Session has then failed however it got here, also when it had a page for a moment.
+    """
+    opens = msg.get("command") in ("open", "background-open") and reply.get("exit_code") != 2
+    names_target = reply.get("code") in (NO_PAGE, TARGET_CLOSED, TAB_NOT_OPEN)
+    if not opens and not names_target:
+        return
     name = (msg.get("options") or {}).get("session") or "default"
     session = state.sessions.get(name)
     if session is None or not _is_stale(session):
+        return
+    if opens and session.is_attached:
+        reply.clear()
+        reply.update(success=False, code=TARGET_CLOSED)
+    elif not names_target:
         return
     # A launched session's `--tab x open <url>` starts it again, so that hint stands.
     if reply["code"] == TAB_NOT_OPEN and not session.is_attached:
@@ -5826,8 +5836,7 @@ async def _dispatch_command(state: DaemonState, msg: dict) -> dict:
     # where a failed open would leave it for the next command to print.
     ignored = _ignored_open_flags(state, msg)
     reply = await _run_command(state, msg)
-    if reply.get("code") in (NO_PAGE, TARGET_CLOSED, TAB_NOT_OPEN):
-        _point_at_restart(state, msg, reply)
+    _point_at_restart(state, msg, reply)
     if ignored and isinstance(reply.get("output", ""), str):
         note = "\n".join(f"Note: {n}" for n in ignored)
         output = reply.get("output", "")

@@ -981,6 +981,29 @@ async def test_no_open_replaces_an_attached_session_whose_browser_ended(state, c
     state._launch.assert_not_awaited()
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize("options", [{}, {"background": True}])
+async def test_an_open_during_which_the_attached_browser_ends_fails(state, monkeypatch, options):
+    session = _stale_attached(state)
+    session.browser.is_connected.return_value = True
+
+    async def ends_meanwhile(*_args, **_kwargs):
+        session.browser.is_connected.return_value = False
+        return {"success": True, "output": "### Page\n- The page closed after the command."}
+
+    async def no_context_id(*_args):
+        session.browser.is_connected.return_value = False
+        raise RuntimeError("disconnected")
+
+    monkeypatch.setattr(daemon, "_page_info", ends_meanwhile)
+    monkeypatch.setattr(daemon, "browser_context_id", no_context_id)
+
+    reply = await daemon.handle_command(state, {"command": "open", "options": {"session": "work", **options}})
+
+    assert (reply["success"], reply["code"]) == (False, "target_closed"), reply
+    assert "help: run `attach --cdp=http://127.0.0.1:9222`" in reply["output"]
+
+
 NOTE_LINE = f"Note: {daemon.BACKGROUND_IGNORED_NOTE}"
 
 

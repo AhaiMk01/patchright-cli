@@ -170,6 +170,8 @@ If the browser ends (a person closes its window, or Chrome crashes), the next
 says so; the old tabs are gone. A session whose browser still runs stays open
 even with no page. An attached session is not replaced: `open` fails until you
 run the `attach` that its help names. `--json tab-list` has `browser_ended`.
+Once the session is gone (`detach`, `close`, or a daemon that stopped, which it
+does when idle), `open` launches a browser under that name.
 
 Named tabs are pinned to their own page, so `tab-select` and popups cannot move
 them; `tab-select` addressed to a named tab is refused rather than silently

@@ -284,6 +284,20 @@ async def test_a_stale_session_on_the_same_host_does_not_block_a_new_name():
 
 
 @pytest.mark.asyncio
+async def test_an_attach_whose_chrome_closes_meanwhile_does_not_name_the_old_endpoint(no_page_info):
+    state, old_browser = _state_with_browser([_fake_context([_fake_page()])])
+    await _host_session(state)
+    old_browser.is_connected.return_value = False
+    closed = type("TargetClosedError", (Exception,), {})("Target closed")
+    state.playwright.chromium.connect_over_cdp = AsyncMock(side_effect=closed)
+
+    response = await _run(state, "attach", session="s", cdp="http://other", context="host")
+
+    assert response["success"] is False and "code" not in response
+    assert "Chrome closed while opening session 's'" in response["output"]
+
+
+@pytest.mark.asyncio
 async def test_an_attach_that_fails_keeps_the_stale_session(no_page_info):
     state, old_browser = _state_with_browser([_fake_context([_fake_page()])])
     stale = await _host_session(state)
