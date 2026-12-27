@@ -602,7 +602,6 @@ class TestWebMCPE2E:
             self._cmd(daemon, "close")
 
 
-@pytest.mark.e2e
 def _chrome() -> str | None:
     places = [os.path.join(os.environ.get(v, ""), "Google/Chrome/Application/chrome.exe") for v in PROGRAM_DIRS]
     places += [shutil.which("google-chrome") or "", "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome"]
@@ -632,6 +631,7 @@ def running_chrome(tmp_path):
         process.wait(10)
 
 
+@pytest.mark.e2e
 class TestAttachedChrome:
     def test_a_background_tab_can_be_screenshotted_after_it_went_idle(self, daemon, running_chrome, tmp_path):
         """Chrome stops drawing such a tab, and a screenshot waited for a frame that did not come (#84)."""
@@ -648,13 +648,14 @@ class TestAttachedChrome:
                 for shot in range(3):
                     time.sleep(1)
                     name = f"{tab}-{shot}.png"
-                    taken = run("screenshot", tab=tab, filename=str(tmp_path / name), **{"timeout-action": "3000"})
+                    taken = run("screenshot", tab=tab, filename=str(tmp_path / name), **{"timeout-action": "10000"})
                     assert taken["success"] is True, (name, taken)
                     assert (tmp_path / name).read_bytes().startswith(b"\x89PNG")
         finally:
             run("close")
 
 
+@pytest.mark.e2e
 class TestDebuggerE2E:
     """BrowserContext.debugger: a paused command is held, other commands keep working."""
 

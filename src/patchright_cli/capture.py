@@ -9,41 +9,65 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import weakref
 
 # A tab that Chrome still draws is usually done by then, and gets no screencast.
 STALLED_SECONDS = 0.3
 
-_casts: set[asyncio.Task] = set()
+
+class _Cast:
+    """A page's screencast, on while any screenshot of the page is stalled.
+
+    It keeps its CDP session until the page closes: detaching one waits for the page, and a busy page does not answer.
+    """
+
+    def __init__(self) -> None:
+        self._stalled = 0
+        self._on = False
+        self._cdp = None
+        # At most one per page, however many screenshots of a busy page fail.
+        self._switching: asyncio.Task | None = None
+
+    def count(self, page, change: int) -> None:
+        self._stalled += change
+        if self._switching is None or self._switching.done():
+            self._switching = asyncio.create_task(self._switch(page))
+
+    async def _switch(self, page) -> None:
+        try:
+            while self._on != (wanted := self._stalled > 0):
+                if self._cdp is None:
+                    self._cdp = await page.context.new_cdp_session(page)
+                    continue
+                if wanted:
+                    # Nobody looks at these frames, so they are as small as they can be.
+                    small = {"format": "jpeg", "quality": 1, "maxWidth": 16, "maxHeight": 16}
+                    await self._cdp.send("Page.startScreencast", small)
+                else:
+                    await self._cdp.send("Page.stopScreencast")
+                self._on = wanted
+        except Exception:
+            # The tab closed, which the screenshot reports itself.
+            self._cdp, self._on = None, False
+
+
+_casts: weakref.WeakKeyDictionary[object, _Cast] = weakref.WeakKeyDictionary()
 
 
 @contextlib.asynccontextmanager
 async def drawn(page):
     """Have Chrome draw `page` if the screenshot taken inside stalls."""
-    done = asyncio.Event()
-    # On its own task: a busy page answers none of these calls, and the screenshot's own timeout has to hold.
-    cast = asyncio.create_task(_cast_if_stalled(page, done))
-    _casts.add(cast)
-    cast.add_done_callback(_casts.discard)
+    cast: _Cast | None = None
+
+    def stall() -> None:
+        nonlocal cast
+        cast = _casts.setdefault(page, _Cast())
+        cast.count(page, 1)
+
+    timer = asyncio.get_running_loop().call_later(STALLED_SECONDS, stall)
     try:
         yield
     finally:
-        done.set()
-
-
-async def _cast_if_stalled(page, done: asyncio.Event) -> None:
-    with contextlib.suppress(TimeoutError):
-        await asyncio.wait_for(done.wait(), STALLED_SECONDS)
-    if done.is_set():
-        return
-    # The tab may close at any point, and the screenshot reports that itself.
-    with contextlib.suppress(Exception):
-        cdp = await page.context.new_cdp_session(page)
-        try:
-            if not done.is_set():
-                # Nobody looks at these frames, so they are as small as they can be.
-                small = {"format": "jpeg", "quality": 1, "maxWidth": 16, "maxHeight": 16}
-                await cdp.send("Page.startScreencast", small)
-                await done.wait()
-                await cdp.send("Page.stopScreencast")
-        finally:
-            await cdp.detach()
+        timer.cancel()
+        if cast is not None:
+            cast.count(page, -1)

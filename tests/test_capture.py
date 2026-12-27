@@ -1,6 +1,8 @@
 """Screenshots of a tab Chrome has stopped drawing, with a stand-in for the page and its CDP session."""
 
 import asyncio
+import gc
+import weakref
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
 
@@ -10,6 +12,8 @@ from patchright_cli import capture
 
 pytestmark = pytest.mark.asyncio
 
+ON, OFF = "Page.startScreencast", "Page.stopScreencast"
+
 
 class FakePage:
     """Records the CDP calls. `drawing` is set while a screencast runs, as Chrome draws the tab then."""
@@ -17,23 +21,16 @@ class FakePage:
     def __init__(self) -> None:
         self.calls: list[str] = []
         self.drawing = asyncio.Event()
-        self.context = SimpleNamespace(new_cdp_session=AsyncMock(side_effect=self._session))
-
-    async def _session(self, page):
-        async def detach():
-            self.calls.append("detach")
-
-        return SimpleNamespace(send=self._send, detach=detach)
+        self.context = SimpleNamespace(new_cdp_session=AsyncMock(return_value=SimpleNamespace(send=self._send)))
 
     async def _send(self, method, params=None):
         self.calls.append(method)
-        if method == "Page.startScreencast":
-            self.drawing.set()
+        self.drawing.set() if method == ON else self.drawing.clear()
 
 
-async def _settled() -> None:
+async def _settled(page) -> None:
     async with asyncio.timeout(2):
-        while capture._casts:
+        while (task := capture._casts[page]._switching) and not task.done():
             await asyncio.sleep(0)
 
 
@@ -47,19 +44,21 @@ async def test_a_quick_screenshot_opens_no_cdp_session():
 
     async with capture.drawn(page):
         pass
-    await _settled()
+    await asyncio.sleep(0.05)
 
     page.context.new_cdp_session.assert_not_awaited()
 
 
-async def test_a_stalled_screenshot_gets_a_screencast_that_ends_with_it():
+async def test_each_stalled_screenshot_gets_a_screencast_that_ends_with_it():
     page = FakePage()
 
-    async with asyncio.timeout(2), capture.drawn(page):
-        await page.drawing.wait()
-    await _settled()
+    for _ in range(2):
+        async with asyncio.timeout(2), capture.drawn(page):
+            await page.drawing.wait()
+        await _settled(page)
 
-    assert page.calls == ["Page.startScreencast", "Page.stopScreencast", "detach"]
+    assert page.calls == [ON, OFF, ON, OFF]
+    page.context.new_cdp_session.assert_awaited_once_with(page)
 
 
 async def test_a_failed_screenshot_ends_the_screencast_and_keeps_its_error():
@@ -69,28 +68,48 @@ async def test_a_failed_screenshot_ends_the_screencast_and_keeps_its_error():
         async with asyncio.timeout(2), capture.drawn(page):
             await page.drawing.wait()
             raise RuntimeError("no picture")
-    await _settled()
+    await _settled(page)
 
-    assert page.calls == ["Page.startScreencast", "Page.stopScreencast", "detach"]
+    assert page.calls == [ON, OFF]
 
 
-async def test_a_busy_page_does_not_hold_up_the_screenshot():
+async def test_the_screencast_lasts_until_the_last_of_two_screenshots():
     page = FakePage()
-    never = asyncio.Event()
-    asked = asyncio.Event()
 
-    async def hang(_page):
-        asked.set()
-        await never.wait()
-        raise RuntimeError("page closed")
+    async with asyncio.timeout(2), capture.drawn(page):
+        async with capture.drawn(page):
+            await asyncio.sleep(0.05)
+        await _settled(page)
+        assert page.calls == [ON]
+    await _settled(page)
 
-    page.context.new_cdp_session.side_effect = hang
+    assert page.calls == [ON, OFF]
+
+
+async def test_screenshots_of_a_busy_page_do_not_pile_up_tasks_or_sessions():
+    """A busy page answered no CDP call, and each failed screenshot left one waiting."""
+    page = FakePage()
+    answer = asyncio.Event()
+    session = page.context.new_cdp_session.return_value
+
+    async def slow(_page):
+        await answer.wait()
+        return session
+
+    page.context.new_cdp_session.side_effect = slow
+    before = len(asyncio.all_tasks())
 
     async with asyncio.timeout(2):
-        async with capture.drawn(page):
-            await asked.wait()
-        never.set()
-    await _settled()
+        for _ in range(4):
+            async with capture.drawn(page):
+                await asyncio.sleep(0.04)
+    assert len(asyncio.all_tasks()) == before + 1
+    assert page.context.new_cdp_session.await_count <= 1
+
+    answer.set()
+    await _settled(page)
+    # No screenshot waits any more, so there is nothing to draw for.
+    assert page.calls == []
 
 
 async def test_a_tab_without_a_cdp_session_still_reports_its_own_screenshot():
@@ -99,6 +118,20 @@ async def test_a_tab_without_a_cdp_session_still_reports_its_own_screenshot():
 
     async with capture.drawn(page):
         await asyncio.sleep(0.05)
-    await _settled()
+    await _settled(page)
 
     assert page.calls == []
+
+
+async def test_a_closed_page_is_not_kept():
+    page = FakePage()
+    page.context.new_cdp_session.return_value = SimpleNamespace(send=AsyncMock())
+    async with capture.drawn(page):
+        await asyncio.sleep(0.05)
+    await _settled(page)
+
+    gone = weakref.ref(page)
+    del page
+    await asyncio.sleep(0)
+    gc.collect()
+    assert gone() is None
