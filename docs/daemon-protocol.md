@@ -175,8 +175,9 @@ also when a popup of that tab started it.
 download of the tab they open or use, nor of its popups, until that tab closes.
 The open succeeds also when the URL is a file, and a `refused` entry says that it
 was one. With `context=host` the daemon does not handle downloads, so the option
-does nothing there and `output` starts with a `Note:` saying so; downloads that a
-page starts itself are not listed either.
+does nothing there and `output` has a `Note:` line saying so: first in a
+successful reply, after the error in a failed one. Downloads that a page starts
+itself are not listed there either.
 
 Known limit: a popup opened from inside an iframe, on a page that closes before
 the popup has arrived, does not inherit `no-downloads`, and its downloads are
