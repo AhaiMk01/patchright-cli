@@ -55,19 +55,39 @@ class LinkClicks:
         # By CDP target id. `late` holds the tabs of named tabs whose click gave up on them.
         self.tabs: dict[str, LinkClick] = {}
         self.late: set[str] = set()
-        self._discovering: weakref.WeakKeyDictionary[object, tuple] = weakref.WeakKeyDictionary()
+        # The task that sets up each page's discovery session. It stays once it has succeeded.
+        self._discovering: weakref.WeakKeyDictionary[object, asyncio.Task] = weakref.WeakKeyDictionary()
 
     async def discovery(self, page) -> tuple:
         """A CDP session that reports the tabs that open, and the target id of `page`.
 
         It is made once and stays as long as the page, so that a click that opens nothing costs nothing.
         """
-        if page not in self._discovering:
+        setting_up = self._discovering.get(page)
+        if setting_up is None:
+            setting_up = self._discovering[page] = asyncio.create_task(self._discover(page))
+        # Shielded: other clicks may wait for the same one.
+        return await asyncio.shield(setting_up)
+
+    async def _discover(self, page) -> tuple:
+        this = asyncio.current_task()
+
+        def forget(*_) -> None:
+            if self._discovering.get(page) is this:
+                del self._discovering[page]
+
+        cdp = None
+        try:
             cdp = await page.context.new_cdp_session(page)
+            cdp.on("close", forget)
             opener = await target_id(cdp)
             await cdp.send("Target.setDiscoverTargets", {"discover": True})
-            self._discovering[page] = cdp, opener
-        return self._discovering[page]
+        except BaseException:
+            forget()
+            if cdp is not None:
+                detach_soon(cdp)
+            raise
+        return cdp, opener
 
     def turn_on(self, page) -> _Turn:
         return self._pages.setdefault(page, _Turn())

@@ -279,7 +279,7 @@ async def test_a_plain_click_that_opens_nothing_waits_for_nothing_and_listens_on
     sent = first.cdp.send.await_count
     assert await second.link.run(None, AsyncMock(), 5) is None
     assert first.cdp.send.await_count == sent
-    assert first.cdp.handlers == {}
+    assert list(first.cdp.handlers) == ["close"]  # no click listens any more
     first.cdp.detach.assert_not_awaited()
 
 
@@ -330,3 +330,26 @@ async def test_a_waiting_link_click_does_not_take_a_plain_clicks_window():
     assert clicks.tabs == {"window": plain.link}
     waiting.cancel()
     task.cancel()
+
+
+async def test_two_first_clicks_at_once_make_one_discovery_session():
+    clicks, page = LinkClicks(), MagicMock()
+    cdp = use_link(page, MagicMock(), "http://a.test/")
+
+    async def attach(_target):
+        await asyncio.sleep(0)  # as long as it takes the second click to ask too
+        return cdp
+
+    page.context.new_cdp_session.side_effect = attach
+    first, second = await asyncio.gather(clicks.discovery(page), clicks.discovery(page))
+    assert first == second == (cdp, "opener")
+    page.context.new_cdp_session.assert_awaited_once()
+
+
+async def test_a_discovery_session_that_ended_is_made_again():
+    clicks, page = LinkClicks(), MagicMock()
+    ended = use_link(page, MagicMock(), "http://a.test/")
+    await clicks.discovery(page)
+    ended.emit("close")
+    fresh = use_link(page, MagicMock(), "http://a.test/")
+    assert await clicks.discovery(page) == (fresh, "opener")
