@@ -2021,6 +2021,7 @@ REFUSED = [{"state": "refused", "suggested_filename": "f.zip"}]
 
 def _driver(port, session):
     """Run commands in `session`, click by role and name, and wait for a reply that lists downloads."""
+    listed = []  # by the last click itself, when its tab was at the file before the click returned
 
     def run(command, *args, **options):
         reply = _cmd(port, command, list(args), {**session, **options})
@@ -2037,10 +2038,15 @@ def _driver(port, session):
                 reply = _cmd(port, "click", [ref], {**session, **options})
                 # Such a click succeeds, or now and then reports that the page is gone.
                 assert reply["success"] or (closes_its_page and reply["code"] == "target_closed"), reply
+                listed[:] = reply.get("downloads", [])
                 return reply
             time.sleep(0.1)
 
     def downloads_within(seconds, **options):
+        if listed:
+            found = listed[:]
+            listed.clear()  # a later wait is for a later download
+            return found
         deadline = time.monotonic() + seconds
         while time.monotonic() < deadline:
             if found := run("wait", "200", **options).get("downloads"):
