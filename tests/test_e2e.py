@@ -2260,6 +2260,7 @@ def links_site(_links_requests):
                 "/file": "a,b",
                 "/slow-file": "a,b",
                 "/closes": "<title>closes</title><script>window.close()</script>",
+                "/leads-to-hang": "<title>leads</title><script>location.href = '/hang'</script>",
                 "/popup": """<title>popup</title><script>
                     const xhr = new XMLHttpRequest(); xhr.open('GET', '/popup-data', false); xhr.send()</script>""",
             }.get(self.path, f"<title>{self.path[1:]}</title><p>{self.headers.get('Referer')}</p>")
@@ -2645,6 +2646,12 @@ class TestLinkClicks:
         self.run("eval", "document.querySelector('iframe').contentDocument.querySelector('a').href = '/hang', 0")
         reply = self.run("click", self.ref_in_snapshot("framed"), **{"timeout-navigation": 6000})
         assert reply["success"] is False and "sent no page within 6s" in reply["output"], reply
+
+    def test_a_link_in_a_frame_whose_page_goes_on_to_one_that_never_answers_fails(self):
+        link = "document.querySelector('iframe').contentDocument.querySelector('a')"
+        self.run("eval", f"{link}.href = '/leads-to-hang', 0")
+        reply = self.run("click", self.ref_in_snapshot("framed"), **{"timeout-navigation": 2000})
+        assert reply["success"] is False and "sent no page within 2s" in reply["output"], reply
 
     def test_a_refused_click_leaves_no_listener_on_the_page(self):
         self.run("eval", "window.added = 0, window.addEventListener = () => { window.added++ }, 0")

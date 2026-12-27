@@ -359,15 +359,7 @@ async def test_the_frame_it_acted_in_is_no_other_frame(click, monkeypatch, answe
     """One that shares the page's process, for which Chrome gives no id. Its request says which it is."""
     monkeypatch.setattr(interaction, "OTHER_FRAMES_SECONDS", 0.01, raising=False)
     goes_to, asked = Goes(click.clicks), []
-    page, attach = click.page, click.page.context.new_cdp_session
-    frame = MagicMock(page=page, parent_frame=page.main_frame, wait_for_load_state=AsyncMock())
-
-    async def only_for_the_page(target):
-        if target is not page:
-            raise RuntimeError("no process of its own")
-        return await attach(target)
-
-    page.context.new_cdp_session = only_for_the_page
+    frame = in_an_iframe(click)
 
     def leave():
         click.emit("Page.frameRequestedNavigation", frameId="inner", disposition="currentTab")
@@ -384,6 +376,48 @@ async def test_the_frame_it_acted_in_is_no_other_frame(click, monkeypatch, answe
     else:
         with pytest.raises(TimeoutError):
             await task
+
+
+def in_an_iframe(click):
+    """An iframe of the click's page that shares its process, so that Chrome gives no id for it."""
+    page, attach = click.page, click.page.context.new_cdp_session
+
+    async def only_for_the_page(target):
+        if target is not page:
+            raise RuntimeError("no process of its own")
+        return await attach(target)
+
+    page.context.new_cdp_session = only_for_the_page
+    return MagicMock(page=page, parent_frame=page.main_frame, wait_for_load_state=AsyncMock())
+
+
+async def test_the_frame_it_acted_in_fails_it_when_its_second_page_does_not_answer(click, monkeypatch):
+    monkeypatch.setattr(interaction, "OTHER_FRAMES_SECONDS", 0.01)
+    goes_to, frame = Goes(click.clicks), in_an_iframe(click)
+    leaves = {"frameId": "inner", "disposition": "currentTab"}
+
+    def leave():
+        click.emit("Page.frameRequestedNavigation", **leaves)
+        goes_to.answers(goes_to.asks(frame))
+        goes_to.arrives(frame, "http://a.test/leads")
+        click.emit("Page.frameRequestedNavigation", **leaves)
+        goes_to.asks(frame)
+
+    with pytest.raises(TimeoutError):
+        await click.link.run(frame, AsyncMock(side_effect=leave), 0.05)
+
+
+async def test_a_frame_that_went_with_its_page_fails_nothing_while_the_next_page_loads(click):
+    goes_to, frame = Goes(click.clicks), in_an_iframe(click)
+
+    def leave():
+        click.emit("Page.frameRequestedNavigation", frameId="inner", disposition="currentTab")
+        goes_to.asks(frame)
+        click.goes("currentTab")
+        click.emit("Page.frameStartedLoading", frameId=MAIN)
+        click.emit("Page.frameNavigated", frame={"id": MAIN})
+
+    assert await click.link.run(frame, AsyncMock(side_effect=leave), 0.05) is None
 
 
 async def test_a_page_that_answered_but_still_loads_is_no_error(click):

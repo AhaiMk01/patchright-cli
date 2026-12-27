@@ -446,13 +446,13 @@ class Interaction:
         return {self._page_target, self._root}
 
     def _trip_of_iframe(self, frame) -> Trip | None:
-        """The trip of `frame`, the iframe that this acted in, while Chrome still says that some frame is on its way.
+        """The last trip of `frame`, the iframe that this acted in, while Chrome says that some iframe is on its way.
 
         Its id is not known when it shares its parent's process, so `_frames` cannot tell it from another one.
         """
-        if not self._frames:
+        if not self._frames.keys() - self._own_ids:
             return None
-        return next((trip for trip in self._trips if trip.frame == frame and trip.window is None), None)
+        return next((trip for trip in reversed(self._trips) if trip.frame == frame and trip.window is None), None)
 
     async def _see_windows_arrive(self) -> None:
         """Wait for the windows that already show a page and are on their way to another one.
