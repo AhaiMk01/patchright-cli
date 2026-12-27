@@ -37,7 +37,13 @@ from patchright_cli.capture import drawn
 from patchright_cli.debugger import SessionDebugger
 from patchright_cli.link_click import LinkClick, LinkClicks, detach_soon, target_info
 from patchright_cli.output_files import output_file
-from patchright_cli.protocol import DEFAULT_PICK_WAIT, DEFAULT_PORT, read_daemon_token, token_path
+from patchright_cli.protocol import (
+    DEFAULT_PICK_WAIT,
+    DEFAULT_PORT,
+    SESSION_START_WAIT_SECONDS,
+    read_daemon_token,
+    token_path,
+)
 from patchright_cli.snapshot import EMPTY_SNAPSHOT, ai_snapshot, is_target_closed, probe_ref, save_snapshot
 from patchright_cli.snapshot_text import SnapshotIndex, has_ref, normalize_ref, render_hits
 
@@ -82,9 +88,6 @@ MAX_CLOSED_OPENERS = 100
 PLACING_SECONDS = 2.0
 
 DOWNLOAD_WAIT_SECONDS = 5.0
-# How long a command waits for another one to open the session it needs. With a load of its own after that, it still
-# answers before the CLI stops listening (cli.DEFAULT_SOCKET_TIMEOUT).
-SESSION_START_WAIT_SECONDS = 60
 # How long after a document is complete its `load` event may still be on its way.
 LOAD_EVENT_SECONDS = 0.5
 _REDIRECTS = frozenset({301, 302, 303, 307, 308})
@@ -2315,12 +2318,13 @@ async def _refs_of(session: Session, page, locators: list) -> list[str | None]:
 
 async def _apply_timeouts(page, options: dict) -> None:
     """Apply per-command timeout overrides from CLI options."""
-    if options.get("timeout-action"):
+    # `is not None`: a config file or a client can send the number 0, which means no limit.
+    if options.get("timeout-action") is not None:
         try:
             page.set_default_timeout(float(options["timeout-action"]))
         except Exception:
             pass
-    if options.get("timeout-navigation"):
+    if options.get("timeout-navigation") is not None:
         try:
             page.set_default_navigation_timeout(float(options["timeout-navigation"]))
         except Exception:

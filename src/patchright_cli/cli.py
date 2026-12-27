@@ -22,6 +22,7 @@ from patchright_cli.protocol import (
     DEFAULT_PICK_WAIT,
     DEFAULT_PORT,
     PROTOCOL_VERSION,
+    SESSION_START_WAIT_SECONDS,
     read_daemon_token,
     token_path,
 )
@@ -475,6 +476,10 @@ def _warn_outdated_version() -> None:
 
 DEFAULT_SOCKET_TIMEOUT = 120
 ANNOTATE_SOCKET_MARGIN = 30
+# For what a command does besides waiting out the limits it names: launching Chrome, the snapshot, downloads.
+SOCKET_MARGIN = 30
+# These never wait on a page, so no timeout in the request (or a config file) may hide a wedged daemon from them.
+_UNTIMED_COMMANDS = frozenset({"list", "close", "close-all", "detach", "delete-data", "profile-list", "profile-delete"})
 
 
 # `kill-all` is the way out of a wedged daemon, so it gives up asking quickly
@@ -486,13 +491,25 @@ KILL_ALL_GRACE = 120
 KILL_ALL_PROBE_TIMEOUT = 5
 
 
-def _socket_timeout(command: str, options: dict) -> float:
-    """How long to wait on the daemon for this command.
+def _milliseconds(raw) -> float | None:
+    """A duration the request names, or None for none (or one the daemon will refuse)."""
+    if isinstance(raw, bool):
+        return None
+    try:
+        value = float(raw)
+    except (TypeError, ValueError):
+        return None
+    return value if math.isfinite(value) and value >= 0 else None
+
+
+def _socket_timeout(command: str, options: dict, args: list | tuple = ()) -> float | None:
+    """How long to wait on the daemon for this command; None for no limit.
 
     `show --annotate` and `pick-locator` block on a person, so the default
     would hang up while they are still drawing or looking for the element.
-    Everything else keeps the generous-but-finite default, which is what
-    catches a wedged daemon.
+    A request that names longer limits of its own gets those on top of the
+    wait for its session. Everything else keeps the generous-but-finite
+    default, which is what catches a wedged daemon.
     """
     if command == "kill-all":
         return KILL_ALL_SOCKET_TIMEOUT
@@ -500,8 +517,19 @@ def _socket_timeout(command: str, options: dict) -> float:
         default_wait = DEFAULT_PICK_WAIT
     elif command == "show" and options.get("annotate"):
         default_wait = 300
-    else:
+    elif command in _UNTIMED_COMMANDS:
         return DEFAULT_SOCKET_TIMEOUT
+    else:
+        flags = ["timeout-action", "timeout-navigation"]
+        if command == "attach":
+            flags.append("cdp-timeout")
+        limits = [_milliseconds(options.get(flag)) for flag in flags]
+        if 0 in limits:
+            return None
+        if command == "wait" and args:
+            limits.append(_milliseconds(args[0]))  # `wait 0` waits for nothing, so it is no limit of the above kind
+        longest = SESSION_START_WAIT_SECONDS + sum(ms or 0 for ms in limits) / 1000 + SOCKET_MARGIN
+        return max(DEFAULT_SOCKET_TIMEOUT, longest)
     try:
         wait = float(options.get("wait", default_wait))
     except (TypeError, ValueError):
@@ -511,9 +539,8 @@ def _socket_timeout(command: str, options: dict) -> float:
     return max(DEFAULT_SOCKET_TIMEOUT, wait + ANNOTATE_SOCKET_MARGIN)
 
 
-# A blocking recv() is not interrupted by Ctrl-C on Windows, so a command that
-# waits on a person reads the reply in slices this long and the interrupt lands
-# between them.
+# A blocking recv() is not interrupted by Ctrl-C on Windows, so the reply is read
+# in slices this long and the interrupt lands between them.
 INTERRUPT_POLL = 0.25
 
 
@@ -523,12 +550,10 @@ def _send_command(
     options: dict,
     port: int = DEFAULT_PORT,
     timeout: float | None = None,
-    interruptible: bool = False,
 ) -> dict:
     """Connect to daemon, send command, receive response.
 
-    `interruptible` keeps the wait responsive to Ctrl-C for commands that can
-    block for minutes; the overall timeout is the same either way.
+    `timeout` overrides how long this command is waited for.
     """
     msg = {
         "command": command,
@@ -544,16 +569,16 @@ def _send_command(
     data = json.dumps(msg).encode("utf-8")
 
     sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-    wait = timeout if timeout is not None else _socket_timeout(command, options)
-    sock.settimeout(wait)
+    wait = timeout if timeout is not None else _socket_timeout(command, options, args)
+    if wait is None:
+        wait = math.inf
+    sock.settimeout(min(wait, DEFAULT_SOCKET_TIMEOUT))
     try:
         sock.connect(("127.0.0.1", port))
         sock.sendall(struct.pack("!I", len(data)) + data)
 
-        deadline = None
-        if interruptible:
-            sock.settimeout(INTERRUPT_POLL)
-            deadline = time.monotonic() + wait
+        sock.settimeout(INTERRUPT_POLL)
+        deadline = time.monotonic() + wait
         # Read length-prefixed response
         header = _recv_exact(sock, 4, deadline)
         length = struct.unpack("!I", header)[0]
@@ -686,7 +711,7 @@ def _send_pick_locator(args: list, options: dict, port: int) -> dict:
     ran out, so a separate `pick-locator --cancel` ends it.
     """
     try:
-        return _send_command("pick-locator", args, options, port, interruptible=True)
+        return _send_command("pick-locator", args, options, port)
     except KeyboardInterrupt:
         try:
             _send_command("pick-locator", [], {**options, "cancel": True}, port, timeout=10)
@@ -1721,8 +1746,8 @@ def _print_help():
     echo("  --help              Show this help; `<command> --help` shows one command")
     echo("\nThese go after the command, not before:")
     echo("  --timeout=<seconds>   Daemon idle timeout before it exits (default: 1800)")
-    echo("  --timeout-action=ms   Default action timeout")
-    echo("  --timeout-navigation=ms Default navigation timeout")
+    echo("  --timeout-action=ms   Default action timeout (0: no limit)")
+    echo("  --timeout-navigation=ms Default navigation timeout (0: no limit)")
     echo("  --web-only            Keep this request's navigations on the web\n")
     echo("Commands:")
     for cat_name, cmds in COMMAND_CATEGORIES:

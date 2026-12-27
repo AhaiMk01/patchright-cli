@@ -67,6 +67,11 @@ file. A missing file can indicate that the daemon has not started or has stopped
 `options.session` and `options.tab` select a session and named tab; both default
 to `default`. Command-specific arguments and options follow CLI help.
 
+`timeout-action` and `timeout-navigation` are in milliseconds, and `0` means no
+limit. A reply can take that long plus up to 60 seconds, which `open` and
+`attach` may spend waiting for another command to open their session, so set the
+client's own read timeout above that.
+
 A file the daemon names itself, such as `page-<milliseconds>.yml`, is never
 given to a second writer, also by another daemon using the same directory. The
 number is the time of writing, moved forward where that name is taken.

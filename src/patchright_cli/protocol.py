@@ -10,6 +10,8 @@ from pathlib import Path
 PROTOCOL_VERSION = 1
 DEFAULT_PORT = 9321
 DEFAULT_PICK_WAIT = 60.0
+# How long the daemon lets `open` or `attach` wait for another command to open its session.
+SESSION_START_WAIT_SECONDS = 60
 
 _DAEMON_DIR = Path.home() / ".patchright-cli"
 

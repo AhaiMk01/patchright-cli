@@ -25,6 +25,7 @@ from mcp.types import ImageContent
 from pydantic import Field
 
 from patchright_cli import values
+from patchright_cli.cli import _socket_timeout
 
 CLI = (sys.executable, "-m", "patchright_cli")
 DAEMON_PORT = int(os.environ.get("PATCHRIGHT_CLI_MCP_DAEMON_PORT", "9321"))
@@ -1045,7 +1046,7 @@ async def _run_patchright(
     args: list[str],
     *,
     session: str | None = "default",
-    timeout: float = 180,
+    timeout: float | None = 180,
 ) -> str:
     if session is not None:
         _validate_session(session)
@@ -1588,13 +1589,26 @@ def _build_args(name: str, p: dict[str, Any]) -> list[str]:
     raise RuntimeError(f"No argument builder implemented for {name}")
 
 
+def _cli_wait(name: str, params: dict[str, Any]) -> float | None:
+    """How long the CLI waits for a tool whose caller can ask for a long one; None for no limit."""
+    if name == "patchright_wait":
+        return _socket_timeout("wait", {}, [params["milliseconds"]])
+    if name == "patchright_attach":
+        return _socket_timeout("attach", {"cdp-timeout": params["cdp_timeout"]})
+    if name == "patchright_pick_locator":
+        return _socket_timeout("pick-locator", {"wait": params["wait"], "cancel": params["cancel"]})
+    if name == "patchright_show":
+        return _socket_timeout("show", {"annotate": params["annotate"]})
+    return 0
+
+
 async def _run_registered_tool(name: str, params: dict[str, Any]) -> str:
     session = params.get("session")
     args = _build_args(name, params)
     timeout = 300 if name in LONG_TIMEOUT_TOOLS else 180
-    if name == "patchright_pick_locator" and not params.get("cancel"):
-        # The CLI waits up to --wait plus its own margin; outlast it.
-        timeout = max(timeout, params.get("wait", 60) + 60)
+    wait = _cli_wait(name, params)
+    # The CLI knows how long the request can take; outlast it.
+    timeout = None if wait is None else max(timeout, wait + 60)
     return await _run_patchright(args, session=session, timeout=timeout)
 
 

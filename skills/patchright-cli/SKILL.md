@@ -113,8 +113,9 @@ These go *after* the command instead:
 --timeout=1800          # Daemon idle timeout in seconds before it exits and
                         # takes the browser (and its login) with it. Default 1800.
                         # Also settable up front via $PATCHRIGHT_CLI_IDLE_TIMEOUT.
---timeout-action=10000  # Default action timeout (ms)
---timeout-navigation=30000 # Default navigation timeout (ms); on `open` and `tab-new` too
+--timeout-action=10000  # Default action timeout (ms); 0 means no limit
+--timeout-navigation=30000 # Default navigation timeout (ms); on `open` and `tab-new` too; 0 means no limit.
+                        # The CLI waits for the reply longer than these allow.
 ```
 
 ---
