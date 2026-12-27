@@ -328,6 +328,7 @@ class LinkClick:
             self._tabs_requested -= 1
         else:
             return
+        self._on_target_changed(event)
         self._clicks.tabs[target["targetId"]] = self
         self._clicks.opened_from[target["targetId"]] = self.page
         self._tabs_opening.add(target["targetId"])
@@ -370,6 +371,7 @@ class PlainClick(LinkClick):
         super().__init__(page, clicks, named=None)
         self._listening: list = []
         self._failed = None  # the page's navigation that failed, until another page than the error page arrives
+        self._failed_at = 0.0
         self._on_error_page = False
 
     async def run(self, frame, click, timeout: float | None):
@@ -385,7 +387,7 @@ class PlainClick(LinkClick):
 
     async def _check_error_page(self) -> None:
         with contextlib.suppress(TimeoutError):
-            async with asyncio.timeout(ERROR_PAGE_SECONDS):
+            async with asyncio.timeout_at(self._failed_at + ERROR_PAGE_SECONDS):
                 await self._until(lambda: self._failed is None or self._on_error_page)
         if self._on_error_page:
             raise RuntimeError(f"{self._failed.failure} at {self._failed.url}")
@@ -406,17 +408,13 @@ class PlainClick(LinkClick):
         self._settled = True
 
     def _on_failed(self, request) -> None:
-        # ERR_ABORTED: another navigation took its place, or it turned into a file. The page stays then, and so does
-        # an error page whose address Chrome tries again by itself.
-        if (
-            self._started
-            and request.is_navigation_request()
-            and request.failure != "net::ERR_ABORTED"
-            and not self.page.url.startswith("chrome-error:")
-        ):
+        # ERR_ABORTED: another navigation took its place, or it turned into a file. The page stays then.
+        # Chrome also tries an error page's address again by itself. No page arrives when that fails.
+        if self._started and request.is_navigation_request() and request.failure != "net::ERR_ABORTED":
             with contextlib.suppress(Exception):  # a request may not know its frame yet
                 if request.frame == self.page.main_frame:
                     self._failed = request
+                    self._failed_at = asyncio.get_running_loop().time()
 
     def _on_moved(self, frame) -> None:
         if frame == self.page.main_frame and self._failed is not None:
