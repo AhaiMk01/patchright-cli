@@ -1,11 +1,12 @@
 """Unit tests for `attach --context=new|host` (Isolated vs Host Context)."""
 
 import asyncio
+import sys
 from unittest.mock import AsyncMock, MagicMock
 
 import pytest
 
-from patchright_cli import daemon
+from patchright_cli import cli, daemon
 from patchright_cli.daemon import DaemonState, handle_command
 
 
@@ -170,6 +171,36 @@ async def test_attach_command_passes_context_option_through(no_page_info):
 
     assert response["success"] is True
     assert state.sessions["s"].context is host
+
+
+async def test_attach_no_snapshot_takes_and_writes_none(monkeypatch, tmp_path):
+    snapshot = AsyncMock()
+    monkeypatch.setattr(daemon, "_ai_snapshot", snapshot)
+    page = _fake_page()
+    page.title = AsyncMock(return_value="Host page")
+    state, _ = _state_with_browser([_fake_context([page])])
+    options = {"session": "s", "cdp": "http://cdp", "context": "host", "no-snapshot": True}
+
+    response = await handle_command(state, {"command": "attach", "options": options, "cwd": str(tmp_path)})
+
+    assert response["success"] is True, response
+    assert "- Page Title: Host page" in response["output"]
+    assert "### Snapshot" not in response["output"]
+    snapshot.assert_not_awaited()
+    assert list(tmp_path.iterdir()) == []
+
+
+def test_attach_accepts_no_snapshot_on_the_command_line(monkeypatch):
+    sent = []
+    monkeypatch.setattr(cli, "_send_command", lambda *a: sent.append(a) or {"success": True, "output": ""})
+    monkeypatch.setattr(cli, "ensure_daemon_running", lambda *a: False)
+    monkeypatch.setattr(cli, "_warn_stale_skills", lambda: None)
+    monkeypatch.setattr(cli, "_load_config", lambda _: {})
+    monkeypatch.setattr(sys, "argv", ["patchright-cli", "attach", "--cdp=http://cdp", "--no-snapshot"])
+
+    cli.main()
+
+    assert sent[0][2]["no-snapshot"] is True
 
 
 # -- one Session per Host Context ----------------------------------------------

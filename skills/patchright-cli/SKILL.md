@@ -113,8 +113,9 @@ These go *after* the command instead:
 --timeout=1800          # Daemon idle timeout in seconds before it exits and
                         # takes the browser (and its login) with it. Default 1800.
                         # Also settable up front via $PATCHRIGHT_CLI_IDLE_TIMEOUT.
---timeout-action=10000  # Default action timeout (ms)
---timeout-navigation=30000 # Default navigation timeout (ms); on `open` and `tab-new` too
+--timeout-action=10000  # Default action timeout (ms); 0 means no limit
+--timeout-navigation=30000 # Default navigation timeout (ms); on `open` and `tab-new` too; 0 means no limit.
+                        # The CLI then waits past its usual 120 s while the daemon still answers.
 ```
 
 ---
@@ -133,6 +134,7 @@ open --background             # Headed, but the window and its new tabs do not t
                               # (also opens tabs in the background on an attached session); ignored with a note on launched headless sessions
 attach --cdp=<url>            # Attach to existing Chrome via CDP (fresh, isolated context)
 attach --cdp=<url> --context=host  # Use the Host Context: the browser's own logins, cookies, storage
+attach --cdp=<url> --no-snapshot   # As on `open`: no snapshot file
 close                         # Close the whole session: every tab, and the browser; refused on --context=host -- use detach
 --tab <name> close            # Close only that named tab; the session stays while other tabs are in use,
                               # and closes with it (the reply says so) when it was the last tab in use
@@ -150,6 +152,9 @@ title                         # Print page title
 ```
 
 ### Snapshots
+
+Files the CLI names itself (`page-<ms>.yml`, `page-<ms>.png`, `trace-<ms>.zip`, ... in `.patchright-cli/`) get a
+path of their own, also when several daemons share a directory. A name you pass is used as it is.
 
 ```bash
 snapshot                      # Full page snapshot
@@ -468,7 +473,7 @@ arguments shows whether the daemon is up and which sessions are open.
 ```bash
 # Core
 open [url] [--block-networks] [--headed] [--background] [--no-snapshot] [--webmcp]  # Open browser, or use the open one, and load the URL (starts daemon if needed)
-attach --cdp=<url> [--cdp-headers] [--cdp-timeout] [--block-networks]  # Attach to running Chrome via CDP
+attach --cdp=<url> [--cdp-headers] [--cdp-timeout] [--block-networks] [--no-snapshot]  # Attach to running Chrome via CDP
 goto <url>                              # Navigate to URL
 click <ref> [button] [--modifiers] [--scroll]  # Click element
 dblclick <ref> [button] [--modifiers]   # Double-click element
@@ -630,7 +635,7 @@ profile-delete <name>                   # Delete a named profile
 show [--annotate] [--wait] [--no-open]  # Open session dashboard
 
 # Codegen
-codegen [file]                          # Start recording interactions
+codegen                                 # Start recording interactions
 codegen-stop [file]                     # Stop recording and save script
 
 # Setup

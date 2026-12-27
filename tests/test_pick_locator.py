@@ -193,22 +193,12 @@ def test_recv_exact_retries_short_timeouts_until_the_deadline(monkeypatch):
         cli._recv_exact(SlowSocket(), 4)
 
 
-def test_pick_is_sent_interruptibly(monkeypatch):
-    calls = []
-    monkeypatch.setattr(cli, "ensure_daemon_running", lambda *a: None)
-    monkeypatch.setattr(cli, "_send_command", lambda *a, **k: calls.append((a, k)) or {"success": True})
-    cli._ensure_and_send("pick-locator", [], {"session": "s"}, 9333, False)
-    cli._ensure_and_send("pick-locator", [], {"session": "s", "cancel": True}, 9333, False)
-    assert calls[0][1] == {"interruptible": True}
-    assert calls[1][1] == {}
-
-
 def test_ctrl_c_cancels_the_pick(monkeypatch, capsys):
     sent = []
 
-    def fake_send(command, args, options, port, timeout=None, interruptible=False):
+    def fake_send(command, args, options, port, timeout=None):
         sent.append(dict(options))
-        if interruptible:
+        if not options.get("cancel"):
             raise KeyboardInterrupt
         return {"success": True}
 
@@ -227,7 +217,7 @@ def test_unknown_flag_exits_2(monkeypatch, capsys):
     assert exc.value.code == 2
 
 
-def test_send_command_reads_in_slices_when_interruptible(monkeypatch):
+def test_send_command_reads_in_slices(monkeypatch):
     timeouts = []
     reply = json.dumps({"success": True, "output": "x"}).encode()
     chunks = [TimeoutError(), len(reply).to_bytes(4, "big"), reply]
@@ -256,7 +246,7 @@ def test_send_command_reads_in_slices_when_interruptible(monkeypatch):
 
     monkeypatch.setattr(cli.socket, "socket", FakeSocket)
     monkeypatch.setattr(cli, "read_daemon_token", lambda port: None)
-    assert cli._send_command("pick-locator", [], {}, 9333, interruptible=True)["output"] == "x"
+    assert cli._send_command("pick-locator", [], {}, 9333)["output"] == "x"
     assert timeouts == [cli.DEFAULT_SOCKET_TIMEOUT, cli.INTERRUPT_POLL]
 
 

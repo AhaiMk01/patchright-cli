@@ -19,9 +19,11 @@ from pathlib import Path
 
 from patchright_cli import __version__, protocol, values
 from patchright_cli.protocol import (
+    DEFAULT_CDP_TIMEOUT,
     DEFAULT_PICK_WAIT,
     DEFAULT_PORT,
     PROTOCOL_VERSION,
+    SESSION_START_WAIT_SECONDS,
     read_daemon_token,
     token_path,
 )
@@ -465,7 +467,8 @@ def _warn_outdated_version() -> None:
         except OSError:
             pass
 
-    if _version_tuple(latest) > _version_tuple(__version__):
+    # None until a request has succeeded.
+    if latest and _version_tuple(latest) > _version_tuple(__version__):
         echo(
             f"note: patchright-cli {latest} is available (you have {__version__}). "
             f"Upgrade with `pip install -U patchright-cli`.",
@@ -475,6 +478,13 @@ def _warn_outdated_version() -> None:
 
 DEFAULT_SOCKET_TIMEOUT = 120
 ANNOTATE_SOCKET_MARGIN = 30
+# What `wait <ms>` does besides sleeping.
+SOCKET_MARGIN = 30
+# A command can spend a timeout more than once: on the element, on the page that leads to, on the snapshot.
+TIMEOUT_SPENDS = 5
+# Past DEFAULT_SOCKET_TIMEOUT a reply is awaited only while the daemon answers `list`, asked this often.
+PROBE_INTERVAL = 30
+PROBE_TIMEOUT = 5
 
 
 # `kill-all` is the way out of a wedged daemon, so it gives up asking quickly
@@ -483,37 +493,45 @@ KILL_ALL_SOCKET_TIMEOUT = 20
 # After that, a daemon that still answers `list` within the probe timeout is
 # given up to the old 120s to finish shutting down before it is killed.
 KILL_ALL_GRACE = 120
-KILL_ALL_PROBE_TIMEOUT = 5
 
 
-def _socket_timeout(command: str, options: dict) -> float:
-    """How long to wait on the daemon for this command.
+def _duration(raw) -> float | None:
+    """A duration the request names, or None for none (or one the daemon will refuse)."""
+    if isinstance(raw, bool):
+        return None
+    try:
+        value = float(raw)
+    except (TypeError, ValueError):
+        return None
+    return value if math.isfinite(value) and value >= 0 else None
 
-    `show --annotate` and `pick-locator` block on a person, so the default
-    would hang up while they are still drawing or looking for the element.
-    Everything else keeps the generous-but-finite default, which is what
-    catches a wedged daemon.
+
+def _socket_timeout(command: str, options: dict, args: list | tuple = ()) -> float | None:
+    """The longest to wait on the daemon for this command; None for no limit.
+
+    `show --annotate` and `pick-locator` block on a person, and `wait <ms>` sleeps, so each gets the time it
+    asks for. A request that names timeouts gets those on top. `_send_command` gives up sooner on a daemon
+    that stops answering.
     """
     if command == "kill-all":
         return KILL_ALL_SOCKET_TIMEOUT
-    if command == "pick-locator" and not options.get("cancel"):
-        default_wait = DEFAULT_PICK_WAIT
-    elif command == "show" and options.get("annotate"):
-        default_wait = 300
-    else:
-        return DEFAULT_SOCKET_TIMEOUT
-    try:
-        wait = float(options.get("wait", default_wait))
-    except (TypeError, ValueError):
-        return DEFAULT_SOCKET_TIMEOUT
-    if not math.isfinite(wait):
-        return DEFAULT_SOCKET_TIMEOUT  # the daemon rejects it straight away
-    return max(DEFAULT_SOCKET_TIMEOUT, wait + ANNOTATE_SOCKET_MARGIN)
+    named = [_duration(options.get(flag)) for flag in ("timeout-action", "timeout-navigation")]
+    if command == "attach":
+        named.append(_duration(options.get("cdp-timeout", DEFAULT_CDP_TIMEOUT)))
+    if 0 in named:
+        return None
+    longest = DEFAULT_SOCKET_TIMEOUT
+    if (command == "pick-locator" and not options.get("cancel")) or (command == "show" and options.get("annotate")):
+        seconds = _duration(options.get("wait", DEFAULT_PICK_WAIT if command == "pick-locator" else 300))
+        longest = max(longest, (seconds or 0) + ANNOTATE_SOCKET_MARGIN)
+    elif command == "wait" and args:
+        sleep = (_duration(args[0]) or 0) / 1000
+        longest = max(longest, SESSION_START_WAIT_SECONDS + sleep + SOCKET_MARGIN)
+    return longest + TIMEOUT_SPENDS * sum(ms or 0 for ms in named) / 1000
 
 
-# A blocking recv() is not interrupted by Ctrl-C on Windows, so a command that
-# waits on a person reads the reply in slices this long and the interrupt lands
-# between them.
+# A blocking recv() is not interrupted by Ctrl-C on Windows, so the reply is read
+# in slices this long and the interrupt lands between them.
 INTERRUPT_POLL = 0.25
 
 
@@ -523,12 +541,10 @@ def _send_command(
     options: dict,
     port: int = DEFAULT_PORT,
     timeout: float | None = None,
-    interruptible: bool = False,
 ) -> dict:
     """Connect to daemon, send command, receive response.
 
-    `interruptible` keeps the wait responsive to Ctrl-C for commands that can
-    block for minutes; the overall timeout is the same either way.
+    `timeout` overrides how long this command is waited for.
     """
     msg = {
         "command": command,
@@ -544,23 +560,53 @@ def _send_command(
     data = json.dumps(msg).encode("utf-8")
 
     sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-    wait = timeout if timeout is not None else _socket_timeout(command, options)
-    sock.settimeout(wait)
+    wait = timeout if timeout is not None else _socket_timeout(command, options, args)
+    if wait is None:
+        wait = math.inf
+    sock.settimeout(min(wait, DEFAULT_SOCKET_TIMEOUT))
     try:
         sock.connect(("127.0.0.1", port))
         sock.sendall(struct.pack("!I", len(data)) + data)
 
-        deadline = None
-        if interruptible:
-            sock.settimeout(INTERRUPT_POLL)
-            deadline = time.monotonic() + wait
+        sock.settimeout(INTERRUPT_POLL)
+        deadline = time.monotonic() + wait
+        # A `timeout` the caller gives is all there is to wait, so the probe never probes in turn.
+        check = None if timeout is not None else _wedge_check(port)
         # Read length-prefixed response
-        header = _recv_exact(sock, 4, deadline)
+        header = _recv_exact(sock, 4, deadline, check)
         length = struct.unpack("!I", header)[0]
-        resp_data = _recv_exact(sock, length, deadline)
+        resp_data = _recv_exact(sock, length, deadline, check)
         return json.loads(resp_data.decode("utf-8"))
     finally:
         sock.close()
+
+
+def _daemon_answers(port: int) -> bool:
+    """False when the daemon takes a connection and leaves `list` unanswered: it is wedged, not busy.
+
+    A closed port is no such sign: the daemon is in its final cleanup, or gone.
+    """
+    try:
+        _send_command("list", [], {"session": "default"}, port, timeout=PROBE_TIMEOUT)
+    except ConnectionRefusedError:
+        pass
+    except (ConnectionError, OSError):
+        return False
+    return True
+
+
+def _wedge_check(port: int):
+    """What to run while a reply is awaited: past DEFAULT_SOCKET_TIMEOUT, TimeoutError once the daemon is wedged."""
+    ask_at = time.monotonic() + DEFAULT_SOCKET_TIMEOUT
+
+    def check() -> None:
+        nonlocal ask_at
+        if time.monotonic() >= ask_at:
+            if not _daemon_answers(port):
+                raise TimeoutError("timed out")
+            ask_at = time.monotonic() + PROBE_INTERVAL
+
+    return check
 
 
 def _port_listening(port: int) -> bool:
@@ -609,11 +655,7 @@ def _await_daemon_exit(port: int, deadline: float) -> bool:
     while time.monotonic() < deadline:
         if daemon_pid.live_daemon_pid(protocol.daemon_dir(), port) is None and not _port_listening(port):
             return True
-        try:
-            _send_command("list", [], {"session": "default"}, port, timeout=KILL_ALL_PROBE_TIMEOUT)
-        except ConnectionRefusedError:
-            pass
-        except (ConnectionError, OSError):
+        if not _daemon_answers(port):
             return False
         time.sleep(0.5)
     return False
@@ -686,7 +728,7 @@ def _send_pick_locator(args: list, options: dict, port: int) -> dict:
     ran out, so a separate `pick-locator --cancel` ends it.
     """
     try:
-        return _send_command("pick-locator", args, options, port, interruptible=True)
+        return _send_command("pick-locator", args, options, port)
     except KeyboardInterrupt:
         try:
             _send_command("pick-locator", [], {**options, "cancel": True}, port, timeout=10)
@@ -696,11 +738,11 @@ def _send_pick_locator(args: list, options: dict, port: int) -> dict:
         sys.exit(130)
 
 
-def _recv_exact(sock: socket.socket, n: int, deadline: float | None = None) -> bytes:
+def _recv_exact(sock: socket.socket, n: int, deadline: float | None = None, check=None) -> bytes:
     """Receive exactly n bytes from socket.
 
     With a `deadline` the socket has a short timeout of its own: each one that
-    expires is retried until the deadline passes.
+    expires is retried until the deadline passes, after `check()` if there is one.
     """
     buf = bytearray()
     while len(buf) < n:
@@ -709,6 +751,8 @@ def _recv_exact(sock: socket.socket, n: int, deadline: float | None = None) -> b
         except TimeoutError:
             if deadline is None or time.monotonic() >= deadline:
                 raise
+            if check:
+                check()
             continue
         if not chunk:
             raise ConnectionError("Connection closed by daemon")
@@ -751,6 +795,7 @@ COMMAND_SPECS: dict[str, dict] = {
             "cdp-headers": "Extra headers for the CDP connection (default: none)",
             "cdp-timeout": "CDP connect timeout in ms (default: 30000)",
             "block-networks": "Refuse navigation to link-local|private addresses (default: allow all)",
+            "no-snapshot": "Do not take a snapshot or write its file (default: off)",
         },
         "examples": ["attach --cdp=http://localhost:9222", "attach --cdp=http://localhost:9222 --context=host"],
     },
@@ -1392,9 +1437,10 @@ COMMAND_SPECS: dict[str, dict] = {
     },
     # Codegen
     "codegen": {
-        "usage": "codegen [file]",
+        "usage": "codegen",
         "summary": "Start recording interactions",
-        "examples": ["codegen", "codegen flow.sh"],
+        "examples": ["codegen"],
+        "extra_args_hint": "help: name the file when you stop: `codegen-stop <file>`",
     },
     "codegen-stop": {
         "usage": "codegen-stop [file]",
@@ -1721,8 +1767,8 @@ def _print_help():
     echo("  --help              Show this help; `<command> --help` shows one command")
     echo("\nThese go after the command, not before:")
     echo("  --timeout=<seconds>   Daemon idle timeout before it exits (default: 1800)")
-    echo("  --timeout-action=ms   Default action timeout")
-    echo("  --timeout-navigation=ms Default navigation timeout")
+    echo("  --timeout-action=ms   Default action timeout (0: no limit)")
+    echo("  --timeout-navigation=ms Default navigation timeout (0: no limit)")
     echo("  --web-only            Keep this request's navigations on the web\n")
     echo("Commands:")
     for cat_name, cmds in COMMAND_CATEGORIES:

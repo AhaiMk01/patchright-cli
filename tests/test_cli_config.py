@@ -434,6 +434,8 @@ def test_warn_outdated_survives_a_network_failure(tmp_path, monkeypatch, capsys)
     monkeypatch.setattr(cli, "_fetch_latest_version", _fail)
 
     cli._warn_outdated_version()
+    # The next `open` finds the attempt recorded, without a version.
+    cli._warn_outdated_version()
     assert capsys.readouterr().err == ""
 
 

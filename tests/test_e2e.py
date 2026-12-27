@@ -27,12 +27,12 @@ DETECT_FIXTURE_URL = (Path(__file__).parent / "detect_fixture.html").resolve().a
 TEST_PORT = int(os.environ.get("PATCHRIGHT_CLI_E2E_PORT", "19321"))
 
 
-def _send_tcp(port: int, cmd: str, args=None, options=None) -> dict:
+def _send_tcp(port: int, cmd: str, args=None, options=None, cwd=None) -> dict:
     if cmd in ("open", "attach"):
         # The daemon is started --headless, so this only restates its default;
         # kept so a regression can't open a focus-stealing headed window.
         options = {"headless": True, **(options or {})}
-    msg = {"command": cmd, "args": args or [], "options": options or {}, "token": read_daemon_token(port)}
+    msg = {"command": cmd, "args": args or [], "options": options or {}, "cwd": cwd, "token": read_daemon_token(port)}
     data = json.dumps(msg).encode("utf-8")
     sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
     sock.settimeout(30)
@@ -811,6 +811,51 @@ class TestAttachedChrome:
                     assert (tmp_path / name).read_bytes().startswith(b"\x89PNG")
         finally:
             run("close")
+
+    def test_attach_no_snapshot_writes_no_file(self, daemon, running_chrome, tmp_path):
+        options = {"session": "attached-quiet-e2e", "cdp": running_chrome, "no-snapshot": True}
+        attached = _send_tcp(daemon, "attach", options=options, cwd=str(tmp_path))
+        try:
+            assert attached["success"] is True, attached
+            assert "### Page" in attached["output"] and "### Snapshot" not in attached["output"]
+            assert not (tmp_path / ".patchright-cli").exists()
+        finally:
+            _cmd(daemon, "close", options={"session": "attached-quiet-e2e"})
+
+
+@pytest.mark.e2e
+class TestGeneratedFiles:
+    """Playwright writes into a name the daemon has already claimed (output_files.py)."""
+
+    def test_captures_fill_files_of_their_own_and_a_failed_one_leaves_none(self, daemon, tmp_path):
+        options = {"session": f"files-e2e-{TEST_PORT}"}
+
+        def run(action, args=None, **extra):
+            return _send_tcp(daemon, action, args, {**options, **extra}, cwd=str(tmp_path))
+
+        def files(pattern):
+            return sorted((tmp_path / ".patchright-cli").glob(pattern))
+
+        opened = run("open", ["data:text/html,<button>Go</button>"])
+        assert opened["success"] is True, opened
+        try:
+            run("tracing-start")
+            for command in ("screenshot", "screenshot", "pdf", "tracing-stop"):
+                reply = run(command)
+                assert reply["success"] is True, reply
+            shots, (pdf,), (trace,) = files("page-*.png"), files("page-*.pdf"), files("trace-*.zip")
+            assert len(shots) == 2
+            assert all(shot.read_bytes().startswith(b"\x89PNG") for shot in shots)
+            assert pdf.read_bytes().startswith(b"%PDF")
+            assert trace.read_bytes().startswith(b"PK")
+
+            ref = _find_ref(Path(run("snapshot")["snapshot_path"]).read_text(encoding="utf-8"), "button")
+            run("eval", ["document.querySelector('button').style.visibility = 'hidden'"])
+            failed = run("screenshot", [ref], **{"timeout-action": "1000"})
+            assert failed["success"] is False, failed
+            assert files("element-*") == []
+        finally:
+            run("delete-data")
 
 
 @pytest.mark.e2e
