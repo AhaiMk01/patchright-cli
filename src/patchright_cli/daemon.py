@@ -995,9 +995,11 @@ class Session:
             if not opening.done():
                 # Its own error usually follows at once.
                 await asyncio.wait({opening}, timeout=1)
-            if not opening.done():
+            page = opening.result() if opening.done() else None
+            # A page that arrives after the context has closed is no use to anyone.
+            if page is None or self._context_closed.is_set():
                 raise TargetClosedError("Target page, context or browser has been closed")
-            return opening.result()
+            return page
         finally:
             closed.cancel()
             opening.cancel()

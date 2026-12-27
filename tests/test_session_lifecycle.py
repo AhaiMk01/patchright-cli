@@ -439,3 +439,22 @@ async def test_an_open_sent_during_a_close_keeps_its_profile(launching):
 
     assert (await close)["success"] is True and (await again)["success"] is True
     assert list(state.profile_owners.values()) == ["default"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("late", [0, 0.05])
+@pytest.mark.parametrize("command, options", [("open", {"tab": "b"}), ("tab-new", {})])
+async def test_a_page_that_arrives_after_the_browser_closed_is_no_success(launching, command, options, late):
+    state, launched = launching
+    await _run(state, "open", tab="a")
+
+    async def new_page():
+        launched[0].fire("close")
+        await asyncio.sleep(late)
+        return _Page()
+
+    launched[0].new_page.side_effect = new_page
+
+    reply = await _run(state, command, **options)
+
+    assert reply["success"] is False and reply["code"] == "target_closed", reply
