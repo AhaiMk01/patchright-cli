@@ -147,6 +147,24 @@ fewer items than exist, `total` holds the full count.
 | `profile-list` | `[{"name", "size", "session"}]`, where `size` is bytes and `session` is the holding session or `null` |
 | `find` | `[{"ref", "role", "name"}]`, plus `total` when `--limit` cut the hits |
 
+### Downloads
+
+A reply whose `output` has a `### Downloads` section also has `downloads`, a
+list next to `output` (not inside `data`) with one entry per line of that
+section. Other replies have no `downloads`. A download is listed in replies to
+commands that print the page, and to `snapshot` and `wait`.
+
+| `state` | Other fields | Meaning |
+| --- | --- | --- |
+| `saved` | `path`, `suggested_filename` | The file is at `path`. |
+| `downloading` | `suggested_filename` | Not finished. A later reply lists it again; send `wait` until it is `saved` or `failed`. |
+| `failed` | `suggested_filename`, `error` | No file. |
+
+More states can be added later. `suggested_filename` is the name the site gives
+the file; `path` can differ, since a download never replaces a file.
+
+### Other fields by command
+
 `console` opts the session into CDP Runtime capture on existing and future pages.
 Earlier messages are unavailable; the first response explains this and the CDP
 detection risk. Capture lasts until the session closes; `--clear` only clears the

@@ -1,5 +1,6 @@
 import asyncio
 import itertools
+import json
 from pathlib import Path
 from unittest.mock import AsyncMock, MagicMock
 
@@ -7,6 +8,7 @@ import pytest
 
 from patchright_cli import daemon
 from patchright_cli.daemon import DaemonState, Session, handle_command
+from tests.test_cli_axi import _run_reply
 
 
 class _Page:
@@ -69,7 +71,9 @@ async def test_goto_a_download_saves_the_file_and_stays_on_the_page(tmp_path):
 
     assert reply["success"] is True
     assert _saved(tmp_path) == {"report.csv": b"a,b\n"}
-    assert str(tmp_path / ".patchright-cli" / "report.csv") in reply["output"]
+    path = str(tmp_path / ".patchright-cli" / "report.csv")
+    assert f"### Downloads\n- Saved to {path}" in reply["output"]
+    assert reply["downloads"] == [{"state": "saved", "path": path, "suggested_filename": "report.csv"}]
     assert "Page URL: https://site.example/\n" in reply["output"]
 
 
@@ -121,7 +125,9 @@ async def test_each_download_is_reported_once(tmp_path):
     state, _ = await _open(page)
     page.download("report.csv")
     assert "report.csv" in (await _run(state, tmp_path, "wait", ["0"]))["output"]
-    assert "report.csv" not in (await _run(state, tmp_path, "wait", ["0"]))["output"]
+    second = await _run(state, tmp_path, "wait", ["0"])
+    assert "report.csv" not in second["output"]
+    assert "downloads" not in second
 
 
 @pytest.mark.asyncio
@@ -132,7 +138,9 @@ async def test_an_unfinished_download_is_saved_by_a_later_command(tmp_path, monk
     finished = asyncio.Event()
     page.download("big.zip", finished=finished)
 
-    assert "big.zip is still downloading" in (await _run(state, tmp_path, "snapshot"))["output"]
+    reply = await _run(state, tmp_path, "snapshot")
+    assert "big.zip is still downloading" in reply["output"]
+    assert reply["downloads"] == [{"state": "downloading", "suggested_filename": "big.zip"}]
     assert _saved(tmp_path) == {}
     finished.set()
     await _run(state, tmp_path, "wait", ["0"])
@@ -146,6 +154,7 @@ async def test_a_failed_download_is_reported_and_leaves_no_file(tmp_path):
     page.download("report.csv", error="canceled")
     reply = await _run(state, tmp_path, "snapshot")
     assert "report.csv failed: canceled" in reply["output"]
+    assert reply["downloads"] == [{"state": "failed", "suggested_filename": "report.csv", "error": "canceled"}]
     assert _saved(tmp_path) == {}
 
 
@@ -320,3 +329,11 @@ async def test_a_debugger_is_not_met_by_the_check(loading):
 
     debugging = False
     await asyncio.wait_for(waiting, 2)
+
+
+def test_json_output_shows_the_downloads(monkeypatch, capsys):
+    downloads = [{"state": "saved", "path": "/work/.patchright-cli/f.zip", "suggested_filename": "f.zip"}]
+    reply = {"success": True, "output": "### Downloads", "downloads": downloads}
+    code, out = _run_reply(["goto", "https://site.example/f.zip", "--json"], reply, monkeypatch, capsys)
+    assert code == 0
+    assert json.loads(out)["downloads"] == downloads

@@ -2138,7 +2138,8 @@ def _claim_file(directory: Path, name: str) -> Path:
             return path
 
 
-async def _save_download(download, directory: Path) -> str:
+async def _save_download(download, directory: Path) -> dict:
+    """Save a finished download, and return its `downloads` entry."""
     name = download.suggested_filename
     path = None
     try:
@@ -2147,12 +2148,24 @@ async def _save_download(download, directory: Path) -> str:
             path = _claim_file(directory, name)
             await download.save_as(path)
             await download.delete()
-            return f"- Saved to {path}"
+            return {"state": "saved", "path": str(path), "suggested_filename": name}
     except Exception as exc:
         if path is not None:
             path.unlink(missing_ok=True)
         error = str(exc).splitlines()[0]
-    return f"- {name} failed: {error}"
+    return {"state": "failed", "suggested_filename": name, "error": error}
+
+
+def _download_line(entry: dict) -> str:
+    """The text of one `downloads` entry."""
+    name = entry.get("suggested_filename")
+    match entry["state"]:
+        case "saved":
+            return f"- Saved to {entry['path']}"
+        case "failed":
+            return f"- {name} failed: {entry['error']}"
+        case "downloading":
+            return f"- {name} is still downloading; run `wait 5000` to check again"
 
 
 async def _with_downloads(session: Session, cwd: str | None, reply: dict) -> dict:
@@ -2160,18 +2173,19 @@ async def _with_downloads(session: Session, cwd: str | None, reply: dict) -> dic
     if not downloads:
         return reply
     directory = Path(cwd or Path.cwd()) / ".patchright-cli"
-    lines = ["### Downloads"]
     finished = {d: asyncio.ensure_future(d.failure()) for d in downloads}
     await asyncio.wait(finished.values(), timeout=DOWNLOAD_WAIT_SECONDS)
-    for download, task in finished.items():
-        if task.done():
-            task.exception()
-            lines.append(await _save_download(download, directory))
+    entries = []
+    for download in downloads:
+        if finished[download].done():
+            finished[download].exception()
+            entries.append(await _save_download(download, directory))
         else:
-            task.cancel()
+            finished[download].cancel()
             session.unreported_downloads.append(download)
-            lines.append(f"- {download.suggested_filename} is still downloading; run `wait 5000` to check again")
-    return {**reply, "output": "\n".join([reply["output"], *lines])}
+            entries.append({"state": "downloading", "suggested_filename": download.suggested_filename})
+    lines = ["### Downloads", *map(_download_line, entries)]
+    return {**reply, "output": "\n".join([reply["output"], *lines]), "downloads": entries}
 
 
 async def _page_info(session: Session, cwd: str | None = None, *, snapshot: bool = True) -> dict:

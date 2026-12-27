@@ -416,7 +416,7 @@ patchright-cli pdf --filename=page.pdf
 
 ### Downloads
 
-A file that a page downloads is saved in `.patchright-cli/`, and the reply prints its path. For a large file, run `patchright-cli wait 5000` until the path appears.
+A file that a page downloads is saved in `.patchright-cli/`, and the reply prints its path; with `--json` it also lists each file in `downloads`. For a large file, run `patchright-cli wait 5000` until the path appears.
 
 ### Network
 ```bash
