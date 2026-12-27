@@ -544,6 +544,29 @@ def error_site():
         f" if (event.key == 'r') location.href = '{dead}';"
         " if (event.key == 'w') window.open('/slow') });"
         "onmessage = event => { document.title = event.data }</script>",
+        "/inputs": f"<title>inputs</title><form action='{dead}'><button>form</button><input aria-label='form'></form>"
+        f"<select aria-label='select' onchange=\"location.href = '{dead}'\"><option>a<option>b</select>"
+        f"<select aria-label='fine' onchange=\"location.href = '/slow'\"><option>a<option>b</select>"
+        f"<button onmouseover=\"location.href = '{dead}'\">hover</button>"
+        f"<button onmousedown=\"location.href = '{dead}'\">down</button>"
+        f"<input aria-label='keyup' onkeyup=\"location.href = '{dead}'\">"
+        f"<input aria-label='fill' oninput=\"location.href = '{dead}'\">"
+        f"<input type='checkbox' aria-label='check' onchange=\"location.href = '{dead}'\">"
+        f"<input type='checkbox' aria-label='uncheck' checked onchange=\"location.href = '{dead}'\">"
+        "<input type='checkbox' aria-label='check fine' onchange=\"location.href = '/ok'\">"
+        "<input type='checkbox' aria-label='stuck' onclick='event.preventDefault()'>"
+        f"<input type='file' aria-label='upload' onchange=\"location.href = '{dead}'\">"
+        "<button draggable='true'>drag</button><button ondragover='event.preventDefault()' "
+        f"ondrop=\"event.preventDefault(); location.href = '{dead}'\">drop</button><button>plain</button>",
+        "/windows": "<title>windows</title><button onclick=\"window.open('/two', 'win')\">open</button>"
+        "<button onclick=\"window.open(origin.replace('127.0.0.1', 'localhost') + '/two', 'win')\">other site</button>"
+        f"<a href='{dead}' target='win'>link</a> <a href='/slow' target='win'>slow link</a> "
+        f"<button onclick=\"window.open('{dead}', 'win')\">button</button>"
+        f"<button onclick=\"window.open('about:blank').location = '{dead}'\">blank</button>"
+        f"<a href='#' onclick=\"window.open('about:blank').location = '{dead}'\">blank link</a>"
+        "<button onclick=\"window.open('about:blank').location = '/slow'\">blank slow</button>"
+        "<button onclick=\"window.open('about:blank')\">stays blank</button><button>nothing</button>"
+        f"<input aria-label='key' onkeydown=\"window.open('about:blank').location = '{dead}'\">",
         "/inner": "<title>inner</title><form action='/slow'><input aria-label='inner'></form><script>"
         "addEventListener('keydown', event => { if (event.key == 'i') parent.postMessage('heard', '*') })</script>",
     }
@@ -785,6 +808,134 @@ class TestErrorPage:
         ref = re.search(r'textbox "inner".*?\[ref=(\w+)\]', snapshot)[1]
         reply = _cmd(daemon, "fill", [ref, "x"], {**session, "submit": True, "timeout-navigation": 300})
         assert reply["success"] is False and "did not answer within 0.3s" in reply["output"], reply
+
+    @pytest.fixture
+    def on(self, daemon, error_site, session):
+        """Opens a page of the site. Yields `run`, which runs a command there and takes `role=name` for a ref."""
+        site, _ = error_site
+
+        def run(command, *args, **options):
+            tab = {"tab": options["tab"]} if "tab" in options else {}
+            refs = []
+            for arg in args:
+                role, is_ref, name = arg.partition("=")
+                if is_ref and role in ("button", "textbox", "combobox", "checkbox", "link"):
+                    found = _cmd(daemon, "find", options={**session, **tab, "role": role, "name": name, "exact": True})
+                    arg = found["data"][0]["ref"]
+                refs.append(arg)
+            return _cmd(daemon, command, refs, {**session, **options})
+
+        def on(path, **tab):
+            reply = run("open", site + path, **tab)
+            assert reply["success"] is True, reply
+            return run
+
+        return on
+
+    def _over(self, run, name):
+        """Move the mouse over a button, by its coordinates."""
+        box = f"(r => [r.x + 3, r.y + 3])([...document.querySelectorAll('button')].find(b => b.textContent == '{name}').getBoundingClientRect())"
+        return run("mousemove", *map(str, json.loads(run("eval", box)["output"])))
+
+    @pytest.mark.parametrize(
+        ("before", "command"),
+        [
+            ([], ["dblclick", "button=form"]),
+            ([], ["select", "combobox=select", "b"]),
+            ([], ["hover", "button=hover"]),
+            ([], ["check", "checkbox=check"]),
+            ([], ["uncheck", "checkbox=uncheck"]),
+            ([], ["drag", "button=drag", "button=drop"]),
+            ([], ["fill", "textbox=fill", "x"]),
+            ([], ["upload", __file__, "button=upload"]),
+            ([["click", "textbox=form"]], ["keydown", "Enter"]),
+            ([["click", "textbox=keyup"], ["keydown", "Shift"]], ["keyup", "Shift"]),
+            ([["over", "form"], ["mousedown"]], ["mouseup"]),
+            ([["over", "down"]], ["mousedown"]),
+            ([], ["over", "hover"]),
+        ],
+        ids=lambda value: value[0] if value and isinstance(value[0], str) else "",
+    )
+    def test_every_input_fails_when_it_ends_on_the_error_page(self, error_site, on, before, command):
+        """They replied at once, and said it worked (#109)."""
+        run = on("/inputs")
+
+        def do(name, *args):
+            return self._over(run, *args) if name == "over" else run(name, *args)
+
+        for step in before:
+            assert do(*step)["success"] is True
+        succeeded, output = _outcome(do(*command))
+        assert not succeeded and output.rstrip("?") == f"Error: net::ERR_CONNECTION_REFUSED at {error_site[1]}", output
+
+    def test_an_input_waits_for_the_page_it_leads_to(self, on):
+        reply = on("/inputs")("select", "combobox=fine", "b")
+        assert reply["success"] is True and "- Page Title: slow" in reply["output"], reply
+        reply = on("/inputs")("check", "checkbox=check fine")
+        assert reply["success"] is True and "- Page Title: ok" in reply["output"], reply
+        reply = on("/inputs")("check", "checkbox=stuck")
+        assert reply["success"] is False and "did not change its state" in reply["output"], reply
+
+    @pytest.mark.parametrize(
+        "command", [["click", "button=blank"], ["click", "link=blank link"], ["press", "x"]], ids=str
+    )
+    def test_a_blank_window_that_goes_to_a_dead_address_fails(self, error_site, on, command):
+        """The blank page had loaded already, so the wait ended before the address did (#110)."""
+        for _ in range(3):
+            run = on("/windows", tab="named")
+            if command[0] == "press":
+                assert run("click", "textbox=key", tab="named")["success"] is True
+            action = "key press" if command[0] == "press" else "click"
+            assert _outcome(run(*command, tab="named")) == (
+                False,
+                f"Error: net::ERR_CONNECTION_REFUSED at {error_site[1]}\nhelp: the {action} opened a new tab; run `tab-list`",
+            )
+
+    def test_a_blank_window_is_waited_for_only_while_it_goes_somewhere(self, error_site, on):
+        run = on("/windows", tab="named")
+        started = time.monotonic()
+        reply = run("click", "button=stays blank", tab="named")
+        assert time.monotonic() - started < 3
+        assert reply["success"] is True and "] about:blank" in reply["output"], reply
+        reply = run("click", "button=blank slow", tab="named")
+        assert reply["success"] is True and f"] {error_site[0]}/slow" in reply["output"], reply
+
+    @pytest.mark.parametrize("sender", ["link=link", "button=button"])
+    @pytest.mark.parametrize("window", ["open", "other site"])
+    def test_a_window_that_was_open_already_and_fails_fails_the_click(self, error_site, on, window, sender):
+        """No tab opens then, so the click did not look at the window (#102)."""
+        run = on("/windows", tab="named")
+        assert run("click", f"button={window}", tab="named")["success"] is True
+        failed = (
+            False,
+            f"Error: net::ERR_CONNECTION_REFUSED at {error_site[1]}\n"
+            "help: the click sent another window there; run `tab-list`",
+        )
+        # The second time it is on the error page already.
+        for _ in range(2):
+            assert _outcome(run("click", sender, tab="named")) == failed
+        # Chrome tries that address again by itself, and that is nobody's failure.
+        deadline = time.monotonic() + 1.5
+        while time.monotonic() < deadline:
+            reply = run("click", "button=nothing", tab="named")
+            assert reply["success"] is True, reply
+
+        started = time.monotonic()
+        assert run("click", "link=slow link", tab="named")["success"] is True
+        assert time.monotonic() - started > 1.4
+        assert f"{error_site[0]}/slow" in [tab["url"] for tab in run("tab-list")["data"]]
+
+    def test_a_click_is_not_blamed_for_another_callers_window(self, daemon, error_site, session, on):
+        run = on("/windows", tab="one")
+        on("/windows", tab="two")
+        for tab in ("one", "two"):
+            assert run("click", "button=open", tab=tab)["success"] is True
+        with ThreadPoolExecutor(2) as callers:
+            for _ in range(3):
+                fine = callers.submit(run, "click", "link=slow link", tab="one")
+                dead = callers.submit(run, "click", "link=link", tab="two")
+                assert dead.result()["success"] is False, dead.result()
+                assert fine.result()["success"] is True, fine.result()
 
     def test_a_click_is_not_blamed_for_a_failure_that_is_not_its_own(self, daemon, error_site, session):
         site, dead = error_site
