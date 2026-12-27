@@ -2636,6 +2636,14 @@ class TestLinkClicks:
         assert self.try_click("secret", **{"web-only": True})["success"] is False
         assert self.run("eval", "window.added")["output"] == "0"
 
+    def test_a_link_that_saves_a_file_and_leaves_waits_for_the_next_page(self):
+        leaves = "a => { a.download = ''; a.href = '/file'; a.onclick = () => { location.href = '/slow' } }"
+        self.run("eval", f"({leaves})([...document.links].find(a => a.textContent == 'plain')), 0")
+        reply = self.try_click("plain")
+        assert reply["success"] is True and "- Page Title: slow" in reply["output"], reply
+        for path in re.findall(r"^- Saved to (.+)$", reply["output"], re.M):
+            Path(path).unlink()
+
     def test_a_link_to_a_file_in_a_new_tab_saves_it(self):
         started = time.monotonic()
         path = re.search(r"^- Saved to (.+links.*\.csv)$", self.click("file"), re.M)

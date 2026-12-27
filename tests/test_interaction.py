@@ -85,6 +85,35 @@ async def test_the_old_pages_end_of_loading_does_not_end_the_wait(click):
     assert await task is None
 
 
+async def test_a_file_ends_the_wait_when_chrome_reported_its_loading_before_its_request(click):
+    """The two events come from different processes. A file brings no page, so no more events follow."""
+
+    def leave():
+        click.emit("Page.frameStartedLoading", frameId=MAIN)
+        click.goes("currentTab")
+        click.emit("Page.frameStoppedLoading", frameId=MAIN)
+
+    task = asyncio.create_task(click.run(AsyncMock(side_effect=leave)))
+    await click.settle()
+    assert not task.done()
+    click.emit("Page.downloadWillBegin", frameId="another frame")
+    await click.settle()
+    assert not task.done()
+    click.emit("Page.downloadWillBegin", frameId=MAIN)
+    assert await asyncio.wait_for(task, 1) is None
+
+
+async def test_a_file_saved_by_a_page_that_leaves_does_not_end_the_wait_for_the_next_one(click):
+    """`<a download>` with a script that goes elsewhere: the file is not where the page goes."""
+    task = await start(click, "currentTab")
+    click.emit("Page.frameStartedLoading", frameId=MAIN)
+    click.emit("Page.downloadWillBegin", frameId=MAIN)
+    await click.settle()
+    assert not task.done()
+    click.emit("Page.frameStoppedLoading", frameId=MAIN)
+    assert await asyncio.wait_for(task, 1) is None
+
+
 async def test_another_frames_loading_does_not_end_the_wait(click):
     task = await start(click, "currentTab")
     click.emit("Page.frameStartedLoading", frameId="ad")

@@ -581,6 +581,7 @@ class Interaction:
             "Page.frameNavigated": self._on_navigated,
             "Page.frameStoppedLoading": self._on_stopped,
             "Page.frameDetached": self._on_detached,
+            "Page.downloadWillBegin": self._on_file,
             "Page.javascriptDialogClosed": self._on_dialog_closed,
         }
 
@@ -626,6 +627,13 @@ class Interaction:
 
     def _on_stopped(self, event: dict) -> None:
         if self._frames.get(event["frameId"]):
+            self._leave(event["frameId"])
+
+    def _on_file(self, event: dict) -> None:
+        # "Started loading" can come before the request, from another process, and "stopped loading" then says nothing.
+        # Once it has come in order, the frame's "stopped loading" ends the wait: this file may be one that the page
+        # saves while it goes elsewhere.
+        if self._frames.get(event["frameId"]) is False:
             self._leave(event["frameId"])
 
     def _on_detached(self, event: dict) -> None:
