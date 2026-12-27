@@ -388,23 +388,26 @@ class Session:
             asyncio.ensure_future(self._on_new_page(page))
 
     async def _on_new_page(self, page):
-        link = None
+        tell_click = None
         try:
-            opener, link, named = await self._origin_of(page)
+            opener, tell_click, named = await self._origin_of(page)
             await self._take_in_page(page, opener, named)
         finally:
             self._placed(page)
-            if link is not None:
-                link.tab_ready(page)
+            if tell_click is not None:
+                tell_click()
 
     def _placed(self, page) -> None:
         """The owner of `page` is settled: let the popups it opened go on."""
         if (placing := self._placing.pop(page, None)) is not None:
             placing.set()
 
-    async def _origin_of(self, page) -> tuple[object | None, Interaction | None, bool | None]:
-        """The page that opened `page`, and the link click that did (see Interactions.take_tab)."""
-        info, link, named, source = await self._identify(page)
+    async def _origin_of(self, page) -> tuple[object | None, Callable[[], None] | None, bool | None]:
+        """The page that opened `page`, and what to call once it is taken in and whether a named tab clicked.
+
+        See `_identify` and Interactions.take_tab.
+        """
+        info, tell_click, named, source = await self._identify(page)
         try:
             opener = await page.opener()
         except Exception:
@@ -412,10 +415,10 @@ class Session:
         if opener is None:
             # An iframe's frame is not among these, so its popup stays unknown.
             opener = self.registry.opener_with_frame(info.get("openerFrameId")) or source
-        return opener, link, named
+        return opener, tell_click, named
 
-    async def _identify(self, page) -> tuple[dict, Interaction | None, bool | None, object | None]:
-        """Remember `page` by its main frame. Returns its CDP target info, and the click that waits for it.
+    async def _identify(self, page) -> tuple[dict, Callable[[], None] | None, bool | None, object | None]:
+        """Remember `page` by its main frame. Returns its CDP target info, and what tells the click that waits for it.
 
         In a Host Context also the page that was clicked, if the click opened `page` beyond doubt.
 
@@ -433,13 +436,16 @@ class Session:
                 link, named = self.interactions.take_tab(info["targetId"])
                 # A Ctrl+click's tab has no opener, so only the click says where it came from.
                 claim = self.interactions.opened_from.pop(info["targetId"], None)
+                tell_click = functools.partial(link.tab_ready, page) if link is not None else None
                 source = None
                 if claim is not None and self.uses_host_context:
                     # `detach` closes what is ours, so a tab that may be the person's stays the Host's.
-                    if claim.is_certain(info["targetId"], await _first_history_entry(cdp)):
+                    if claim.asked is None or claim.is_certain(info["targetId"], await _first_history_entry(cdp)):
                         source = claim.page
                     else:
                         named = None
+                        if link is not None:
+                            tell_click = functools.partial(link.tab_rejected, info["targetId"])
                 elif claim is not None:
                     self._inherit_refusal(page, claim.page)
                 with contextlib.suppress(Exception):
@@ -448,7 +454,7 @@ class Session:
                 detach_soon(cdp)
             # A page's target has the id of its main frame, also after it went to another site.
             self.registry.name_frame(page, info["targetId"])
-            return info, link, named, source
+            return info, tell_click, named, source
         return {}, None, None, None
 
     async def _take_in_page(self, page, opener, named: bool | None) -> None:
@@ -2891,6 +2897,9 @@ async def _follow(
         _check_windows(check_error_page, one, opened, noun)
     if new_tab and (one.tab_was_file if opened is None else opened.is_closed() and not opened.url):
         return one, None, _file_tab_lines(session, page)
+    if opened is None and one.tab_was_rejected:
+        line = "- A tab opened that may be the Host's own, so this session leaves it alone; run `tab-list`"
+        return one, None, ["### New tab", line]
     return one, opened, []
 
 

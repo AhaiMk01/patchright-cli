@@ -188,29 +188,37 @@ class Claim:
     """
 
     page: object
-    # The address that the click asked for. None when Chrome said that `page` is the opener.
+    # The address that the click asked for. None when Chrome said that `page` is the opener, which needs no proof.
     asked: str | None = None
-    # The first address of every tab that the click heard of, and the tabs like this one that no click took.
+    # The first address of every tab that the click heard of.
     addresses: dict[str, str] = field(default_factory=dict)
-    rivals: set[str] = field(default_factory=set)
+    # Every tab without an opener that came since the click asked for one, and the address that the click which took it
+    # had asked for. None when no click did.
+    unnamed: dict[str, str | None] = field(default_factory=dict)
 
     def is_certain(self, target_id: str, entry: dict) -> bool:
-        """Whether the tab is the click's beyond doubt. `entry` is the first one in its history.
+        """Whether the tab is the click's beyond doubt. `entry` is the first one in its history, {} if unknown.
 
         That entry keeps the address that was asked for, also after the server redirected it. A script that goes on at
         once replaces the entry, and then only the tab's first address is left.
         """
-        if self.asked is None:
-            return True
+        shown = entry.get("url")
+        if not self.asked or not shown:
+            return False
         first = self.addresses.get(target_id)
-        asked = {entry.get("userTypedURL") or entry.get("url")}  # an error page has only the latter
-        if first != entry.get("url"):
+        asked = {entry.get("userTypedURL") or shown}  # an error page has only the latter
+        if asked == {shown}:
             asked.add(first)
         if self.asked not in asked:
             return False
-        # A rival may be the click's tab, and this one the person's, unless both show where they went. A redirect
-        # hides that: it may send each of them elsewhere.
-        others = {self.addresses.get(rival) for rival in self.rivals}
+        # Another tab may be the click's, and this one the person's, unless both show where they went. A redirect hides
+        # that: it may send each of them elsewhere. That a click took the other one says nothing, since it had no address
+        # yet, but clicks that asked for the same address may have each other's.
+        others = {
+            self.addresses.get(other)
+            for other, taken_for in self.unnamed.items()
+            if other != target_id and taken_for != self.asked
+        }
         return not others or (first == self.asked and others.isdisjoint({None, self.asked}))
 
 
@@ -338,12 +346,13 @@ class Interactions:
         return None, None
 
     def claim(self, target_id: str, click: Interaction, claim: Claim) -> None:
-        """`click` takes the tab for its own, so it is no other click's rival."""
+        """`click` takes the tab for its own."""
         self.tabs[target_id] = click
         self.opened_from[target_id] = claim
-        for one in self._running:
-            if isinstance(one, Interaction):
-                one.rivals.discard(target_id)
+        if claim.asked is not None:
+            for one in self._running:
+                if isinstance(one, Interaction):
+                    one.note_unnamed(target_id, claim.asked)
 
     async def forget_closed(self, cdp) -> None:
         """Drop what is kept for tabs that closed before their page arrived, after their click stopped listening."""
@@ -370,6 +379,8 @@ class Interaction:
         self.windows: list = []
         # Whether a tab it opened closed without ever having a page, as one does whose address is a file.
         self.tab_was_file = False
+        # Whether a tab it took for its own may be the person's.
+        self.tab_was_rejected = False
         # Whether another command sent the page somewhere meanwhile. A failure there is not this one's.
         self.overtaken = False
         # Whether another page, or the error page, has come in this one's place. Chrome also tries an error page's
@@ -406,7 +417,7 @@ class Interaction:
         self._tabs_opening: set[str] = set()
         # See Claim.
         self._addresses: dict[str, str] = {}
-        self.rivals: set[str] = set()
+        self._unnamed: dict[str, str | None] = {}
         self._listening: list = []
 
     async def run(self, frame, act, timeout: float | None, *, looks_again: bool = False):
@@ -596,6 +607,17 @@ class Interaction:
         self.tab = self.tab or page
         self._changed.set()
 
+    def tab_rejected(self, target_id: str) -> None:
+        """The Session has taken in a tab that this click took for its own, but that may be the person's."""
+        self.tab_was_rejected = True
+        self._tabs_opening.discard(target_id)
+        self._changed.set()
+
+    def note_unnamed(self, target_id: str, taken_for: str | None) -> None:
+        """A tab without an opener came, and a click that asked for `taken_for` took it, or none did yet."""
+        if self._tabs_requested or self._tabs_opening:
+            self._unnamed[target_id] = taken_for or self._unnamed.get(target_id)
+
     async def _settle(self, clicked) -> None:
         """Wait until Chrome has said what the click started."""
         # The page's events so far arrive before this reply.
@@ -756,14 +778,13 @@ class Interaction:
         elif target["url"]:
             return
         elif self._tabs_requested:
-            claim = Claim(self.page, self._tabs_requested.pop(0), self._addresses, self.rivals)
+            claim = Claim(self.page, self._tabs_requested.pop(0), self._addresses, self._unnamed)
         else:
-            if self._tabs_opening:
-                self.rivals.add(target["targetId"])
+            self.note_unnamed(target["targetId"], None)
             return
         self._on_target_changed(event)
-        self._all.claim(target["targetId"], self, claim)
         self._tabs_opening.add(target["targetId"])
+        self._all.claim(target["targetId"], self, claim)
         self._changed.set()
 
     def _on_target_changed(self, event: dict) -> None:
