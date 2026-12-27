@@ -133,6 +133,52 @@ async def test_it_loads_in_a_session_that_another_open_started_meanwhile(launchi
     page.goto.assert_awaited_once_with(URL)
 
 
+def _starts_slowly(state, context):
+    """Chrome takes a moment to start, so that commands sent together overlap."""
+
+    async def launch(*_args, **_options):
+        await asyncio.sleep(0.01)
+        return context
+
+    state._launch = AsyncMock(side_effect=launch)
+    context.new_page = AsyncMock(side_effect=_page)
+
+
+@pytest.mark.asyncio
+async def test_parallel_first_opens_share_one_session(launching):
+    """All but one failed, naming a Chrome outside the daemon that did not exist (#93)."""
+    state, _, context = launching
+    _starts_slowly(state, context)
+
+    replies = await asyncio.gather(*[_run(state, "open", URL, tab=f"agent-{i}") for i in range(5)])
+
+    assert [reply["success"] for reply in replies] == [True] * 5, replies
+    state._launch.assert_awaited_once()
+    session = state.sessions["default"]
+    assert len({id(session.tabs[f"agent-{i}"].page) for i in range(5)}) == 5
+    assert session.default_in_use is False
+    assert not state._session_locks
+
+
+@pytest.mark.asyncio
+async def test_an_open_behind_one_that_failed_starts_the_session_itself(launching):
+    state, _, context = launching
+    _starts_slowly(state, context)
+    launch, starts = state._launch.side_effect, []
+
+    async def fails_once(*args, **options):
+        starts.append(args)
+        if len(starts) == 1:
+            raise RuntimeError("Chrome did not start")
+        return await launch(*args, **options)
+
+    state._launch.side_effect = fails_once
+
+    first, second = await asyncio.gather(_run(state, "open", URL), _run(state, "open", URL))
+
+    assert (first["success"], second["success"]) == (False, True), (first, second)
+
+
 @pytest.mark.asyncio
 async def test_a_failed_load_leaves_an_open_session_open():
     page = _page()

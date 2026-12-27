@@ -10,6 +10,7 @@ import struct
 import subprocess
 import threading
 import time
+from concurrent.futures import ThreadPoolExecutor
 from functools import partial
 from http.server import SimpleHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -415,6 +416,15 @@ class TestOpen:
 
         assert reply["success"] is True and "- Page Title: /third" in reply["output"], reply
         assert [tab["url"] for tab in _cmd(daemon, "tab-list", options=session)["data"]] == [f"{site}/third"]
+
+    def test_parallel_first_opens_share_one_session(self, daemon, site, session):
+        """All but one failed, naming a Chrome outside the daemon that did not exist (#93)."""
+        with ThreadPoolExecutor(5) as pool:
+            sent = [pool.submit(_cmd, daemon, "open", [f"{site}/{i}"], {**session, "tab": f"t{i}"}) for i in range(5)]
+            replies = [reply.result() for reply in sent]
+
+        for i, reply in enumerate(replies):
+            assert reply["success"] is True and f"- Page Title: /{i}" in reply["output"], reply
 
     def test_the_navigation_timeout_holds_for_every_page_a_command_opens(self, daemon, site, session):
         """Only `goto` kept to it; the others waited for 30 s (#89)."""

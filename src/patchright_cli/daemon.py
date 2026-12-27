@@ -1631,6 +1631,8 @@ class DaemonState:
         # Serialises Host Context attaches: the one-Session-per-Host-Context
         # check and the registration it guards straddle awaits.
         self._host_attach_lock = asyncio.Lock()
+        # One per session name, kept only while a command holds or awaits it.
+        self._session_locks: weakref.WeakValueDictionary[str, asyncio.Lock] = weakref.WeakValueDictionary()
 
     @contextlib.contextmanager
     def command_running(self):
@@ -1649,11 +1651,14 @@ class DaemonState:
         return time.monotonic() - self.last_activity > self.idle_timeout
 
     async def get_or_create_session(self, name: str = "default", **kwargs) -> Session:
+        # Callers that need the same session at once wait for the first to start it, then share it.
+        lock = self._session_locks.setdefault(name, asyncio.Lock())
         try:
-            if kwargs.get("cdp_endpoint") and kwargs.get("context_mode") == "host":
-                async with self._host_attach_lock:
-                    return await self._get_or_create_session(name, **kwargs)
-            return await self._get_or_create_session(name, **kwargs)
+            async with lock:
+                if kwargs.get("cdp_endpoint") and kwargs.get("context_mode") == "host":
+                    async with self._host_attach_lock:
+                        return await self._get_or_create_session(name, **kwargs)
+                return await self._get_or_create_session(name, **kwargs)
         except Exception as exc:
             # A session that never got registered was never open, so there is no target to recover.
             if is_target_closed(exc) and name not in self.sessions:
