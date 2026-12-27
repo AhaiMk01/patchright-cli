@@ -353,7 +353,10 @@ class Interaction:
         self._tab_undecided = False
         self._downloading = False
         self._moved = None
-        self._swapped = []
+        # The frame that this acted in.
+        self._acted_in = None
+        # Frames whose next page came in another process, and that may still load.
+        self._swapped: list = []
         self._tabs_requested = 0
         self._tabs_opening: set[str] = set()
         self._tabs_with_page: set[str] = set()
@@ -374,6 +377,7 @@ class Interaction:
         ]
         for event, handler in listeners:
             self.page.on(event, handler)
+        self._acted_in = frame
         try:
             clicked = await self._watch(frame)
             deadline = asyncio.get_running_loop().time() + TURN_SECONDS
@@ -393,25 +397,15 @@ class Interaction:
                     await self._settle(clicked)
                     for turn in self._turns:
                         turn.pass_on(self)
-                    with contextlib.suppress(TimeoutError):
-                        async with asyncio.timeout(OTHER_FRAMES_SECONDS):
-                            await self._until(lambda: not self._frames and not self._tab_expected())
-                    await self._until(lambda: not self._own_ids & self._frames.keys() and not self._tab_expected())
-                    own_iframe = None
-                    if (trip := self._trip_of_iframe(frame)) is not None:
-                        await trip.over.wait()
-                        own_iframe = frame
-                    for loading in (*self._swapped, own_iframe, self.tab):
-                        if loading is not None:
-                            with contextlib.suppress(Exception):
-                                await loading.wait_for_load_state()
-                    await self._see_windows_arrive()
+                    await self._see_pages_arrive()
             except TimeoutError:
                 own = (self._own_ids & self._frames.keys()) - self._answered
-                trip = self._trip_of_iframe(frame)
+                trip = self._trip_of_iframe()
                 iframe_unanswered = trip is not None and not trip.answered and not trip.over.is_set()
                 if self._tab_expected() or own or iframe_unanswered or await self._window_unanswered():
                     raise
+            # Also when the time was up: a window can have come before that.
+            self.windows = [window for window, trips in (await self._sent()).items() if any(t.arrived for t in trips)]
             return self.tab
         finally:
             self._all.ended(self)
@@ -445,14 +439,51 @@ class Interaction:
         """The page's main frame, and the frame that this acted in if that has a process of its own."""
         return {self._page_target, self._root}
 
-    def _trip_of_iframe(self, frame) -> Trip | None:
-        """The last trip of `frame`, the iframe that this acted in, while Chrome says that some iframe is on its way.
+    def _trip_of_iframe(self) -> Trip | None:
+        """The last trip of the iframe that this acted in, while Chrome still says that some iframe is on its way.
 
         Its id is not known when it shares its parent's process, so `_frames` cannot tell it from another one.
         """
         if not self._frames.keys() - self._own_ids:
             return None
-        return next((trip for trip in reversed(self._trips) if trip.frame == frame and trip.window is None), None)
+        trips = (trip for trip in reversed(self._trips) if trip.frame == self._acted_in and trip.window is None)
+        return next(trips, None)
+
+    def _own_pending(self) -> bool:
+        """Whether the page, the frame that this acted in, or a tab that it opened is on its way."""
+        trip = self._trip_of_iframe()
+        iframe = trip is not None and not trip.over.is_set()
+        return iframe or self._tab_expected() or not self._own_ids.isdisjoint(self._frames)
+
+    async def _see_pages_arrive(self) -> None:
+        """Wait for the pages that this led to, and then for the other frames, but for those only a while."""
+        clock = asyncio.get_running_loop().time
+        until = clock() + OTHER_FRAMES_SECONDS
+        await self._see_own_pages_arrive()
+        while (self._frames or self._swapped) and clock() < until:
+            with contextlib.suppress(TimeoutError):
+                async with asyncio.timeout_at(until):
+                    await self._until(lambda: not self._frames or self._own_pending())
+                    while self._swapped and not self._own_pending():
+                        with contextlib.suppress(Exception):
+                            await self._swapped[0].wait_for_load_state()
+                        self._swapped.pop(0)
+            # A script of the page may have opened a tab meanwhile, and the request of the frame acted in can come late.
+            await self._see_own_pages_arrive()
+
+    async def _see_own_pages_arrive(self) -> None:
+        await self._until(lambda: self._own_ids.isdisjoint(self._frames) and not self._tab_expected())
+        own_iframe = self._acted_in if self._acted_in in self._swapped else None
+        while (trip := self._trip_of_iframe()) is not None:
+            own_iframe = self._acted_in
+            if trip.over.is_set():
+                break
+            await trip.over.wait()
+        for loading in (own_iframe, self.tab):
+            if loading is not None:
+                with contextlib.suppress(Exception):
+                    await loading.wait_for_load_state()
+        await self._see_windows_arrive()
 
     async def _see_windows_arrive(self) -> None:
         """Wait for the windows that already show a page and are on their way to another one.
@@ -472,7 +503,6 @@ class Interaction:
                 # Playwright misses the `load` event of an error page that comes after another one.
                 if not window.url.startswith(ERROR_PAGE):
                     await self._chrome_to_answer(window.wait_for_load_state(), leaving)
-        self.windows = [window for window, trips in (await self._sent()).items() if any(trip.arrived for trip in trips)]
 
     async def _windows(self) -> list:
         """The tab this opened, and the windows it sent elsewhere, unless another command sent them on since."""

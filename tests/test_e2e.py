@@ -584,6 +584,8 @@ def error_site():
             body = pages.get(self.path, f"<title>{self.path[1:]}</title>")
             if self.path in ("/slow", "/leads"):
                 time.sleep(1.5)
+            if self.path == "/hang":
+                time.sleep(6)
             if self.path == "/stream":  # its body ends late, so it stays loading
                 self.send_response(200)
                 self.send_header("Content-Type", "text/html")
@@ -957,6 +959,19 @@ class TestErrorPage:
         assert run("click", "link=slow link", tab="named")["success"] is True
         assert time.monotonic() - started > 1.4
         assert f"{error_site[0]}/slow" in [tab["url"] for tab in run("tab-list")["data"]]
+
+    def test_a_frame_that_never_answers_hides_no_window_that_fails(self, error_site, on):
+        run = on("/windows", tab="named")
+        assert run("click", "button=open", tab="named")["success"] is True
+        ad = "document.body.append(document.createElement('iframe'))"
+        both = "[...document.links].find(a => a.textContent == 'link').onclick = () => { frames[0].location = '/hang' }"
+        assert run("eval", f"{ad}, {both}, 0", tab="named")["success"] is True
+        reply = run("click", "link=link", tab="named", **{"timeout-navigation": 2000})
+        assert _outcome(reply) == (
+            False,
+            f"Error: net::ERR_CONNECTION_REFUSED at {error_site[1]}\n"
+            "help: the click sent another window there; run `tab-list`",
+        )
 
     def test_a_click_is_not_blamed_for_another_callers_window(self, daemon, error_site, session, on):
         run = on("/windows", tab="one")
