@@ -158,8 +158,8 @@ commands that print the page, and to `snapshot` and `wait`.
 | --- | --- | --- |
 | `saved` | `path`, `suggested_filename` | The file is at `path`. |
 | `downloading` | `suggested_filename` | Not settled: still running, or still being refused. A later reply lists it again; send `wait` until it has another state. |
-| `failed` | `suggested_filename`, `error` | No file. |
-| `refused` | `suggested_filename` | The tab was opened with `no-downloads`: cancelled, no file. |
+| `failed` | `suggested_filename`, `error` | The download failed, and nothing was saved. Also a refused one whose file may still be on disk. |
+| `refused` | `suggested_filename` | The tab was opened with `no-downloads`: cancelled, and no file is left. |
 | `left_to_host` | none | Only with `attach` and `context=host`: the URL opened was a file, and the Host's Chrome saves it in its own download folder. |
 
 More states can be added later. `suggested_filename` is the name the site gives

@@ -552,10 +552,12 @@ class Session:
             with contextlib.suppress(Exception):
                 await download.failure()
             return None
-        with contextlib.suppress(Exception):
-            await download.cancel()
-            await download.delete()
-        return {"state": "refused", "suggested_filename": download.suggested_filename}
+        name = download.suggested_filename
+        try:
+            await _discard(download)
+        except Exception as exc:
+            return {"state": "failed", "suggested_filename": name, "error": str(exc).partition("\n")[0]}
+        return {"state": "refused", "suggested_filename": name}
 
     def settling(self, download) -> asyncio.Future | None:
         return self._settling.get(download)
@@ -2221,6 +2223,19 @@ async def _save_download(download, directory: Path) -> dict:
             path.unlink(missing_ok=True)
         error = str(exc).splitlines()[0]
     return {"state": "failed", "suggested_filename": name, "error": error}
+
+
+async def _discard(download) -> None:
+    """Leave no file of `download`. Raises when that is not sure."""
+    with contextlib.suppress(Exception):
+        await download.cancel()
+    # Waits for its end: after a cancel that failed it is still running, and one that came too late left the file.
+    if await download.failure() is None:
+        path = Path(await download.path())
+        await download.delete()
+        # Playwright says nothing when it cannot delete the file.
+        if path.exists():
+            raise OSError(f"could not delete {path}")
 
 
 def _download_line(entry: dict) -> str:

@@ -35,6 +35,7 @@ class _Page:
             return error
 
         item = MagicMock(page=self, suggested_filename=name, failure=failure, delete=AsyncMock(), cancel=AsyncMock())
+        item.path = AsyncMock(return_value=Path("no-such-artifact"))
         item.save_as = AsyncMock(side_effect=lambda path: Path(path).write_bytes(content))
         for handler in self.handlers.get("download", []):
             handler(item)
@@ -424,6 +425,46 @@ async def test_no_reply_waits_longer_for_a_refusal_than_for_a_download(tmp_path,
     then = await asyncio.wait_for(_run(state, tmp_path, "wait", ["0"]), 1)
     assert then["downloads"] == REFUSED
     assert _saved(tmp_path) == {}
+
+
+def _artifact(item, tmp_path, *, deletable=True):
+    """Give `item` the file Chrome wrote for it."""
+    artifact = tmp_path / "artifact"
+    artifact.write_bytes(b"zip")
+    item.path.return_value = artifact
+    if deletable:
+        item.delete.side_effect = lambda: artifact.unlink(missing_ok=True)
+    return artifact
+
+
+@pytest.mark.asyncio
+async def test_a_cancel_that_fails_does_not_keep_the_file(tmp_path):
+    state, _, _, page = await _marked()
+    await _run(state, tmp_path, "open", **{"no-downloads": True})
+    item = page.download("f.zip")
+    item.cancel.side_effect = RuntimeError("no such download")
+    artifact = _artifact(item, tmp_path)
+
+    reply = await _run(state, tmp_path, "wait", ["0"])
+
+    assert reply["downloads"] == REFUSED
+    assert not artifact.exists()
+
+
+@pytest.mark.asyncio
+async def test_a_refused_file_that_cannot_be_deleted_is_not_called_refused(tmp_path):
+    """Playwright says nothing when its delete fails."""
+    state, _, _, page = await _marked()
+    await _run(state, tmp_path, "open", **{"no-downloads": True})
+    item = page.download("f.zip")
+    artifact = _artifact(item, tmp_path, deletable=False)
+
+    reply = await _run(state, tmp_path, "wait", ["0"])
+
+    [entry] = reply["downloads"]
+    assert entry["state"] == "failed"
+    assert str(artifact) in entry["error"]
+    assert "f.zip failed: could not delete" in reply["output"]
 
 
 @pytest.mark.asyncio
