@@ -184,7 +184,7 @@ async def test_host_context_keeps_url_checks_without_a_listener(monkeypatch):
 
 async def test_reopening_with_another_mode_is_refused():
     state = daemon.DaemonState()
-    existing = MagicMock(browser_ended=False, browser=None, profile=None, uses_host_context=False)
+    existing = MagicMock(browser_ended=False, mode=daemon.Launched(), profile=None, uses_host_context=False)
     existing.network_guard = NetworkGuard("link-local")
     state.sessions["s"] = existing
     assert await state.get_or_create_session("s", block_networks="link-local") is existing

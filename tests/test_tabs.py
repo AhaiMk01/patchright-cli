@@ -37,7 +37,7 @@ def test_default_tab_follows_the_index_based_selection():
     session = _session([first, second])
 
     assert session.page is first
-    session.current_tab = 1
+    session.registry.select(second)
     assert session.page is second
 
 
@@ -66,11 +66,10 @@ async def test_open_tab_is_idempotent():
 async def test_opening_a_named_tab_does_not_move_the_default_tab():
     first, second = _fake_page("https://a.test"), _fake_page("https://b.test")
     session = _session([first, second])
-    session.current_tab = 1
+    session.registry.select(second)
 
     await session.open_tab("inbox")
 
-    assert session.current_tab == 1
     assert session.page is second
 
 
@@ -103,7 +102,7 @@ async def test_named_tab_is_not_moved_by_tab_select():
     session.activate_tab("inbox")
     inbox_page = session.page
 
-    session.current_tab = 0
+    session.registry.select(session.pages[0])
     assert session.page is inbox_page
 
 
@@ -461,7 +460,7 @@ async def test_a_command_refused_on_a_gone_default_page_does_not_put_it_in_use(s
     state, session = state_with_session
     session.default_in_use = False
     await session.open_tab("work")
-    session._current_gone = True  # the default tab's page closed outside the daemon
+    session.registry.lost(session.pages[0])  # the default tab's page closed outside the daemon
 
     reply = await handle_command(state, {"command": "url", "args": [], "options": {}})
 
@@ -475,7 +474,7 @@ async def test_a_command_refused_with_no_page_does_not_put_the_default_tab_in_us
 
     state, session = state_with_session
     session.default_in_use = False
-    session.pages.clear()
+    session.registry.lost(session.pages[0])
 
     reply = await handle_command(state, {"command": "url", "args": [], "options": {}})
 
@@ -506,7 +505,7 @@ async def test_a_page_command_whose_page_dies_under_it_does_not_put_the_default_
     page = session.pages[0]
 
     async def dies():
-        session._forget_page(page, outside=True)
+        session.registry.lost(page)
         raise RuntimeError("Target page, context or browser has been closed")
 
     page.title = AsyncMock(side_effect=dies)
@@ -638,13 +637,12 @@ async def test_a_used_default_tab_does_keep_the_session_alive():
 
 
 @pytest.mark.asyncio
-async def test_close_tab_shifts_current_tab_when_an_earlier_page_goes():
+async def test_the_default_tab_keeps_its_page_when_an_earlier_one_goes():
     first, second, third = _fake_page("a"), _fake_page("b"), _fake_page("c")
     session = _session([first, second, third])
-    session.current_tab = 2
-    session.tabs["early"] = Tab("early", first)
+    session.registry.select(third)
+    session.adopt_page("early", first)
 
     await session.close_tab("early")
 
-    # current_tab must follow the page it pointed at, not silently clamp.
     assert session.page is third

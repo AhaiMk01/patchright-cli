@@ -8,6 +8,7 @@ import pytest
 
 from patchright_cli import cli, daemon
 from patchright_cli.daemon import DaemonState, handle_command
+from tests.session_helpers import report_page
 
 
 def _fake_page(url="https://example.com", opener=None):
@@ -69,6 +70,13 @@ async def _host_session(state, name="s", endpoint="http://cdp"):
 
 async def _run(state, command, args=None, **options):
     return await handle_command(state, {"command": command, "args": args or [], "options": options})
+
+
+async def _tab_new(state, session):
+    """The page that `tab-new` opens."""
+    reply = await _run(state, "tab-new", session=session.name)
+    assert reply["success"] is True, reply
+    return session.page
 
 
 # -- choosing the context ------------------------------------------------------
@@ -311,8 +319,7 @@ async def test_close_all_leaves_a_session_that_was_attached_after_it_began(no_pa
     slow.end = end
     closing = asyncio.ensure_future(_run(state, "close-all"))
     await asyncio.wait_for(ending.wait(), 5)
-    ended.browser = _fake_browser([])
-    ended.browser.is_connected.return_value = False
+    ended.mode.browser.is_connected.return_value = False
     assert (await _run(state, "attach", session="b", cdp="http://cdp"))["success"] is True
     again = state.sessions["b"]
     go_on.set()
@@ -386,8 +393,7 @@ async def test_attach_onto_a_launched_session_name_is_refused():
     launched = MagicMock(spec=daemon.Session)
     launched.name = "s"
     launched.browser_ended = False
-    launched.browser = None
-    launched.is_attached = False
+    launched.mode = daemon.Launched()
     state.sessions["s"] = launched
 
     with pytest.raises(ValueError, match="started with `open`"):
@@ -414,8 +420,7 @@ async def test_tab_close_refuses_a_host_page(no_page_info):
 async def test_tab_close_allows_a_page_we_opened(no_page_info):
     state, _ = _state_with_browser([_fake_context([_fake_page()])])
     session = await _host_session(state)
-    ours = await session.new_page()
-    session.pages.append(ours)
+    ours = await _tab_new(state, session)
 
     response = await _run(state, "tab-close", ["1"], session="s")
 
@@ -428,15 +433,18 @@ async def test_popups_of_our_pages_are_ours_and_popups_of_host_pages_are_not():
     host_page = _fake_page()
     state, _ = _state_with_browser([_fake_context([host_page])])
     session = await _host_session(state)
-    ours = await session.new_page()
+    ours = await _tab_new(state, session)
 
     our_popup = _fake_page(opener=ours)
     host_popup = _fake_page(opener=host_page)
-    await session._on_new_page(our_popup)
-    await session._on_new_page(host_popup)
+    await report_page(session, our_popup)
+    await report_page(session, host_popup)
 
-    assert session.may_close_page(our_popup)
-    assert not session.may_close_page(host_popup)
+    for page, closes in ((our_popup, True), (host_popup, False)):
+        reply = await _run(state, "tab-close", [str(session.pages.index(page))], session="s")
+        assert reply["success"] is closes, reply
+    our_popup.close.assert_awaited_once()
+    host_popup.close.assert_not_awaited()
 
 
 # -- leaving the Host's own browsing alone ---------------------------------------
@@ -473,7 +481,7 @@ async def test_a_dialog_on_a_host_page_is_left_for_the_person():
     state, _ = _state_with_browser([_fake_context([host_page])])
     session = await _host_session(state)
     ours = await session.new_page()
-    await session._on_new_page(ours)
+    await report_page(session, ours)
 
     host_dialog, our_dialog = _fake_dialog(host_page), _fake_dialog(ours)
     _listener(session.context, "dialog")(host_dialog)
@@ -503,7 +511,7 @@ async def test_requests_of_host_pages_are_not_recorded():
     state, _ = _state_with_browser([_fake_context([host_page])])
     session = await _host_session(state)
     ours = await session.new_page()
-    await session._on_new_page(ours)
+    await report_page(session, ours)
 
     host_req = MagicMock(url="https://bank.example/login", service_worker=None)
     host_req.frame.page = host_page
@@ -535,12 +543,10 @@ async def test_a_tab_the_host_opens_does_not_become_the_default_tab():
     host_page = _fake_page()
     state, _ = _state_with_browser([_fake_context([host_page])])
     session = await _host_session(state)
-    ours = await session.new_page()
-    await session._on_new_page(ours)
-    session.select_page(ours)
+    ours = await _tab_new(state, session)
 
     host_tab = _fake_page()
-    await session._on_new_page(host_tab)
+    await report_page(session, host_tab)
 
     assert session.page is ours
     assert host_tab in session.pages
@@ -554,12 +560,12 @@ async def test_media_emulation_leaves_host_pages_alone():
     session = await _host_session(state)
     ours = await session.new_page()
     ours.emulate_media = AsyncMock()
-    await session._on_new_page(ours)
+    await report_page(session, ours)
 
     response = await _run(state, "set-color-scheme", ["dark"], session="s")
     later_host_tab = _fake_page()
     later_host_tab.emulate_media = AsyncMock()
-    await session._on_new_page(later_host_tab)
+    await report_page(session, later_host_tab)
 
     assert response["success"] is True, response
     ours.emulate_media.assert_awaited()
@@ -619,8 +625,7 @@ async def test_detach_closes_every_page_we_opened_and_no_host_page():
     state, browser = _state_with_browser([host])
     session = await _host_session(state)
     named = (await session.open_tab("worker")).page
-    from_tab_new = await session.new_page()
-    session.pages.append(from_tab_new)
+    from_tab_new = await _tab_new(state, session)
 
     response = await _run(state, "detach", session="s")
 

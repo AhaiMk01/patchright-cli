@@ -8,6 +8,7 @@ import pytest
 
 from patchright_cli import cli, mcp_server
 from patchright_cli.daemon import _CODEGEN_RECORDABLE, COMMAND_HANDLERS, Session
+from tests.session_helpers import report_page
 
 # Command suffix -> (emulate_media keyword, a valid value, allowed values, Playwright's default).
 FEATURES = {
@@ -110,7 +111,7 @@ async def test_popup_gets_the_stored_emulation():
     session = _session([_fake_page()])
     session.emulation = {"reduced_motion": "reduce"}
     popup = _fake_page()
-    await session._on_new_page(popup)
+    await report_page(session, popup)
     assert popup in session.pages
     popup.emulate_media.assert_awaited_once_with(reduced_motion="reduce")
 
@@ -119,7 +120,7 @@ async def test_popup_gets_the_stored_emulation():
 async def test_new_page_without_emulation_is_left_alone():
     session = _session([_fake_page()])
     page = await session.new_page()
-    await session._on_new_page(page)
+    await report_page(session, page)
     page.emulate_media.assert_not_awaited()
 
 
@@ -137,7 +138,7 @@ def test_mcp_tools_build_cli_argv(feature):
 @pytest.mark.asyncio
 async def test_set_stores_the_value_before_awaiting_pages():
     # A page opened while emulate_media awaits reads session.emulation in
-    # _on_new_page, so the new value must already be there.
+    # the page event, so the new value must already be there.
     page = _fake_page()
     session = _session([page])
     seen = []

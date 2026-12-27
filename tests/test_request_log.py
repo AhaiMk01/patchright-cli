@@ -4,6 +4,7 @@ from unittest.mock import AsyncMock, MagicMock
 import pytest
 
 from patchright_cli.daemon import DaemonState, Session, handle_command
+from tests.session_helpers import attached
 
 
 class _Page:
@@ -11,6 +12,7 @@ class _Page:
         self.url = "https://site.example/"
         self.handlers: dict[str, list] = {}
         self.title = AsyncMock(return_value="Site")
+        self.close = AsyncMock()
         self.aria_snapshot = AsyncMock(return_value='- heading "Site" [ref=e1]')
 
     def on(self, event, handler):
@@ -148,13 +150,17 @@ async def test_a_service_workers_requests_are_not_recorded(opened):
     assert await _urls(state) == []
 
 
+async def _settle():
+    for _ in range(5):
+        await asyncio.sleep(0)
+
+
 @pytest.fixture
 async def host():
     """A session in a Host Context: one page of the person's, one of ours."""
     theirs, ours = _Page(), _Page()
     context = _Context(theirs, ours)
-    session = Session("default", context, [theirs, ours], uses_host_context=True)
-    session.own_pages.add(ours)
+    session = Session("default", context, [theirs, ours], attached(host=True), own_pages=[ours])
     await session.setup_listeners()
     state = MagicMock(spec=DaemonState)
     state.sessions = {"default": session}
@@ -175,7 +181,8 @@ async def test_a_host_contexts_new_tab_is_recorded_only_once_it_is_known_to_be_o
     context.request("https://site.example/ours", ours)
     assert await _urls(state) == ["https://site.example/ours"]
 
-    await session._on_new_page(popup)
+    context.fire("page", popup)
+    await _settle()
     context.request("https://bank.example/late", popup)
 
     data = (await _run(state, "requests"))["data"]
@@ -209,7 +216,8 @@ async def test_clear_also_drops_requests_whose_tab_is_not_known_yet(host):
     context.request("https://site.example/before", popup)
     await _run(state, "requests", clear=True)
     context.request("https://site.example/after", popup)
-    await session._on_new_page(popup)
+    context.fire("page", popup)
+    await _settle()
     assert await _urls(state) == ["https://site.example/after"]
 
 
@@ -225,10 +233,10 @@ async def test_a_popup_of_our_popup_is_ours_even_when_it_is_looked_up_first(host
     first.opener = look_up
     second.opener = AsyncMock(return_value=first)
     context.request("https://site.example/second", second)
-    arrivals = [asyncio.ensure_future(session._on_new_page(p)) for p in (first, second)]
-    for _ in range(5):
-        await asyncio.sleep(0)
+    context.fire("page", first)
+    context.fire("page", second)
+    await _settle()
     found.set()
-    await asyncio.gather(*arrivals)
+    await _settle()
     assert await _urls(state) == ["https://site.example/second"]
-    assert session.may_close_page(second)
+    assert (await _run(state, "tab-close", [str(session.pages.index(second))]))["success"] is True

@@ -138,9 +138,8 @@ class LinkClick:
         self.page = page
         # Whether a named tab clicked. The default tab does not follow such a click. None leaves that to the opener.
         self.named = named
-        # The page of the tab it opened, and whether the default tab moved to it.
+        # The page of the tab it opened.
         self.tab = None
-        self.followed = False
         # Whether a tab it opened closed without ever having a page, as one does whose address is a file.
         self.tab_was_file = False
         # Whether another click or key press sent the page somewhere meanwhile. A failure there is not this one's.

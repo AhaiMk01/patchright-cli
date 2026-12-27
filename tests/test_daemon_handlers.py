@@ -7,9 +7,10 @@ from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
 
-from patchright_cli.daemon import DaemonState, Session, handle_command
+from patchright_cli.daemon import DaemonState, Launched, Session, handle_command
 from patchright_cli.link_click import LinkClicks
 from tests.ref_helpers import use_link, use_refs
+from tests.session_helpers import attached, report_page
 
 
 @pytest.fixture
@@ -30,9 +31,8 @@ def mock_session():
     session.take_downloads = MagicMock(return_value=[])
     session.name = "default"
     session.browser_ended = False
-    session.browser = None
+    session.mode = Launched()
     session.pages = []
-    session.current_tab = 0
     session.last_raw = None
     session.context = MagicMock()
     session.page = MagicMock()
@@ -219,7 +219,13 @@ async def test_a_links_new_tab_enters_the_history_of_the_tab_that_moved_to_it(mo
     mock_state.sessions = {"default": mock_session}
     _action_locator(mock_session, href="https://example.com/tab")
     opened = MagicMock(url="https://example.com/tab")
-    link = MagicMock(followed=followed, run=AsyncMock(return_value=opened))
+
+    async def run(*_args):
+        if followed:
+            mock_session.page = opened
+        return opened
+
+    link = MagicMock(run=run)
     with patch("patchright_cli.daemon.LinkClick", return_value=link):
         await _run_action(mock_state, "click", ["e1"], {})
     mock_session.push_history.assert_called_once_with(url)
@@ -1600,6 +1606,31 @@ async def test_console_does_not_reuse_capture_after_the_page_closed(mock_state):
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("when", ["while it starts", "afterwards"])
+async def test_a_crash_ends_the_console_capture_of_its_page(when):
+    """Also when the page then cannot be closed, so that Chrome never reports it closed."""
+    page, cdp = _console_page()
+    page.close = AsyncMock(side_effect=RuntimeError("Page.close: Target crashed"))
+    session = Session("default", page.context, [page])
+    await session.setup_listeners()
+
+    async def crash(*_):
+        for call in page.on.call_args_list:
+            if call.args[0] == "crash":
+                call.args[1](page)
+
+    if when == "while it starts":
+        cdp.send.side_effect = crash
+    assert await session.start_console_capture() is (when == "afterwards")
+    if when == "afterwards":
+        await crash()
+
+    assert session._console_sessions == {}
+    cdp.on.call_args.args[1]({"type": "log", "args": [{"value": "late"}]})
+    assert session.console_messages == []
+
+
+@pytest.mark.asyncio
 async def test_console_reports_capture_failure_and_retries_next_call(mock_state):
     page, cdp = _console_page()
     page.context.new_cdp_session = AsyncMock(side_effect=RuntimeError("Target page has been closed"))
@@ -1622,7 +1653,7 @@ async def test_console_reports_capture_failure_and_retries_next_call(mock_state)
 async def test_console_captures_all_existing_pages_and_future_popups():
     page, cdp = _console_page()
     sibling, sibling_cdp = _console_page()
-    session = Session("default", page.context, [page, sibling], is_attached=True)
+    session = Session("default", page.context, [page, sibling], attached())
     await session.setup_listeners()
     sibling.context.new_cdp_session.assert_not_awaited()
 
@@ -1635,7 +1666,7 @@ async def test_console_captures_all_existing_pages_and_future_popups():
         popup_cdp.on.call_args.args[1]({"type": "log", "args": [{"value": "popup startup"}]})
 
     popup_cdp.send.side_effect = enable
-    await session._on_new_page(popup)
+    await report_page(session, popup)
     popup_cdp.send.assert_awaited_once_with("Runtime.enable")
     assert session.console_messages[-1]["text"] == "popup startup"
     popup_cdp.on.call_args.args[1]({"type": "log", "args": [{"value": "popup"}]})
@@ -1647,7 +1678,7 @@ async def test_new_pages_and_named_tabs_are_clean_until_console_then_captured_be
     page, _ = _console_page()
     session = Session("default", page.context, [page])
     early, early_cdp = _console_page()
-    await session._on_new_page(early)
+    await report_page(session, early)
     early.context.new_cdp_session.assert_not_awaited()
     named, named_cdp = _console_page()
     page.context.new_page = AsyncMock(return_value=named)
@@ -1661,7 +1692,7 @@ async def test_new_pages_and_named_tabs_are_clean_until_console_then_captured_be
     assert (await session.open_tab("later")).page is later
     later_cdp.send.assert_awaited_once_with("Runtime.enable")
     # The context event can run after new_page() returns without double capture.
-    await session._on_new_page(later)
+    await report_page(session, later)
     later.context.new_cdp_session.assert_awaited_once_with(later)
     reopened = Session("reopened", page.context, [later])
     await reopened.setup_listeners()
@@ -1681,7 +1712,7 @@ async def test_a_default_tabs_click_that_gave_up_is_forgotten_at_the_next_new_pa
         "Target.getTargets": {"targetInfos": [{"targetId": "other"}]},
     }[method]
 
-    await session._on_new_page(popup)
+    await report_page(session, popup)
 
     assert not session.link_clicks.opened_from
 
@@ -1704,13 +1735,13 @@ async def test_a_late_link_tab_that_closed_costs_only_the_next_new_page_a_look()
         return popup
 
     still_loading = [{"targetId": "still loading"}]
-    await session._on_new_page(new_page("other"))
+    await report_page(session, new_page("other"))
     assert session.link_clicks.late == {"still loading"}
     assert not session.link_clicks.opened_from
 
     still_loading = []
     late = new_page("still loading")
-    await session._on_new_page(late)
+    await report_page(session, late)
     assert session.page is not late
     assert not session.link_clicks.expects_tabs
 
@@ -1730,7 +1761,7 @@ async def test_concurrent_console_commands_create_one_cdp_session():
     first = asyncio.create_task(session.start_console_capture())
     await started.wait()
     second = asyncio.create_task(session.start_console_capture())
-    popup_event = asyncio.create_task(session._on_new_page(page))
+    popup_event = asyncio.create_task(report_page(session, page))
     finish.set()
     await asyncio.gather(first, second, popup_event)
 
@@ -1762,9 +1793,13 @@ async def test_console_detaches_failed_cdp_and_ignores_replayed_messages():
 async def test_console_page_closing_during_enable_is_detached_and_not_retained():
     page, cdp = _console_page()
     session = Session("default", page.context, [page])
+    await session.setup_listeners()
 
     async def enable(_):
         page.is_closed.return_value = True
+        for call in page.on.call_args_list:
+            if call.args[0] == "close":
+                call.args[1](page)
 
     cdp.send.side_effect = enable
     assert not await session.start_console_capture()

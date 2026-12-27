@@ -26,7 +26,7 @@ import sys
 import time
 import traceback
 import weakref
-from collections.abc import Awaitable, Callable
+from collections.abc import Awaitable, Callable, Iterable
 from dataclasses import dataclass
 from pathlib import Path
 from urllib.parse import unquote, urlparse
@@ -48,6 +48,7 @@ from patchright_cli.protocol import (
 )
 from patchright_cli.snapshot import EMPTY_SNAPSHOT, ai_snapshot, is_target_closed, probe_ref, save_snapshot
 from patchright_cli.snapshot_text import SnapshotIndex, has_ref, normalize_ref, render_hits
+from patchright_cli.tabs import TabRegistry, TabSlot
 from patchright_cli.timeouts import command_timeouts
 
 logger = logging.getLogger("patchright-cli.daemon")
@@ -85,8 +86,6 @@ def register(name: str):
 DEFAULT_TAB = "default"
 
 MAX_LOG_ENTRIES = 1000
-# How many closed pages a session remembers, for popups of theirs that have not loaded yet.
-MAX_CLOSED_OPENERS = 100
 # How long a command waits for the lookup of a page or of its owner.
 PLACING_SECONDS = 2.0
 
@@ -118,13 +117,13 @@ class Tab:
     `--tab`. Everything else -- the browser, its fingerprint, cookies, console
     and network logs -- stays on the Session, shared on purpose.
 
-    `page is None` means "follow the session's current_tab", which is how the
-    default tab keeps working with the index-based tab-select commands.
+    `page is None` means "follow the default tab's page in the registry", which is
+    how the default tab keeps working with the index-based tab-select commands.
     """
 
-    def __init__(self, name: str, page=None):
+    def __init__(self, name: str, slot: TabSlot | None = None):
         self.name = name
-        self.page = page
+        self._slot = slot
         # The raw text of this tab's latest full AI snapshot: what its refs were
         # read from, and the source of every printed view (snapshot.py).
         self.last_raw: str | None = None
@@ -134,10 +133,52 @@ class Tab:
         self.history: list[str] = []
         self.history_index: int = -1
         self.codegen: list[str] | None = None
-        # Its page closed or crashed outside the daemon. The tab stays until the
-        # next command reports it as not open, so a command still running on it
-        # never falls back to the default tab's page.
-        self.gone = False
+
+    @property
+    def page(self):
+        return self._slot.page if self._slot is not None else None
+
+    @property
+    def gone(self) -> bool:
+        """Whether its page has closed or crashed.
+
+        When that happened outside the daemon, the tab stays until the next command reports it as not open.
+        """
+        return self._slot is not None and self._slot.closed
+
+
+@dataclass(frozen=True)
+class Launched:
+    """A browser this daemon started and owns. When it has ended, `open` starts it again."""
+
+    profile: Profile | None = None
+
+    @property
+    def restart_step(self) -> str:
+        return "open [url]"
+
+
+@dataclass(frozen=True)
+class Attached:
+    """The Host's browser, reached over CDP. When it has ended, only an `attach` brings the Session back.
+
+    A launched one never takes its place: it would lack the Host's logins (#103).
+    """
+
+    endpoint: str
+    browser: object
+    # Whether it uses the Host Context, with the Host's own pages and logins, instead of an Isolated Context.
+    host_context: bool = False
+    # Identifies the Host's Chrome process, so two endpoint spellings of the
+    # same browser count as one Host (see `_resolve_host_key`).
+    host_key: str | None = None
+
+    @property
+    def restart_step(self) -> str:
+        return f"attach --cdp={self.endpoint}" + (" --context=host" if self.host_context else "")
+
+
+SessionMode = Launched | Attached
 
 
 @dataclass(frozen=True, eq=False)
@@ -154,34 +195,21 @@ class Session:
         self,
         name: str,
         context,
-        pages: list | None = None,
-        browser=None,
-        is_attached: bool = False,
-        uses_host_context: bool = False,
-        cdp_endpoint: str | None = None,
-        host_key: str | None = None,
+        pages: Iterable = (),
+        mode: SessionMode | None = None,
+        own_pages: Iterable = (),
         browser_context_id: str | None = None,
     ):
         self.name = name
         self.context = context
         # Set when Chrome closes the context: a person, a crash, a dropped connection, or this daemon.
         self._context_closed = asyncio.Event()
-        self.browser = browser  # Browser handle for CDP-connected sessions (None for launch_persistent_context)
-        self.is_attached = is_attached  # True if created via `attach --cdp=...`
-        self.cdp_endpoint = cdp_endpoint
-        # Identifies the Host's Chrome process, so two endpoint spellings of the
-        # same browser count as one Host (see `_resolve_host_key`).
-        self.host_key = host_key
-        # True after `attach --context=host`. The Host Context's Pages, cookies
-        # and storage belong to the Host, so this Session may only Detach from
-        # it, never Close it.
-        self.uses_host_context = uses_host_context
+        # Whose browser this is. It never changes: another browser is another Session.
+        self.mode: SessionMode = mode or Launched()
         self.browser_context_id = browser_context_id
-        self.pages: list = pages or []
-        # Pages this Session opened itself (plus popups they spawned). In a Host
-        # Context these are the only Pages we may close; every other Page could
-        # be the Host's, or a person's working in the same browser.
-        self.own_pages: weakref.WeakSet = weakref.WeakSet()
+        # Whose each page is, and the default tab's page. `own_pages` are those of `pages` that this
+        # Session opened itself; in a Host Context the others are the Host's.
+        self.registry = TabRegistry(pages, host_context=self.uses_host_context, ours=own_pages)
         # What `attach` should tell the caller beyond the page info, e.g. that a
         # stale Session was replaced. Consumed by the attach handler.
         self.attach_notices: list[str] = []
@@ -191,46 +219,18 @@ class Session:
         self.webmcp = False
         self.background = False
         self.headless = False
-        self.current_tab: int = 0
-        # The default tab's page closed or crashed outside the daemon, or
-        # `tab-close` closed it and only named tabs were left. Its index would
-        # otherwise slide onto a neighbour, and the next command would run on
-        # someone else's tab. Cleared only by select_page.
-        self._current_gone = False
-        # The tabs that commands are opening right now, by name (DEFAULT_TAB for
-        # `tab-new`), and the pages that arrived meanwhile and may be theirs.
-        # Such a page is in `pages`, but no command holds it yet.
-        self._opening: list[str] = []
-        self._arriving_pages: weakref.WeakSet = weakref.WeakSet()
         # Tabs that commands are about to open (DEFAULT_TAB for `open <url>` and `tab-new`), in use
         # before any has a page. Commands that want the same new name take its lock in turn, so it gets one page.
         self._wanted_tabs: list[str] = []
         # A `close --tab` kept the session only for those, so it ends if the last of them fails.
         self.close_waits_for_opens = False
         self._tab_locks: weakref.WeakValueDictionary[str, asyncio.Lock] = weakref.WeakValueDictionary()
-        # The pages that a `tab-new` still loads, and the popups of those, by the
-        # page that `tab-new` opened. The default tab goes to none of them on its own.
-        self._loading_pages: weakref.WeakKeyDictionary = weakref.WeakKeyDictionary()
-        # Moves of the default tab are numbered when they are asked for, so that a
-        # slow `tab-new` does not undo one asked for after it.
-        self._move_numbers = itertools.count(1)
-        self._last_move = 0
-        # Named tabs' pages, and the popups that came from them. The default
-        # tab never moves to one of these on its own.
-        self._named_callers_pages: weakref.WeakSet = weakref.WeakSet()
-        self._had_named_tabs = False
-        # New pages whose owner is still being looked up. A popup waits here for
-        # its opener's, since it inherits it.
+        # For each page that the registry has yet to place, what tells a popup of it that it has been.
         self._placing: dict[object, asyncio.Event] = {}
-        # Pages by the id of their main frame. A popup still names its opener's
-        # frame when the opener has closed and Patchright no longer knows it.
-        self._pages_by_frame: dict[str, object] = {}
         # The page of each command running in the default tab right now. The
         # default tab can move on to a popup before the command ends.
         self._default_command_pages: list = []
         self.link_clicks = LinkClicks()
-        # A renderer crash leaves page.is_closed() False, so crashes are remembered here.
-        self._crashed: weakref.WeakSet = weakref.WeakSet()
         self.tabs: dict[str, Tab] = {DEFAULT_TAB: Tab(DEFAULT_TAB)}
         # Whether anyone actually works in the implicit default tab. A session
         # opened only through `--tab` never touches it, and an untouched default
@@ -245,7 +245,6 @@ class Session:
         self._unclaimed_requests: list[dict] = []
         # By frame, the navigation that no server has answered yet.
         self._unanswered: weakref.WeakKeyDictionary[object, object] = weakref.WeakKeyDictionary()
-        self._known_pages: weakref.WeakSet = weakref.WeakSet()
         self.unreported_downloads: list = []
         # Pages of `open --no-downloads` and their popups.
         self._no_download_pages: weakref.WeakSet = weakref.WeakSet()
@@ -260,8 +259,6 @@ class Session:
         # Held while emulation changes and while it is applied to pages, so two
         # clients setting media at once can't leave pages disagreeing with it.
         self.emulation_lock = asyncio.Lock()
-        # The Profile a Launched Session runs on (None for Attached Sessions).
-        self.profile: Profile | None = None
         # Console capture is a session-wide opt-in, shared like its buffer.
         self._console_capture_enabled = False
         self._console_lock = asyncio.Lock()
@@ -286,6 +283,23 @@ class Session:
         self.highlights: dict[int, set[str]] = {}
         # BrowserContext.debugger, wrapped by the first debugger-* command.
         self.debugger: SessionDebugger | None = None
+
+    @property
+    def is_attached(self) -> bool:
+        return isinstance(self.mode, Attached)
+
+    @property
+    def uses_host_context(self) -> bool:
+        """The Host Context's pages, cookies and storage belong to the Host: Detach from it, never Close it."""
+        return isinstance(self.mode, Attached) and self.mode.host_context
+
+    @property
+    def profile(self) -> Profile | None:
+        return self.mode.profile if isinstance(self.mode, Launched) else None
+
+    @property
+    def pages(self) -> list:
+        return self.registry.pages
 
     # -- internal helpers ---------------------------------------------------
 
@@ -317,40 +331,55 @@ class Session:
         self.context.on("requestfailed", self._on_answered)
         for page in self.pages:
             self._watch_page(page)
-            self._known_pages.add(page)
-        self.context.on("page", lambda page: asyncio.ensure_future(self._on_new_page(page)))
+        self.context.on("page", self._on_page)
 
     def _watch_page(self, page) -> None:
         # Chrome reports pages a person, the page or the Host closed. A crashed
         # page is gone too: Patchright fails every later call on it, reload
         # included, so it is closed when the session may close it.
-        page.on("close", lambda *_: self._forget_page(page, outside=True))
+        page.on("close", lambda *_: self.registry.lost(page))
         page.on("crash", lambda *_: self._on_crash(page))
         page.on("download", self._on_download)
 
-    def _is_dead(self, page) -> bool:
-        return page.is_closed() or page in self._crashed
+    def _follow_once_addressed(self, page) -> None:
+        """Send the default tab to `page` when that has an address. All but a file's tab have one by now."""
+        if page.url:
+            self.registry.follow(page)
+            return
+
+        def on_navigated(*_):
+            if page.url:
+                page.remove_listener("framenavigated", on_navigated)
+                self.registry.follow(page)
+
+        page.on("framenavigated", on_navigated)
 
     def _on_crash(self, page) -> None:
-        self._crashed.add(page)
-        self._forget_page(page, outside=True)
-        if self.may_close_page(page):
+        self.registry.lost(page)
+        # Chrome reports it closed only if closing it works.
+        self._console_sessions.pop(id(page), None)
+        if not self.registry.is_host(page):
             asyncio.ensure_future(self._close_quietly(page))
 
     async def _close_quietly(self, page) -> None:
         with contextlib.suppress(Exception):
             await self._unattended(page.close())
 
-    async def _on_new_page(self, page):
-        # Before any await: a popup can close (or crash) while this runs.
+    def _on_page(self, page) -> None:
+        self.registry.arrive(page)
         self._watch_page(page)
-        if self._is_dead(page):
-            return
-        self._placing[page] = asyncio.Event()
+        if page.is_closed():
+            self.registry.lost(page)
+        else:
+            # Before the task starts: a download or a `detach` can come first.
+            self._placing[page] = asyncio.Event()
+            asyncio.ensure_future(self._on_new_page(page))
+
+    async def _on_new_page(self, page):
         link = None
         try:
             opener, link, named = await self._origin_of(page)
-            await self._take_in_page(page, opener, link, named)
+            await self._take_in_page(page, opener, named)
         finally:
             self._placed(page)
             if link is not None:
@@ -370,7 +399,7 @@ class Session:
             opener = None
         if opener is None:
             # An iframe's frame is not among these, so its popup stays unknown.
-            opener = self._pages_by_frame.get(info.get("openerFrameId"))
+            opener = self.registry.opener_with_frame(info.get("openerFrameId"))
         return opener, link, named
 
     async def _identify(self, page) -> tuple[dict, LinkClick | None, bool | None]:
@@ -378,7 +407,8 @@ class Session:
 
         Does nothing in a session where every page is the default caller's: no CDP session without a use for it.
         """
-        shared = self.uses_host_context or self._had_named_tabs or self._named_tab_opening
+        opening_named = any(name != DEFAULT_TAB for name in self.registry.opening_names)
+        shared = self.uses_host_context or self.registry.shared or opening_named
         # A popup inherits `--no-downloads`, also from an opener that has closed meanwhile.
         if not (shared or self.link_clicks.expects_tabs or self._no_download_pages):
             return {}, None, None
@@ -394,56 +424,23 @@ class Session:
             finally:
                 detach_soon(cdp)
             # A page's target has the id of its main frame, also after it went to another site.
-            self._pages_by_frame[info["targetId"]] = page
-            self._drop_old_openers()
+            self.registry.name_frame(page, info["targetId"])
             return info, link, named
         return {}, None, None
 
-    async def _take_in_page(self, page, opener, link: LinkClick | None, named: bool | None) -> None:
+    async def _take_in_page(self, page, opener, named: bool | None) -> None:
         if (placing := self._placing.get(opener)) is not None:
             await placing.wait()
-        if self.uses_host_context and opener is not None and opener in self.own_pages:
-            self.own_pages.add(page)
         self._inherit_refusal(page, opener)
-        tracked = page in self.pages
-        if not tracked:
-            # A link click already knows its tab, which has no opener after a Ctrl+click.
-            arriving = opener is None and named is None and bool(self._opening)
-            if arriving:
-                self._arriving_pages.add(page)
-            if named is None:
-                # A page without an opener: one that a command or a person
-                # opened, or a popup of an iframe whose page has closed. The last
-                # may be a named tab's, so it is not taken for the default's.
-                if opener is None:
-                    named = self._had_named_tabs or self._named_tab_opening
-                else:
-                    named = opener in self._named_callers_pages
-            if named:
-                self._named_callers_pages.add(page)
-            if opener is not None and (root := self._loading_pages.get(opener)) is not None:
-                self._loading_pages[page] = root
+        if self.registry.place(page, opener, named):
+            self._follow_once_addressed(page)
         self._placed(page)
         self._claim_requests(page)
-        if self._is_dead(page):
-            if page in self._crashed and self.may_close_page(page):
-                # Ownership is only known now, after the crash handler ran.
+        if not self.registry.is_open(page):
+            # It may have crashed before anyone knew that it is ours to close.
+            if not page.is_closed() and not self.registry.is_host(page):
                 asyncio.ensure_future(self._close_quietly(page))
             return
-        if not tracked:
-            # A named tab's page belongs to that tab. While the default tab's
-            # page is gone, a new page came from some other tab. Taking either
-            # would put the default caller on someone else's tab.
-            # A tab the Host opened is not the default caller's either. One that a
-            # command is opening is that command's to select, once it is ready, and
-            # a popup of one that still loads would take the default tab there early.
-            waits = arriving or page in self._loading_pages
-            if self._current_gone or named or waits or self._is_host_page(page):
-                self.pages.append(page)
-            else:
-                self.select_page(page)
-                if link is not None:
-                    link.followed = True
         # Emulate before the listener setup awaits, so a popup's own scripts
         # see the session's media features as early as possible.
         await self.apply_emulation(page)
@@ -455,7 +452,7 @@ class Session:
     async def apply_emulation(self, page) -> None:
         """Give `page` this Session's emulated media features, if any are set."""
         async with self.emulation_lock:
-            if self.emulation and not page.is_closed() and not self._is_host_page(page):
+            if self.emulation and not page.is_closed() and not self.registry.is_host(page):
                 await page.emulate_media(**self.emulation)
 
     async def start_console_capture(self) -> bool:
@@ -479,7 +476,7 @@ class Session:
     async def _start_page_console_capture(self, page, *, include_startup: bool = False) -> bool:
         # The Host's own tabs are not captured: Runtime.enable would mark them
         # as automated and record the person's own console output.
-        if self._is_host_page(page):
+        if self.registry.is_host(page):
             return True
         # Commands and the context's page event can race to attach to one page.
         async with self._console_lock:
@@ -512,7 +509,7 @@ class Session:
                         if include_startup:
                             self._console_sessions[id(page)] = cdp
                         await cdp.send("Runtime.enable")
-                        if page.is_closed():
+                        if not self.registry.is_open(page):
                             return False
                         self._console_sessions[id(page)] = cdp
                         active = True
@@ -549,12 +546,8 @@ class Session:
         )
         del self.console_messages[:-MAX_LOG_ENTRIES]
 
-    def _is_host_page(self, page) -> bool:
-        """A Page of the Host's own browsing: in a Host Context, one this Session did not open."""
-        return self.uses_host_context and page not in self.own_pages
-
     def _on_download(self, download) -> None:
-        if not self._is_host_page(download.page):
+        if not self.registry.is_host(download.page):
             self.unreported_downloads.append(download)
             # Refused now where that is known, so that a later `--no-downloads` leaves this download alone. A page
             # that is still being placed may be a popup that has not inherited it yet.
@@ -625,12 +618,11 @@ class Session:
 
     def _claim_requests(self, page) -> None:
         """Log the requests `page` made before it was known whose it is, or drop them if it is the Host's."""
-        self._known_pages.add(page)
         if not self._unclaimed_requests:
             return
         waiting = self._unclaimed_requests
         self._unclaimed_requests = [e for e in waiting if self._page_of(e["_request"]) is not page]
-        if not self._is_host_page(page):
+        if not self.registry.is_host(page):
             self.network_log += [e for e in waiting if self._page_of(e["_request"]) is page]
             self.network_log.sort(key=lambda e: e["id"])
             del self.network_log[:-MAX_LOG_ENTRIES]
@@ -648,9 +640,9 @@ class Session:
             # The Host's own browsing is not ours to record: its requests carry
             # their cookies, auth headers and form posts.
             page = self._page_of(req)
-            if page is None or (page not in self.own_pages and page not in self._known_pages):
+            if page is None or not self.registry.is_placed(page):
                 log = self._unclaimed_requests
-            elif self._is_host_page(page):
+            elif self.registry.is_host(page):
                 return
         request_id = next(self._request_ids)
         try:
@@ -714,7 +706,7 @@ class Session:
         """
         import asyncio
 
-        if page is not None and self._is_host_page(page):
+        if page is not None and self.registry.is_host(page):
             return
         action = self._pending_dialog_action
         self._pending_dialog_action = None
@@ -734,14 +726,7 @@ class Session:
     @property
     def page(self):
         pinned = self.active_tab.page
-        return pinned if pinned is not None else self._default_page
-
-    @property
-    def _default_page(self):
-        if self._current_gone or not self.pages:
-            return None
-        idx = max(0, min(self.current_tab, len(self.pages) - 1))
-        return self.pages[idx]
+        return pinned if pinned is not None else self.registry.default
 
     # -- per-tab state, proxied to the active tab ---------------------------
     #
@@ -828,15 +813,8 @@ class Session:
                     return existing
                 # Leaves the default tab's page alone: whatever it does meanwhile (a
                 # close outside, a tab-select) stands.
-                async with self._opening_page(name, background=background) as page:
-                    self._had_named_tabs = True
-                    tab = Tab(name, page)
-                    if self._is_dead(page):
-                        tab.gone = True
-                    elif page not in self.pages:
-                        self.pages.append(page)
-                    self.tabs[name] = tab
-                    self._named_callers_pages.add(page)
+                with self.registry.opening(name):
+                    tab = self.adopt_page(name, await self.new_page(background=background))
         return tab
 
     @property
@@ -858,59 +836,23 @@ class Session:
 
         Until then commands stay on the page the default tab has, however long the new one loads.
         """
-        move = next(self._move_numbers)
-        async with self._opening_page(DEFAULT_TAB) as page:
-            if page not in self.pages and not self._is_dead(page):
-                self.pages.append(page)
-            self._loading_pages[page] = page
+        move = self.registry.ask_move()
+        with self.registry.opening(DEFAULT_TAB):
+            page = await self.new_page()
+            loading = self.registry.start_loading(page)
         with self.default_tab_command(page):
             try:
                 yield page
             finally:
-                for loaded in [p for p, root in self._loading_pages.items() if root is page]:
-                    del self._loading_pages[loaded]
-                if move > self._last_move or self._current_gone:
-                    self.select_page(page, move)
-
-    @contextlib.asynccontextmanager
-    async def _opening_page(self, name: str, *, background: bool | None = None):
-        """Open a page for the tab `name`, and keep it from other commands until the block has given it to that tab."""
-        self._opening.append(name)
-        try:
-            page = await self.new_page(background=background)
-            self._arriving_pages.discard(page)
-            yield page
-        finally:
-            self._opening.remove(name)
-            if not self._opening:
-                self._arriving_pages.clear()
-            if not self._had_named_tabs and not self._named_tab_opening:
-                # Every named tab failed to open, so what arrived meanwhile was not one's.
-                self._named_callers_pages.clear()
-
-    @property
-    def _named_tab_opening(self) -> bool:
-        return any(name != DEFAULT_TAB for name in self._opening)
-
-    def named_owner(self, page) -> str | None:
-        """The name of the named tab that `page` belongs to, if any."""
-        return next((name for name, tab in self.tabs.items() if tab.page is page), None)
+                self.registry.finish_loading(loading, move)
 
     def is_opening(self, name: str) -> bool:
         return name in self._wanted_tabs
 
-    def may_be_opening(self, page) -> bool:
-        """Whether `page` may belong to a tab that a command is still opening."""
-        return page in self._arriving_pages
-
-    def adopt_page(self, name: str, page) -> None:
+    def adopt_page(self, name: str, page) -> Tab:
         """Make `page`, which no named tab owns, the named tab `name`."""
-        self._had_named_tabs = True
-        was_default = page is self._default_page
-        self.tabs[name] = Tab(name, page)
-        self._named_callers_pages.add(page)
-        if was_default:
-            self._move_default_near(self.pages.index(page))
+        tab = self.tabs[name] = Tab(name, self.registry.adopt(page, name))
+        return tab
 
     async def close_tab(self, name: str) -> bool:
         """Close one named tab's page. Returns whether any tab is still in use.
@@ -932,7 +874,7 @@ class Session:
         tab = self.tabs.pop(name)
         page = tab.page
         if page is not None:
-            self._forget_page(page)
+            self.registry.release(page)
             try:
                 await self._unattended(page.close())
             except Exception:
@@ -949,16 +891,17 @@ class Session:
         (the page Chrome launched with, in a session opened only through
         `--tab`). A tab that a command is still opening is in use too.
         """
-        named = {id(tab.page) for name, tab in self.tabs.items() if name != DEFAULT_TAB and not tab.gone}
-        wanted = set(self._wanted_tabs)
-        opening = {name for name in wanted - {DEFAULT_TAB} if name not in self.tabs or self.tabs[name].gone}
-        # The default tab counts once, and `_opening` already has it while `tab-new` gets its page.
-        wants_default = int(DEFAULT_TAB in wanted and DEFAULT_TAB not in self._opening)
-        in_use = len(named) + len(opening) + self._opening.count(DEFAULT_TAB)
+        registry = self.registry
+        # Named tabs that are open or about to be. The default tab counts once, and `opening_names`
+        # already has it while `tab-new` gets its page.
+        named = {name for name, tab in self.tabs.items() if name != DEFAULT_TAB and not tab.gone}
+        named |= set(self._wanted_tabs) - {DEFAULT_TAB}
+        in_use = len(named) + registry.opening_names.count(DEFAULT_TAB)
+        wants_default = int(DEFAULT_TAB in self._wanted_tabs and DEFAULT_TAB not in registry.opening_names)
         # A page that arrived while a tab opens is probably that tab's, counted above.
-        others = sum(1 for page in self.pages if id(page) not in named and page not in self._arriving_pages)
-        # `_loading_pages`: a `tab-new` whose page is still loading.
-        if self.default_in_use or self._loading_pages:
+        others = sum(1 for p in self.pages if registry.name_of(p) is None and not registry.may_be_opening(p))
+        # `is_loading`: a `tab-new` whose page is still loading.
+        if self.default_in_use or registry.is_loading:
             # The pages in `others` are the default tab's, and already count for it.
             return in_use + others or wants_default, 0
         return in_use + wants_default, others
@@ -975,7 +918,7 @@ class Session:
     def default_tab_needs(self, page) -> bool:
         """Whether the default tab's callers work on `page`, or one of their commands still runs there."""
         held = self._default_command_pages
-        return page in held or (page is self._default_page and (self.default_in_use or bool(held)))
+        return page in held or (page is self.registry.default and (self.default_in_use or bool(held)))
 
     def note_default_tab_use(self, succeeded: bool, pageless: bool) -> None:
         """Record that a command just worked in the default tab, if it really did.
@@ -987,83 +930,10 @@ class Session:
         counts only when it succeeded, since only then did it give the tab one.
         """
         page = self.page
-        if page is None or self._is_dead(page):
+        if page is None or not self.registry.is_open(page):
             return
         if succeeded or not pageless:
             self.default_in_use = True
-
-    def select_page(self, page, move: int | None = None) -> None:
-        """Make `page` the default tab's page, tracking it first if it is new. `move` is its number if it has one."""
-        if self._is_dead(page):
-            return
-        self._last_move = max(self._last_move, move or next(self._move_numbers))
-        if page not in self.pages:
-            self.pages.append(page)
-        self.current_tab = self.pages.index(page)
-        self._current_gone = False
-        if self.named_owner(page) is None:
-            self._named_callers_pages.discard(page)
-
-    def _forget_page(self, page, *, outside: bool = False) -> None:
-        """Stop tracking `page`. Every removal goes through here; idempotent.
-
-        When a command closed the default tab's page, the default tab moves on
-        (see _move_default_near). `outside` means Chrome reported it closed or
-        crashed instead: then the default tab does not move, and a named tab on
-        it is marked gone.
-        """
-        self._console_sessions.pop(id(page), None)
-        for frame in [frame for frame, known in self._pages_by_frame.items() if known is page]:
-            # Last in line to be dropped: those that closed first go first.
-            self._pages_by_frame[frame] = self._pages_by_frame.pop(frame)
-        self._drop_old_openers(page)
-        if outside:
-            for tab in self.tabs.values():
-                if tab.page is page:
-                    tab.gone = True
-        if page not in self.pages:
-            return
-        removed_index = self.pages.index(page)
-        self.pages.remove(page)
-        if removed_index == self.current_tab and not self._current_gone:
-            if outside:
-                self._current_gone = True
-            else:
-                self._move_default_near(removed_index)
-        # Follow the page current_tab pointed at. Clamping alone silently
-        # reassigns the default caller to its neighbour when an earlier page
-        # is the one that went.
-        elif removed_index < self.current_tab:
-            self.current_tab -= 1
-        self.current_tab = max(0, min(self.current_tab, len(self.pages) - 1))
-
-    def _drop_old_openers(self, closing=None) -> None:
-        """Forget all but the latest closed pages. `closing` is a page that is about to close."""
-        closed = [frame for frame, page in self._pages_by_frame.items() if page is closing or self._is_dead(page)]
-        for frame in closed[:-MAX_CLOSED_OPENERS]:
-            del self._pages_by_frame[frame]
-
-    def _move_default_near(self, index: int) -> None:
-        """Move the default tab to the first eligible page from `index` on, else the last before it.
-
-        Eligible is a page this session opened that did not come from a named
-        tab and that no `tab-new` still loads. Without one the default tab has no page, and the caller picks.
-        """
-        candidates = itertools.chain(range(index, len(self.pages)), range(index - 1, -1, -1))
-        successor = next(
-            (
-                i
-                for i in candidates
-                if self.pages[i] not in self._named_callers_pages
-                and self.pages[i] not in self._loading_pages
-                and not self._is_host_page(self.pages[i])
-            ),
-            None,
-        )
-        if successor is None:
-            self._current_gone = True
-        else:
-            self.current_tab = successor
 
     @property
     def is_isolated_attached(self) -> bool:
@@ -1120,9 +990,8 @@ class Session:
         else:
             opening = self.context.new_page()
         page = await self._unless_closed(opening)
-        self.own_pages.add(page)
-        if page in self._crashed:
-            # It crashed before it was ours, so the crash handler could not close it.
+        if self.registry.claim(page).closed:
+            # If it crashed, that was before it was ours, so the crash handler could not close it.
             await self._close_quietly(page)
             return page
         # The context's "page" handler applies this too, but runs as a task;
@@ -1131,10 +1000,6 @@ class Session:
         if self._console_capture_enabled:
             await self._start_page_console_capture(page, include_startup=True)
         return page
-
-    def may_close_page(self, page) -> bool:
-        """Whether this Session may close `page` -- in a Host Context, only its own."""
-        return not self.uses_host_context or page in self.own_pages
 
     async def detach(self) -> None:
         """Detach: let go of the browser, leaving everything the Host owns untouched.
@@ -1151,13 +1016,13 @@ class Session:
                     while self._placing:
                         await next(iter(self._placing.values())).wait()
             for page in list(self.pages):
-                if page in self.own_pages:
+                if not self.registry.is_host(page):
                     try:
                         await self._unattended(page.close())
                     except Exception:
                         pass
-        if self.browser is not None:
-            await self._unattended(_disconnect_quietly(self.browser))
+        if isinstance(self.mode, Attached):
+            await self._unattended(_disconnect_quietly(self.mode.browser))
 
     async def end(self) -> None:
         """End the Session the strongest way it is allowed to.
@@ -1172,8 +1037,8 @@ class Session:
             await self._unattended(self.context.close())
         except Exception:
             pass
-        if self.browser is not None:
-            await self._unattended(_disconnect_quietly(self.browser))
+        if isinstance(self.mode, Attached):
+            await self._unattended(_disconnect_quietly(self.mode.browser))
 
     def debugging(self) -> bool:
         """Whether the debugger is armed or holds a call."""
@@ -1392,11 +1257,10 @@ def _is_stale(session: Session) -> bool:
     """
     if session.browser_ended:
         return True
-    browser = session.browser
-    if browser is None:
+    if not isinstance(session.mode, Attached):
         return False
     try:
-        return not browser.is_connected()
+        return not session.mode.browser.is_connected()
     except Exception:
         return True
 
@@ -1436,15 +1300,16 @@ def _with_notices(session: Session, result: dict) -> dict:
 
 def _check_reattach(session: Session, cdp_endpoint: str, use_host: bool) -> None:
     """Refuse an `attach` that the already-open Session under that name cannot honour."""
-    if not session.is_attached:
+    mode = session.mode
+    if not isinstance(mode, Attached):
         raise ValueError(
             f"Session '{session.name}' was started with `open`, not attached. "
             "Pick another -s name for the attach, or `close` this session first."
         )
-    if session.cdp_endpoint != cdp_endpoint or session.uses_host_context != use_host:
-        mode = "host" if session.uses_host_context else "new"
+    if mode.endpoint != cdp_endpoint or mode.host_context != use_host:
         raise ValueError(
-            f"Session '{session.name}' is already attached to {session.cdp_endpoint} with --context={mode}. "
+            f"Session '{session.name}' is already attached to {mode.endpoint} "
+            f"with --context={'host' if mode.host_context else 'new'}. "
             "Run `detach` first to attach it differently."
         )
 
@@ -2002,13 +1867,15 @@ class DaemonState:
         existing = self.sessions.get(name)
         ended = None
         if existing is not None:
-            if _is_stale(existing) and existing.is_attached:
-                if not cdp_endpoint:
-                    raise AttachedBrowserEnded(existing)
-                # Replaced only once attached: after an attach that fails, an `open` must still find it.
-                ended = existing
-            elif _is_stale(existing):
-                await self._drop_stale(name, existing, notices)
+            if _is_stale(existing):
+                match existing.mode:
+                    case Attached() if not cdp_endpoint:
+                        raise AttachedBrowserEnded(existing)
+                    case Attached():
+                        # Replaced only once attached: after an attach that fails, an `open` must still find it.
+                        ended = existing
+                    case _:
+                        await self._drop_stale(name, existing, notices)
             else:
                 if cdp_endpoint:
                     _check_reattach(existing, cdp_endpoint, use_host)
@@ -2084,12 +1951,12 @@ class DaemonState:
         if use_host:
             host_key = await _resolve_host_key(cdp_endpoint, cdp_headers)
             for other_name, other in list(self.sessions.items()):
-                if not (other.uses_host_context and other.host_key == host_key):
+                if not (isinstance(other.mode, Attached) and other.mode.host_context):
                     continue
-                if _is_stale(other):
+                if other.mode.host_key != host_key or _is_stale(other):
                     continue
                 raise ValueError(
-                    f"Session '{other_name}' already uses this Host Context ({other.cdp_endpoint}). "
+                    f"Session '{other_name}' already uses this Host Context ({other.mode.endpoint}). "
                     "Run more callers as --tab on that session, or attach with --context=new."
                 )
 
@@ -2153,19 +2020,17 @@ class DaemonState:
                 name,
                 context,
                 list(pages),
-                browser=attached_browser,
-                is_attached=cdp_endpoint is not None,
-                uses_host_context=use_host,
-                cdp_endpoint=cdp_endpoint,
-                host_key=host_key,
+                mode=(
+                    Attached(cdp_endpoint, attached_browser, host_context=use_host, host_key=host_key)
+                    if cdp_endpoint
+                    else Launched(chosen)
+                ),
+                own_pages=created_pages,
                 browser_context_id=bc_id,
             )
-            for created in created_pages:
-                session.own_pages.add(created)
             session.attach_notices = notices
             session.network_guard = guard
             session.webmcp = webmcp and not cdp_endpoint
-            session.profile = chosen
             session.background = background and not cdp_endpoint
             session.headless = use_headless and not cdp_endpoint
             await session.setup_listeners()
@@ -2271,8 +2136,8 @@ class DaemonState:
             self._release_profile(session.profile)
         await session.detach()
         why = (
-            f"its connection to {session.cdp_endpoint} had dropped (the browser was probably restarted)"
-            if session.is_attached
+            f"its connection to {session.mode.endpoint} had dropped (the browser was probably restarted)"
+            if isinstance(session.mode, Attached)
             else "its browser had ended (closed or crashed)"
         )
         notices.append(f"Replaced stale session '{name}': {why}.")
@@ -2703,7 +2568,7 @@ async def _open_in_default_tab(session: Session, url: str, options: dict):
     """Load `url` in the default tab of a Session that is already running, and return the page it is in."""
     page = session.page
     # The Host's own page is someone else's browsing, which nobody asked to replace.
-    if page is None or not session.may_close_page(page):
+    if page is None or session.registry.is_host(page):
         async with session.opening_default_page() as page:
             await _open_in(session, page, url, options)
     else:
@@ -2948,7 +2813,7 @@ def _new_tab_lines(session: Session, opener, opened) -> list[str]:
         adopt = f", or `--tab=<new-name> adopt {session.pages.index(opened)}` to work in the new tab"
         lines.append(
             "- This tab stays on its page; run `goto <url>` to open that address here"
-            + ("" if session._is_host_page(opened) else adopt)
+            + ("" if session.registry.is_host(opened) else adopt)
         )
     return lines
 
@@ -3049,7 +2914,7 @@ async def cmd_click(session: Session, page, args: list, options: dict, cwd: str 
             )
         _check_new_tab(check_error_page, opened, "click")
     if link is not None:
-        session.push_history((opened if opened is not None and link.followed else page).url)
+        session.push_history((opened if opened is not None and session.page is opened else page).url)
     return await _page_and_tab(session, page, opened, unlisted, cwd)
 
 
@@ -3895,13 +3760,12 @@ async def cmd_mousewheel(
 
 @register("tab-list")
 async def cmd_tab_list(session: Session, page, args: list, options: dict, cwd: str | None, state: DaemonState) -> dict:
-    owners = {id(tab.page): name for name, tab in session.tabs.items() if tab.page is not None}
     lines = ["### Tabs"]
     data = []
     for i, p in enumerate(session.pages):
         active = p is session.page
         marker = " *" if active else ""
-        owner = owners.get(id(p))
+        owner = session.registry.name_of(p)
         label = f" ({owner})" if owner else ""
         try:
             t = await p.title()
@@ -3911,7 +3775,7 @@ async def cmd_tab_list(session: Session, page, args: list, options: dict, cwd: s
         data.append({"index": i, "title": t, "url": p.url, "active": active})
     ended = _is_stale(session)
     if not data:
-        step = f"`{_restart_step(session)}` starts the browser again" if ended else "`open <url>` opens one"
+        step = f"`{session.mode.restart_step}` starts the browser again" if ended else "`open <url>` opens one"
         lines.append(f"  0 tabs in this session ({step})")
     return {"success": True, "output": "\n".join(lines), "data": data, "browser_ended": ended}
 
@@ -3939,8 +3803,7 @@ def _still_opening_reply(idx: int) -> dict:
 async def cmd_tab_close(session: Session, page, args: list, options: dict, cwd: str | None, state: DaemonState) -> dict:
     name = session.active_tab.name
     if not args and name != DEFAULT_TAB:
-        # current_tab is the default tab's index, not this caller's page, so
-        # closing it would close the page another caller is working in.
+        # Without an index it closes the default tab's page, not this caller's.
         return {
             "success": False,
             "output": (
@@ -3951,21 +3814,21 @@ async def cmd_tab_close(session: Session, page, args: list, options: dict, cwd: 
     if not session.pages:
         return _no_page_reply()
     if not args and session.page is None:
-        # current_tab already points at a neighbour; closing it would close someone else's tab.
+        # No other page is the default tab's, so there is none to close without an index.
         return _gone_reply()
-    idx = int(args[0]) if args else session.current_tab
+    idx = int(args[0]) if args else session.pages.index(session.page)
     if not (0 <= idx < len(session.pages)):
         return {"success": False, "output": f"Invalid tab index: {idx}"}
 
     page = session.pages[idx]
-    if not session.may_close_page(page):
+    if session.registry.is_host(page):
         return {
             "success": False,
             "output": f"Tab {idx} belongs to the Host; this session uses the Host Context and only closes its own.",
         }
-    if session.may_be_opening(page):
+    if session.registry.may_be_opening(page):
         return _still_opening_reply(idx)
-    owner = session.named_owner(page)
+    owner = session.registry.name_of(page)
     if owner is not None and owner != name:
         # Indexes shift when any caller opens or closes a tab, so this one may
         # have meant another page when the caller read it.
@@ -3982,7 +3845,7 @@ async def cmd_tab_close(session: Session, page, args: list, options: dict, cwd: 
         await session.close_tab(owner)
         return {"success": True, "output": f"Tab {idx} closed (was tab '{owner}')."}
 
-    session._forget_page(page)
+    session.registry.release(page)
     await page.close()
     return {"success": True, "output": f"Tab {idx} closed."}
 
@@ -4006,9 +3869,9 @@ async def cmd_tab_select(
     if not (0 <= idx < len(session.pages)):
         return {"success": False, "output": f"Invalid tab index: {idx}"}
     target = session.pages[idx]
-    if session.may_be_opening(target):
+    if session.registry.may_be_opening(target):
         return _still_opening_reply(idx)
-    owner = session.named_owner(target)
+    owner = session.registry.name_of(target)
     if owner is not None:
         return {
             "success": False,
@@ -4017,7 +3880,7 @@ async def cmd_tab_select(
                 f"help: run `--tab={owner} <command>` to work in it"
             ),
         }
-    session.select_page(target)
+    session.registry.select(target)
     with session.default_tab_command(target):
         await target.bring_to_front()
         return await _page_info(session, cwd)
@@ -4487,7 +4350,7 @@ _EMULATED_MEDIA = {
 
 async def _emulate_on_all_pages(session: Session, **features: str) -> None:
     for p in list(session.pages):
-        if p.is_closed() or session._is_host_page(p):
+        if p.is_closed() or session.registry.is_host(p):
             continue
         try:
             await p.emulate_media(**features)
@@ -5721,11 +5584,11 @@ async def _adopt(session: Session, name: str, idx: int, cwd: str | None) -> dict
     if not (0 <= idx < len(session.pages)):
         return refuse(f"Invalid tab index: {idx}")
     page = session.pages[idx]
-    if session._is_host_page(page):
+    if session.registry.is_host(page):
         return refuse(f"Tab {idx} belongs to the Host; adopt only takes tabs this session opened.")
-    if session.may_be_opening(page):
+    if session.registry.may_be_opening(page):
         return _still_opening_reply(idx)
-    owner = session.named_owner(page)
+    owner = session.registry.name_of(page)
     if owner is not None:
         return refuse(f"Tab {idx} is already the named tab '{owner}'.\nhelp: run `--tab={owner} <command>` to use it")
     if session.default_tab_needs(page):
@@ -5912,16 +5775,8 @@ def _ignored_open_flags(state: DaemonState, msg: dict) -> list[str]:
     return notes
 
 
-def _restart_step(session: Session) -> str:
-    """The command that starts a Session again whose browser has ended."""
-    if not session.is_attached:
-        return "open [url]"
-    mode = " --context=host" if session.uses_host_context else ""
-    return f"attach --cdp={session.cdp_endpoint}{mode}"
-
-
 def _ended_message(session: Session) -> str:
-    step = _restart_step(session)
+    step = session.mode.restart_step
     return f"The browser of session '{session.name}' has ended.\nhelp: run `{step}` to start the session again"
 
 

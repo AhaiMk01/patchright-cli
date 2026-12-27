@@ -6,6 +6,8 @@ from unittest.mock import AsyncMock, MagicMock
 import pytest
 
 from patchright_cli.daemon import DaemonState, Session, handle_command
+from tests.ref_helpers import use_link, use_refs
+from tests.session_helpers import attached
 
 
 class _Page:
@@ -25,6 +27,9 @@ class _Page:
     def remove_listener(self, event, handler):
         self._handlers.get(event, []).remove(handler)
 
+    def listens_to(self, event) -> bool:
+        return bool(self._handlers.get(event))
+
     def is_closed(self) -> bool:
         return False
 
@@ -33,9 +38,11 @@ class _Page:
             handler(self)
 
 
-async def _state(*urls: str) -> tuple[DaemonState, Session, list[_Page]]:
+async def _state(*urls: str, host_has: int | None = None) -> tuple[DaemonState, Session, list[_Page]]:
+    """With `host_has`, a session in a Host Context where the first so many pages are the Host's."""
     pages = [_Page(u) for u in urls]
-    session = Session("default", MagicMock(), list(pages))
+    mode = attached(host=True) if host_has is not None else None
+    session = Session("default", MagicMock(), pages, mode, own_pages=pages[host_has or 0 :])
     await session.setup_listeners()
     state = MagicMock(spec=DaemonState)
     state.sessions = {"default": session}
@@ -65,7 +72,7 @@ async def _run(state, command, args=None, **options):
 @pytest.mark.parametrize("event", ["close", "crash"])
 async def test_a_page_gone_outside_the_daemon_leaves_tab_list(event):
     state, session, (a, b, c) = await _state("https://a.test", "https://b.test", "https://c.test")
-    session.current_tab = 2
+    session.registry.select(session.pages[2])
     a.fire(event)
     listed = (await _run(state, "tab-list"))["data"]
     assert [t["url"] for t in listed] == ["https://b.test", "https://c.test"]
@@ -76,7 +83,7 @@ async def test_a_page_gone_outside_the_daemon_leaves_tab_list(event):
 @pytest.mark.parametrize("event", ["close", "crash"])
 async def test_the_default_tab_does_not_slide_onto_a_neighbour(event):
     state, session, (a, b) = await _state("https://a.test", "https://b.test")
-    session.current_tab = 1
+    session.registry.select(b)
     b.fire(event)
     reply = await _run(state, "title")
     assert reply["success"] is False and reply["code"] == "target_closed"
@@ -108,7 +115,7 @@ async def test_the_last_page_gone_outside_leaves_an_open_session_without_pages()
 @pytest.mark.asyncio
 async def test_tab_close_still_moves_the_default_tab_to_the_next_page():
     state, session, (a, b) = await _state("https://a.test", "https://b.test")
-    session.current_tab = 1
+    session.registry.select(b)
     assert (await _run(state, "tab-close", ["1"]))["success"] is True
     b.fire("close")
     assert (await _run(state, "title"))["output"] == "https://a.test"
@@ -122,7 +129,7 @@ def _page_event_handler(session):
 @pytest.mark.asyncio
 async def test_opening_a_named_tab_keeps_the_default_tab_off_a_neighbour():
     state, session, (a, b) = await _state("https://a.test", "https://b.test")
-    session.current_tab = 1
+    session.registry.select(b)
     b.fire("close")
     _opens(session, _Page("https://inbox.test"))
     assert (await _run(state, "open", tab="inbox"))["success"] is True
@@ -134,7 +141,7 @@ async def test_opening_a_named_tab_keeps_the_default_tab_off_a_neighbour():
 @pytest.mark.asyncio
 async def test_a_popup_does_not_become_the_default_tab_while_its_page_is_gone():
     state, session, (a, b) = await _state("https://a.test", "https://b.test")
-    session.current_tab = 1
+    session.registry.select(b)
     b.fire("close")
     _page_event_handler(session)(_Page("https://popup.test"))
     await asyncio.sleep(0)
@@ -177,13 +184,26 @@ async def test_a_gone_named_tab_does_not_keep_the_browser_open():
 @pytest.mark.asyncio
 async def test_tab_close_by_index_works_while_the_default_page_is_gone():
     state, session, (a, b, c) = await _state("https://a.test", "https://b.test", "https://c.test")
-    session.current_tab = 2
+    session.registry.select(c)
     c.fire("close")
     refused = await _run(state, "tab-close")
     assert refused["success"] is False and refused["code"] == "target_closed"
     b.close.assert_not_awaited()
     assert (await _run(state, "tab-close", ["0"]))["success"] is True
     a.close.assert_awaited_once()
+
+
+@pytest.mark.asyncio
+async def test_tab_close_without_an_index_closes_nothing_when_its_page_closes_just_before(monkeypatch):
+    state, _, (a, b) = await _state("https://a.test", "https://b.test")
+
+    async def closes_meanwhile(*_):
+        a.fire("close")
+
+    monkeypatch.setattr("patchright_cli.daemon._draw_action_callout", closes_meanwhile)
+    refused = await _run(state, "tab-close")
+    assert refused["success"] is False and refused["code"] == "target_closed"
+    b.close.assert_not_awaited()
 
 
 @pytest.mark.asyncio
@@ -208,7 +228,7 @@ async def test_a_page_that_closed_before_the_session_saw_it_is_not_tracked():
 @pytest.mark.asyncio
 async def test_open_with_a_url_gives_a_default_tab_whose_page_is_gone_a_new_one():
     state, session, (a, b) = await _state("https://a.test", "https://b.test")
-    session.current_tab = 1
+    session.registry.select(b)
     b.fire("close")
     c = _Page("https://c.test")
     c.goto = AsyncMock()
@@ -237,7 +257,7 @@ def _opens_then(session, page, during):
 @pytest.mark.parametrize("closes", ["after-page-event", "before-page-event"])
 async def test_the_default_page_closing_while_a_named_tab_opens_still_counts(closes):
     state, session, (a, b) = await _state("https://a.test", "https://b.test")
-    session.current_tab = 1
+    session.registry.select(b)
     inbox = _Page("https://inbox.test")
     if closes == "before-page-event":
 
@@ -264,7 +284,7 @@ async def test_the_default_page_closing_while_a_named_tab_opens_still_counts(clo
 @pytest.mark.asyncio
 async def test_a_tab_select_while_a_named_tab_opens_is_kept():
     state, session, (a, b) = await _state("https://a.test", "https://b.test")
-    session.current_tab = 1
+    session.registry.select(b)
 
     async def select_a():
         assert (await _run(state, "tab-select", ["0"]))["success"] is True
@@ -292,8 +312,7 @@ async def test_a_named_tab_whose_page_closed_while_opening_is_not_open():
 @pytest.mark.asyncio
 async def test_a_host_popup_that_crashes_during_the_opener_lookup_is_dropped_and_closed():
     ours = _Page("https://ours.test")
-    session = Session("default", MagicMock(), [ours], uses_host_context=True)
-    session.own_pages.add(ours)
+    session = Session("default", MagicMock(), [ours], attached(host=True), own_pages=[ours])
     await session.setup_listeners()
     popup = _Page("https://popup.test")
 
@@ -329,7 +348,7 @@ async def test_a_task_bound_in_one_session_does_not_reach_a_reopened_one():
 @pytest.mark.asyncio
 async def test_a_host_named_tab_page_that_crashes_while_opening_is_closed():
     host = _Page("https://host.test")
-    session = Session("default", MagicMock(), [host], uses_host_context=True)
+    session = Session("default", MagicMock(), [host], attached(host=True))
     await session.setup_listeners()
     inbox = _Page("https://inbox.test")
     inbox.opener = AsyncMock(return_value=None)
@@ -347,7 +366,7 @@ async def test_a_host_named_tab_page_that_crashes_while_opening_is_closed():
 
 @pytest.mark.asyncio
 async def test_tab_close_without_an_index_from_a_named_tab_leaves_the_default_page():
-    """Issue #46: current_tab is the default tab's index, not the named tab's page."""
+    """Issue #46: without an index it means the default tab's page, not the named tab's."""
     state, session, (a,) = await _state("https://a.test")
     inbox = _Page("https://inbox.test")
     _opens(session, inbox)
@@ -382,11 +401,9 @@ async def _with_named_tab(state, session, name="inbox"):
 @pytest.mark.asyncio
 @pytest.mark.parametrize("order", [["mine", "inbox", "spare"], ["spare", "inbox", "mine"]])
 async def test_closing_the_default_page_skips_named_tabs(order):
-    state, session, (mine, spare) = await _state("https://mine.test", "https://spare.test")
-    inbox = await _with_named_tab(state, session)
-    pages = {"mine": mine, "inbox": inbox, "spare": spare}
-    session.pages = [pages[name] for name in order]
-    session.select_page(mine)
+    state, session, pages = await _state(*[f"https://{name}.test" for name in order])
+    session.adopt_page("inbox", pages[1])
+    session.registry.select(pages[order.index("mine")])
     assert (await _run(state, "tab-close"))["success"] is True
     assert (await _run(state, "title"))["output"] == "https://spare.test"
 
@@ -550,10 +567,8 @@ async def test_adopting_the_page_of_an_unused_default_tab_moves_that_tab_off_it(
 
 @pytest.mark.asyncio
 async def test_adopt_refuses_a_tab_of_the_host():
-    state, session, (theirs, ours) = await _state("https://theirs.test", "https://ours.test")
-    session.uses_host_context = True
-    session.own_pages.add(ours)
-    session.select_page(ours)
+    state, session, (theirs, ours) = await _state("https://theirs.test", "https://ours.test", host_has=1)
+    session.registry.select(ours)
     reply = await _run(state, "adopt", ["0"], tab="work")
     assert reply["success"] is False and "belongs to the Host" in reply["output"]
 
@@ -610,10 +625,8 @@ async def test_a_page_that_arrived_while_a_named_tab_opened_can_be_selected_afte
 
 @pytest.mark.asyncio
 async def test_closing_our_page_does_not_move_the_default_tab_to_a_page_of_the_host():
-    state, session, (theirs, ours) = await _state("https://theirs.test", "https://ours.test")
-    session.uses_host_context = True
-    session.own_pages.add(ours)
-    session.select_page(ours)
+    state, session, (theirs, ours) = await _state("https://theirs.test", "https://ours.test", host_has=1)
+    session.registry.select(ours)
     assert (await _run(state, "tab-close"))["success"] is True
     assert (await _run(state, "title"))["code"] == "target_closed"
     theirs.title.assert_not_awaited()
@@ -855,8 +868,7 @@ def _frames(session, frames):
 @pytest.mark.asyncio
 async def test_a_host_sessions_popup_is_ours_when_its_opener_closed_before_it_loaded():
     """Issue #81: Patchright no longer knows a closed opener, but Chrome still names its frame."""
-    state, session, _ = await _state("https://theirs.test")
-    session.uses_host_context = True
+    state, session, _ = await _state("https://theirs.test", host_has=1)
     ours, popup, theirs = _Page("https://ours.test"), _Page("https://popup.test"), _Page("https://theirs-popup.test")
     _frames(session, {ours: ("F1", None), popup: ("F2", "F1"), theirs: ("F3", "unknown")})
     _opens(session, ours)
@@ -883,9 +895,9 @@ async def _popup_page(session, page):
 
 @pytest.mark.asyncio
 async def test_a_session_remembers_only_the_latest_closed_openers(monkeypatch):
-    monkeypatch.setattr("patchright_cli.daemon.MAX_CLOSED_OPENERS", 2)
+    monkeypatch.setattr("patchright_cli.tabs.MAX_CLOSED_OPENERS", 2)
     _, session, _ = await _state("https://mine.test")
-    session._had_named_tabs = True
+    session.registry.shared = True
     oldest, *pages = [_Page(f"https://{n}.test") for n in range(6)]
     _frames(session, {page: (f"F{n}", None) for n, page in enumerate([oldest, *pages])})
     await _popup_page(session, oldest)
@@ -896,7 +908,7 @@ async def test_a_session_remembers_only_the_latest_closed_openers(monkeypatch):
             oldest.fire("close")  # opened first, closed among the last
         page.is_closed = lambda: True
         page.fire("close")
-    assert list(session._pages_by_frame) == ["F0", "F4"]
+    assert [n for n in range(6) if session.registry.opener_with_frame(f"F{n}")] == [0, 4]
 
 
 @pytest.mark.asyncio
@@ -972,10 +984,10 @@ async def test_a_command_stays_on_its_page_until_tab_new_has_loaded_its_url(fail
 
 
 @pytest.mark.asyncio
-async def test_detach_closes_our_popup_that_has_only_just_arrived():
+@pytest.mark.parametrize("ticks", [0, 1], ids=["at once", "later"])
+async def test_detach_closes_our_popup_that_has_only_just_arrived(ticks):
     ours, popup = _Page("https://ours.test"), _Page("https://popup.test")
-    session = Session("default", MagicMock(), [ours], uses_host_context=True)
-    session.own_pages.add(ours)
+    session = Session("default", MagicMock(), [ours], attached(host=True), own_pages=[ours])
     await session.setup_listeners()
     popup.opener = AsyncMock(return_value=ours)
     answer = asyncio.Event()
@@ -986,11 +998,10 @@ async def test_detach_closes_our_popup_that_has_only_just_arrived():
 
     session.context.new_cdp_session = new_cdp_session
     _page_event_handler(session)(popup)
-    await asyncio.sleep(0)
-    detaching = asyncio.ensure_future(session.detach())
-    await asyncio.sleep(0)
-    answer.set()
-    await detaching
+    for _ in range(ticks):
+        await asyncio.sleep(0)
+    asyncio.get_running_loop().call_later(0.01, answer.set)
+    await session.detach()
     popup.close.assert_awaited_once()
 
 
@@ -998,8 +1009,7 @@ async def test_detach_closes_our_popup_that_has_only_just_arrived():
 async def test_detach_does_not_wait_forever_for_a_tab_that_is_never_known(monkeypatch):
     monkeypatch.setattr("patchright_cli.daemon.PLACING_SECONDS", 0.05)
     ours, popup = _Page("https://ours.test"), _Page("https://popup.test")
-    session = Session("default", MagicMock(), [ours], uses_host_context=True)
-    session.own_pages.add(ours)
+    session = Session("default", MagicMock(), [ours], attached(host=True), own_pages=[ours])
     await session.setup_listeners()
     _slow_popup(session, ours)
     await asyncio.sleep(0)
@@ -1073,8 +1083,7 @@ async def test_adopt_refuses_a_tab_that_tab_new_is_still_describing():
 @pytest.mark.asyncio
 async def test_detach_also_waits_for_a_popup_that_arrives_meanwhile():
     ours = _Page("https://ours.test")
-    session = Session("default", MagicMock(), [ours], uses_host_context=True)
-    session.own_pages.add(ours)
+    session = Session("default", MagicMock(), [ours], attached(host=True), own_pages=[ours])
     await session.setup_listeners()
     first, first_found = _slow_popup(session, ours)
     detaching = asyncio.ensure_future(session.detach())
@@ -1144,9 +1153,9 @@ async def test_a_popup_of_a_loaded_tab_is_followed_while_another_tab_new_loads()
 
 @pytest.mark.asyncio
 async def test_closed_openers_stay_bounded_when_chrome_names_them_late(monkeypatch):
-    monkeypatch.setattr("patchright_cli.daemon.MAX_CLOSED_OPENERS", 2)
+    monkeypatch.setattr("patchright_cli.tabs.MAX_CLOSED_OPENERS", 2)
     _, session, _ = await _state("https://mine.test")
-    session._had_named_tabs = True
+    session.registry.shared = True
     pages = [_Page(f"https://{n}.test") for n in range(5)]
     _frames(session, {page: (f"F{n}", None) for n, page in enumerate(pages)})
     answer_now, named = session.context.new_cdp_session, asyncio.Event()
@@ -1165,4 +1174,89 @@ async def test_closed_openers_stay_bounded_when_chrome_names_them_late(monkeypat
     named.set()
     for _ in range(5):
         await asyncio.sleep(0)
-    assert len(session._pages_by_frame) == 2
+    assert [n for n in range(5) if session.registry.opener_with_frame(f"F{n}")] == [3, 4]
+
+
+def _closes(page):
+    page.is_closed = lambda: True
+    page.fire("close")
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("last", ["the page", "its target"])
+async def test_a_click_on_a_link_to_a_file_leaves_the_default_tab_on_the_page_with_the_link(last):
+    """Issue #111: on a busy computer the session takes in a file's tab before Chrome closes it."""
+    state, session, (mine,) = await _state("https://mine.test")
+    mine.context, mine.main_frame = session.context, MagicMock()
+    link = use_refs(session, raw=mine.aria_snapshot.return_value)
+    chrome = use_link(mine, link, "https://mine.test/file")
+    file, meanwhile = _Page(""), []
+    file.wait_for_load_state = AsyncMock()
+
+    async def new_cdp_session(page):
+        target = {"targetInfo": {"targetId": "F1"}}
+        return MagicMock(send=AsyncMock(return_value=target), detach=AsyncMock()) if page is file else chrome
+
+    session.context.new_cdp_session = new_cdp_session
+
+    async def click(**_):
+        chrome.emit("Page.frameRequestedNavigation", frameId="opener", disposition="newTab")
+        chrome.emit("Target.targetCreated", targetInfo={"targetId": "F1", "type": "page", "url": ""})
+        await _popup_page(session, file)
+        meanwhile.append((await _run(state, "title"))["output"])
+        closing = [lambda: _closes(file), lambda: chrome.emit("Target.targetDestroyed", targetId="F1")]
+        for close in closing if last == "its target" else reversed(closing):
+            close()
+
+    link.click = click
+    clicked = await _run(state, "click", ["e1"], modifiers="ControlOrMeta")
+    assert "### New tab\n- It closed without a page" in clicked["output"]
+    assert "Page URL: https://mine.test" in clicked["output"]
+    assert meanwhile == ["https://mine.test"]
+    assert (await _run(state, "title"))["output"] == "https://mine.test"
+
+
+@pytest.mark.asyncio
+async def test_the_default_tab_goes_to_a_new_tab_whose_page_comes_late():
+    state, session, (mine,) = await _state("https://mine.test")
+    late = await _popup(session, mine, "")
+    late.fire("framenavigated")  # still no address
+    assert (await _run(state, "title"))["output"] == "https://mine.test"
+    late.url = "https://late.test"
+    late.title.return_value = "late"
+    late.fire("framenavigated")
+    assert (await _run(state, "title"))["output"] == "late"
+    assert not late.listens_to("framenavigated")
+
+
+@pytest.mark.asyncio
+async def test_a_new_tab_that_has_its_address_is_not_listened_to_for_one():
+    _, session, (mine,) = await _state("https://mine.test")
+    popup = await _popup(session, mine, "https://popup.test")
+    assert session.page is popup and not popup.listens_to("framenavigated")
+
+
+@pytest.mark.asyncio
+async def test_a_popup_that_closes_after_it_had_an_address_leaves_the_default_tab_without_a_page():
+    state, session, (mine,) = await _state("https://mine.test")
+    _closes(await _popup(session, mine))
+    assert (await _run(state, "title"))["code"] == "target_closed"
+
+
+@pytest.mark.asyncio
+async def test_a_tab_close_during_another_callers_close_does_not_hit_the_tab_that_moved_up():
+    """Issue #79: index 1 is `one` when the caller reads it, and `two` once `one` is closing."""
+    state, session, _ = await _state("https://mine.test")
+    one = await _with_named_tab(state, session, "one")
+    two = await _with_named_tab(state, session, "two")
+    release = asyncio.Event()
+    one.close = AsyncMock(side_effect=release.wait)
+    closing = asyncio.ensure_future(_run(state, "close", tab="one"))
+    await asyncio.sleep(0)
+    refused = await _run(state, "tab-close", ["1"])
+    release.set()
+    assert (await closing)["success"] is True
+    assert refused["success"] is False and "close --tab two" in refused["output"]
+    two.close.assert_not_awaited()
+    assert (await _run(state, "title", tab="two"))["output"] == "https://two.test"
+    assert (await _run(state, "title"))["output"] == "https://mine.test"

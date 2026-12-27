@@ -7,6 +7,7 @@ import pytest
 
 from patchright_cli import daemon
 from patchright_cli.daemon import DaemonState, Session, handle_command
+from tests.session_helpers import attached
 
 URL = "https://site.example/"
 
@@ -94,7 +95,7 @@ async def test_it_loads_in_the_default_tab_after_a_command_in_a_named_one():
 async def test_a_session_with_no_page_left_gets_one_for_the_url():
     page = _page()
     state, session, fresh = _running(page)
-    session._forget_page(page)
+    session.registry.release(page)
 
     reply = await _run(state, "open", URL)
 
@@ -105,7 +106,7 @@ async def test_a_session_with_no_page_left_gets_one_for_the_url():
 @pytest.mark.asyncio
 async def test_it_does_not_replace_a_page_of_the_host():
     theirs = _page("https://their-form.example/")
-    state, session, fresh = _running(theirs, uses_host_context=True, is_attached=True)
+    state, session, fresh = _running(theirs, mode=attached(host=True))
 
     first = await _run(state, "open", URL)
     second = await _run(state, "open", "https://other.example/")
@@ -269,7 +270,7 @@ async def test_the_sessions_own_guard_refuses_before_a_page_opens():
     page = _page()
     state, session, _ = _running(page)
     session.network_guard = daemon.NetworkGuard("none", web_only=True)
-    session._forget_page(page)
+    session.registry.release(page)
 
     reply = await _run(state, "open", "file:///etc/passwd")
 
@@ -284,7 +285,7 @@ async def test_the_page_that_loads_the_url_has_the_requests_timeout(command, opt
     page = _page()
     state, session, fresh = _running(page)
     if not has_page:
-        session._forget_page(page)
+        session.registry.release(page)
 
     reply = await _run(state, command, URL, timeout_navigation="3000", **options)
 
