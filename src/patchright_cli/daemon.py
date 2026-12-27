@@ -345,7 +345,6 @@ class Session:
         page.on("close", lambda *_: self._lost(page))
         page.on("crash", lambda *_: self._on_crash(page))
         page.on("download", self._on_download)
-        page.on("framenavigated", self.interactions.trips.on_navigated)
         page.on("framedetached", self.interactions.trips.drop_frame)
 
     def _follow_once_addressed(self, page) -> None:

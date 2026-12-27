@@ -1517,7 +1517,6 @@ async def test_attaching_a_page_sends_no_runtime_enable():
         "close",
         "crash",
         "download",
-        "framenavigated",
         "framedetached",
     ]
 

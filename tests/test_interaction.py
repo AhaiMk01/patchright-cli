@@ -6,12 +6,15 @@ import gc
 import inspect
 import time
 import weakref
+from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock
 
 import pytest
+from patchright._impl._frame import Frame
+from pyee import EventEmitter
 
 from patchright_cli import daemon, interaction
-from patchright_cli.interaction import Interaction, Interactions, PlainClick
+from patchright_cli.interaction import End, FrameLoads, Interaction, Interactions, PlainClick
 from tests.ref_helpers import FakeCdp, use_link
 
 MAIN = "opener"  # the id of the main frame is the one that FakeCdp gives as its target
@@ -39,6 +42,19 @@ class Click:
 
     def goes(self, disposition):
         self.emit("Page.frameRequestedNavigation", frameId=MAIN, disposition=disposition, url="http://a.test/")
+
+    def starts(self, frame_id=MAIN, loader="next"):
+        """Chrome's own process starts a navigation. One from before the event with the loader id names none."""
+        if loader is not None:
+            kind = {"url": "http://a.test/next", "navigationType": "differentDocument"}
+            self.emit("Page.frameStartedNavigating", frameId=frame_id, loaderId=loader, **kind)
+        self.emit("Page.frameStartedLoading", frameId=frame_id)
+
+    def arrives(self, frame_id=MAIN, loader="next", **frame):
+        self.emit("Page.frameNavigated", frame={"id": frame_id, "loaderId": loader, **frame})
+
+    def stops(self, frame_id=MAIN):
+        self.emit("Page.frameStoppedLoading", frameId=frame_id)
 
     def target(self, target_id, url="", **info):
         self.emit("Target.targetCreated", targetInfo={"targetId": target_id, "type": "page", "url": url, **info})
@@ -114,6 +130,124 @@ async def test_a_file_saved_by_a_page_that_leaves_does_not_end_the_wait_for_the_
     assert await asyncio.wait_for(task, 1) is None
 
 
+@pytest.fixture(params=["next", None], ids=["loader id", "old Chrome"])
+def loader(request):
+    """The id that `frameStartedNavigating` gives the next document. Chrome did not always send that event."""
+    return request.param
+
+
+@pytest.mark.parametrize("ends", ["a page", "Chrome's error page", "no page"])
+async def test_a_navigation_ends_once_its_frame_stops_loading(click, loader, ends):
+    task = await start(click, "currentTab")
+    click.stops()  # the page before it
+    click.starts(loader=loader)
+    if ends != "no page":
+        click.arrives(**({"unreachableUrl": "http://a.test/next"} if ends == "Chrome's error page" else {}))
+    await click.settle()
+    assert not task.done()
+    click.stops()
+    assert await asyncio.wait_for(task, 1) is None
+    assert click.link.unreachable == ("http://a.test/next" if ends == "Chrome's error page" else None)
+
+
+def ends_after(loader, *events) -> list[str | None]:
+    """How the navigations of a frame ended that began while Chrome sent `events`. None is under way."""
+    loads, seen = FrameLoads(), []
+
+    def goes_to(loader_id):
+        if loader:
+            loads.on_started_navigating(
+                {"frameId": MAIN, "loaderId": loader_id, "url": "http://a.test/", "navigationType": "differentDocument"}
+            )
+        loads.on_started_loading(MAIN)
+
+    chrome = {
+        "asks": lambda: loads.ask(MAIN),
+        "starts": lambda: goes_to("next"),
+        "history": lambda: goes_to("back"),
+        "page": lambda: loads.on_navigated({"id": MAIN, "loaderId": "next"}, main=False),
+        "error": lambda: loads.on_navigated(
+            {"id": MAIN, "loaderId": "next", "unreachableUrl": "http://a/"}, main=False
+        ),
+        "other page": lambda: loads.on_navigated({"id": MAIN, "loaderId": "other"}, main=False),
+        "parent": lambda: loads.on_navigated({"id": "parent", "loaderId": "parents"}, main=True),
+        "stops": lambda: loads.on_stopped_loading(MAIN),
+        "file": lambda: loads.on_file(MAIN),
+        "stays": loads.on_stay,
+        "removed": lambda: loads.finish(MAIN, End.GONE),
+    }
+    for event in events:
+        chrome[event]()
+        if (load := loads.going.get(MAIN)) is not None and load not in seen:
+            seen.append(load)
+    return [load.end.name if load.end else None for load in seen]
+
+
+@pytest.mark.parametrize(
+    ("events", "ends"),
+    [
+        (["asks", "stops"], [None]),
+        (["asks", "starts", "page"], [None]),
+        (["asks", "starts", "page", "stops", "removed"], ["PAGE"]),
+        (["asks", "starts", "error", "stops"], ["ERROR_PAGE"]),
+        (["asks", "starts", "stops", "file"], ["NO_PAGE"]),
+        (["asks", "file"], ["NO_PAGE"]),
+        (["asks", "starts", "file"], [None]),
+        (["asks", "stays"], ["NO_PAGE"]),
+        (["asks", "starts", "asks", "stops"], ["OVERTAKEN", None]),
+        (["asks", "starts", "parent"], ["GONE"]),
+        (["asks", "starts", "removed"], ["GONE"]),
+        (["starts", "page", "stops"], []),
+    ],
+    ids=str,
+)
+def test_a_navigation_ends_once_and_says_how(loader, events, ends):
+    assert ends_after(loader, *events) == ends
+
+
+def test_the_loader_id_tells_a_navigation_from_the_next_one_in_its_frame():
+    assert ends_after("next", "asks", "starts", "history", "stops") == ["OVERTAKEN", "NO_PAGE"]
+    assert ends_after("next", "asks", "starts", "other page", "stops") == ["NO_PAGE"]
+
+
+async def test_a_page_that_changes_its_own_address_meanwhile_does_not_end_the_wait(click, loader):
+    task = await start(click, "currentTab")
+    click.starts(loader=loader)
+    click.emit("Page.frameStartedLoading", frameId=MAIN)
+    click.emit("Page.navigatedWithinDocument", frameId=MAIN, url="http://a.test/#state", navigationType="historyApi")
+    await click.settle()
+    assert not task.done()
+    click.arrives()
+    click.stops()
+    assert await asyncio.wait_for(task, 1) is None
+
+
+async def test_a_frame_that_sets_off_again_is_waited_for_until_the_last_page(click, loader):
+    task = await start(click, "currentTab")
+    click.starts(loader=loader)
+    click.goes("currentTab")
+    click.stops()  # Chrome gave up the first one
+    await click.settle()
+    assert not task.done()
+    click.starts(loader=loader and "last")
+    click.arrives(loader="last")
+    await click.settle()
+    assert not task.done()
+    click.stops()
+    assert await asyncio.wait_for(task, 1) is None
+
+
+async def test_a_frame_that_comes_back_to_the_pages_process_holds_up_no_input(click):
+    """Its loading starts in the process that it leaves, whose events do not come here. The page and its end do."""
+
+    def leave():
+        click.emit("Page.frameRequestedNavigation", frameId="returns", disposition="currentTab")
+        click.arrives("returns")
+        click.stops("returns")
+
+    assert await asyncio.wait_for(click.run(AsyncMock(side_effect=leave)), 1) is None
+
+
 async def test_another_frames_loading_does_not_end_the_wait(click):
     task = await start(click, "currentTab")
     click.emit("Page.frameStartedLoading", frameId="ad")
@@ -168,7 +302,7 @@ async def test_a_page_that_goes_on_by_itself_stays_the_clicks_that_led_there(arr
     async with clicks.unwatched(page):
         pass  # keys that lead nowhere
     if arrived:
-        first.emit("Page.frameNavigated", frame={"id": "opener"})
+        first.arrives()
     # Before that, it is the old page that goes elsewhere, because of those keys.
     first.emit("Page.frameRequestedNavigation", **leaves)
     assert first.link.overtaken is not arrived
@@ -334,7 +468,7 @@ async def test_the_next_page_takes_the_frames_of_the_one_before_with_it(click):
     task = asyncio.create_task(click.run(AsyncMock(side_effect=leave)))
     await click.settle()
     click.emit("Page.frameStartedLoading", frameId=MAIN)
-    click.emit("Page.frameNavigated", frame={"id": MAIN})
+    click.arrives()
     await click.settle()
     assert not task.done()  # the page itself still loads
     click.emit("Page.frameStoppedLoading", frameId=MAIN)
@@ -429,7 +563,7 @@ async def test_a_frame_that_went_with_its_page_fails_nothing_while_the_next_page
         goes_to.asks(frame)
         click.goes("currentTab")
         click.emit("Page.frameStartedLoading", frameId=MAIN)
-        click.emit("Page.frameNavigated", frame={"id": MAIN})
+        click.arrives()
 
     assert await click.link.run(frame, AsyncMock(side_effect=leave), 0.05) is None
 
@@ -475,15 +609,29 @@ async def test_a_frame_that_moves_to_another_process_is_waited_for_like_any_othe
 async def test_a_page_that_answered_but_still_loads_is_no_error(click):
     def leave():
         click.goes("currentTab")
-        click.emit("Page.frameNavigated", frame={"id": MAIN})
+        click.arrives()
 
     assert await click.run(AsyncMock(side_effect=leave), 0.01) is None
+
+
+async def test_the_page_of_an_earlier_navigation_is_no_answer(click):
+    """The page set off twice at once, and the first page came just before Chrome gave it up."""
+
+    def leave():
+        click.goes("currentTab")
+        click.starts(loader="first")
+        click.goes("currentTab")
+        click.starts(loader="second")
+        click.arrives(loader="first")
+
+    with pytest.raises(TimeoutError):
+        await click.run(AsyncMock(side_effect=leave), 0.01)
 
 
 async def test_another_frames_page_is_no_answer(click):
     def leave():
         click.goes("currentTab")
-        click.emit("Page.frameNavigated", frame={"id": "ad"})
+        click.arrives("ad")
 
     with pytest.raises(TimeoutError):
         await click.run(AsyncMock(side_effect=leave), 0.01)
@@ -578,21 +726,33 @@ class Goes:
         self.clicks = clicks
 
     def asks(self, frame, url="http://dead.test/", *, navigation=True, redirected_from=None):
+        if not isinstance(frame._impl_obj._event_emitter, EventEmitter):
+            frame._impl_obj._event_emitter = EventEmitter()
         request = MagicMock(frame=frame, failure=None, url=url, redirected_from=redirected_from)
         request.is_navigation_request.return_value = navigation
         self.clicks.on_request(request)
         return request
 
     def fails(self, request, reason="net::ERR_FAILED"):
+        """Patchright first says that the document will not come, with the address that the frame still has."""
         request.failure = reason
+        if request.is_navigation_request():
+            self._moves(request.frame, {"url": request.frame.page.url, "newDocument": {}, "error": reason})
         self.clicks.trips.on_failed(request)
 
     def answers(self, request, status=200, **headers):
         self.clicks.trips.on_response(MagicMock(request=request, status=status, headers=headers))
 
     def arrives(self, frame, url):
-        frame.page.url = url
-        self.clicks.trips.on_navigated(frame)
+        self._moves(frame, {"url": url, "newDocument": {}})
+
+    def changes_its_address(self, frame, url):
+        """`history.pushState`, or a link to a place on the page."""
+        self._moves(frame, {"url": url})
+
+    def _moves(self, frame, event):
+        frame.page.url = event["url"]
+        frame._impl_obj._event_emitter.emit("navigated", event)
 
 
 class Failing(Plain):
@@ -633,7 +793,7 @@ async def test_a_plain_click_fails_once_the_error_page_is_there(no_hurry, timeou
     task = await click.press(timeout=timeout)
     iframe = MagicMock(page=click.page)
     click.fails(iframe)
-    click.goes_to.clicks.trips.on_navigated(iframe)
+    click.goes_to.arrives(iframe, click.page.url)
     await asyncio.sleep(0.02)
     assert not task.done()
     click.moves(ERROR_PAGE)
@@ -825,16 +985,40 @@ async def sends(click, window):
 async def test_a_click_waits_for_the_open_window_that_it_sends_elsewhere(beside):
     task, request = await sends(beside, beside.window_there)
     # The page it leaves can still change its own address.
-    beside.goes_to.arrives(beside.window_there.main_frame, "http://a.test/two#state")
+    beside.goes_to.changes_its_address(beside.window_there.main_frame, "http://a.test/two#state")
     beside.goes_to.answers(request)
     redirected = beside.goes_to.asks(beside.window_there.main_frame, redirected_from=request)
-    beside.goes_to.arrives(beside.window_there.main_frame, "http://a.test/two#state2")
+    beside.goes_to.changes_its_address(beside.window_there.main_frame, "http://a.test/two#state2")
     await beside.settle()
     assert not task.done()
     beside.goes_to.fails(redirected)
     beside.goes_to.arrives(beside.window_there.main_frame, ERROR_PAGE)
     assert await asyncio.wait_for(task, 1) is None
     assert beside.link.windows == [beside.window_there]
+
+
+async def test_a_window_whose_page_changes_its_address_after_the_answer_is_still_on_its_way(beside):
+    """Its script runs until the next page is there, and the click said that the window was fine."""
+    window = beside.window_there
+    task, request = await sends(beside, window)
+    beside.goes_to.answers(request)
+    beside.goes_to.changes_its_address(window.main_frame, "http://a.test/two#state")
+    await beside.settle()
+    assert not task.done()
+    beside.goes_to.arrives(window.main_frame, "http://a.test/next")
+    assert await asyncio.wait_for(task, 1) is None
+    assert beside.link.windows == [window]
+
+
+async def test_a_page_that_changes_its_address_while_its_error_page_comes_fails_the_click(no_hurry):
+    click = Failing()
+    task = await click.press()
+    click.goes_to.changes_its_address(click.page.main_frame, "http://a.test/#state")
+    await click.settle()
+    assert not task.done()
+    click.moves(ERROR_PAGE)
+    with pytest.raises(RuntimeError, match="ERR_FAILED"):
+        await asyncio.wait_for(task, 1)
 
 
 @pytest.mark.parametrize("fails", ["at once", "after its first page"])
@@ -864,6 +1048,37 @@ async def test_a_frame_that_does_not_answer_hides_no_window_when_the_time_is_sho
     assert click.link.windows == [window]
 
 
+@pytest.mark.parametrize("ends", ["the error page", "nothing more"])
+async def test_a_window_whose_answer_breaks_off_is_waited_for_until_its_error_page(beside, monkeypatch, ends):
+    window = beside.window_there
+    monkeypatch.setattr(interaction, "ERROR_PAGE_SECONDS", 3600 if ends == "the error page" else 0.05)
+    task, request = await sends(beside, window)
+    beside.goes_to.answers(request)
+    beside.goes_to.fails(request, "net::ERR_CONTENT_DECODING_FAILED")
+    await beside.settle()
+    assert not task.done()
+    if ends == "the error page":
+        beside.goes_to.arrives(window.main_frame, ERROR_PAGE)
+    assert await asyncio.wait_for(task, 1) is None
+    assert beside.link.windows == ([window] if ends == "the error page" else [])
+
+
+async def test_a_plain_click_whose_answer_breaks_off_fails_with_its_error_page(no_hurry):
+    click = Failing()
+
+    def breaks_off():
+        request = click.goes_to.asks(click.page.main_frame)
+        click.goes_to.answers(request)
+        click.goes_to.fails(request, "net::ERR_CONTENT_DECODING_FAILED")
+
+    task = asyncio.create_task(click.run(AsyncMock(side_effect=breaks_off)))
+    await click.settle()
+    assert not task.done()
+    click.moves(ERROR_PAGE)
+    with pytest.raises(RuntimeError, match="ERR_CONTENT_DECODING_FAILED"):
+        await asyncio.wait_for(task, 1)
+
+
 async def test_chromes_own_retry_of_a_windows_error_page_is_not_the_clicks(beside, monkeypatch):
     monkeypatch.setattr(interaction, "ERROR_PAGE_SECONDS", 0.01)
     beside.window_there.url = ERROR_PAGE
@@ -873,11 +1088,13 @@ async def test_chromes_own_retry_of_a_windows_error_page_is_not_the_clicks(besid
     assert beside.link.windows == []
 
 
-@pytest.mark.parametrize("ends", ["it turned into a file", "it closed"])
+@pytest.mark.parametrize("ends", ["it turned into a file", "it closed", "204"])
 async def test_a_window_that_gets_no_page_holds_up_no_click(beside, ends):
     task, request = await sends(beside, beside.window_there)
     if ends == "it closed":
         beside.clicks.trips.drop(beside.window_there)
+    elif ends == "204":  # Patchright says no more about it
+        beside.goes_to.answers(request, 204)
     else:
         beside.goes_to.answers(request)
         beside.goes_to.fails(request, "net::ERR_ABORTED")
@@ -1054,7 +1271,7 @@ async def test_a_plain_click_is_not_blamed_for_a_blocked_page_that_another_click
     uncovered = asyncio.Event()
     waiting = asyncio.create_task(first.run(uncovered.wait))
     await first.settle()
-    blocked = {"id": MAIN, "url": ERROR_PAGE, "unreachableUrl": "chrome-extension://a/x.html"}
+    blocked = {"id": MAIN, "loaderId": "next", "url": ERROR_PAGE, "unreachableUrl": "chrome-extension://a/x.html"}
     await second.run(AsyncMock(side_effect=lambda: second.emit("Page.frameNavigated", frame=blocked)))
     uncovered.set()
     assert await asyncio.wait_for(waiting, 1) is None
@@ -1077,7 +1294,7 @@ def test_a_redirect_is_no_answer_yet(status):
     goes_to = Goes(clicks)
     request = goes_to.asks(window.main_frame)
     goes_to.answers(request, status, location="/two")
-    goes_to.arrives(window.main_frame, "http://a.test/one#state")  # the page it leaves, before the next request
+    goes_to.changes_its_address(window.main_frame, "http://a.test/one#state")  # the page it leaves
     trip = clicks.trips.of(window.main_frame)
     assert trip is not None and not trip.answered
     redirected = goes_to.asks(window.main_frame, redirected_from=request)
@@ -1096,11 +1313,28 @@ def test_a_redirect_without_an_address_is_the_answer():
     assert clicks.trips.of(window.main_frame) is None
 
 
+@pytest.mark.parametrize(
+    "event",
+    [
+        {"url": "http://a.test/#x"},
+        {"url": "http://a.test/two", "newDocument": {}},
+        {"url": "http://a.test/", "newDocument": {}, "error": "net::ERR_ABORTED"},
+    ],
+)
+def test_patchright_passes_on_whether_another_document_came(event):
+    """Not in its public API, so an upgrade can change it, and every wait for a window would then time out."""
+    frame, heard = SimpleNamespace(_event_emitter=EventEmitter(), _page=None), []
+    frame._event_emitter.on("navigated", heard.append)
+    Frame._on_frame_navigated(frame, {"name": "", **event})
+    assert heard == [{"name": "", **event}]
+
+
 def test_a_frame_that_is_gone_is_not_kept():
     trips, page = Interactions().trips, window_of()
 
     class Frame:
         parent_frame = page.main_frame
+        _impl_obj = SimpleNamespace(_event_emitter=EventEmitter())
 
     frame = Frame()
     frame.page = page
@@ -1108,8 +1342,10 @@ def test_a_frame_that_is_gone_is_not_kept():
     trip = trips.begin(request)
     trips.drop_frame(frame)
     assert trip.over.is_set()
-    gone = weakref.ref(frame)
-    del frame, request, trip
+    gone, over = weakref.ref(frame), weakref.ref(trip)
+    del trip
+    assert over() is None  # at once, with no cycle left for the garbage collector
+    del frame, request
     gc.collect()
     assert gone() is None
 
@@ -1161,7 +1397,7 @@ async def test_a_window_in_another_process_is_not_taken_for_a_frame(click):
 async def test_an_act_that_looks_again_ends_when_its_page_has_gone(click, left):
     async def check():
         if left:
-            click.emit("Page.frameNavigated", frame={"id": "opener"})
+            click.arrives()
             await asyncio.Event().wait()
         raise RuntimeError("Clicking the checkbox did not change its state")
 

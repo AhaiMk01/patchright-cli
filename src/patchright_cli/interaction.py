@@ -2,7 +2,8 @@
 
 Chrome says over CDP what a click does before any server answers: `frameRequestedNavigation` when a frame or
 a new tab goes somewhere, `targetCreated` when a tab opens, and nothing when the page cancelled the click.
-A window that shows a page already is on none of those events when it goes to another one. Its request says so (`Trip`).
+A `FrameLoad` follows such a frame. A window that shows a page already is on none of those events when it goes to
+another one. Its request says so (`Trip`). Both are a `Navigation`, which has one `End`.
 None of this names the click, so `Interactions` keeps track of whose it is.
 """
 
@@ -10,6 +11,7 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import enum
 import functools
 import weakref
 from dataclasses import dataclass, field
@@ -64,10 +66,127 @@ class _Turn:
             self.owner = None
 
 
-class Trip:
-    """A frame's way to another page: from the request until that page, or Chrome's error page, is there."""
+class End(enum.Enum):
+    """How a navigation ended."""
+
+    PAGE = enum.auto()
+    ERROR_PAGE = enum.auto()
+    # It turned into a file, the server sent no page, or somebody told the page to stay.
+    NO_PAGE = enum.auto()
+    # The frame set off for another page first.
+    OVERTAKEN = enum.auto()
+    # The frame was removed, its page closed, or its next page came in another process.
+    GONE = enum.auto()
+
+
+class Navigation:
+    """A frame's way to another document. It ends once, and what Chrome says later is about another one.
+
+    The page can change its own address on the way, with `history.pushState`. That brings no document and ends nothing.
+    """
+
+    def __init__(self) -> None:
+        self.end: End | None = None
+        self.over = asyncio.Event()
+
+    def finish(self, end: End) -> None:
+        if self.end is None:
+            self.end = end
+            self.over.set()
+
+
+class FrameLoad(Navigation):
+    """A navigation as Chrome's own events tell of it: from when a page asks for it until its frame stops loading."""
+
+    def __init__(self, loader_id: str | None = None) -> None:
+        super().__init__()
+        # Chrome's id for the document to come. Without `frameStartedNavigating` it is known only once that is there.
+        self.loader_id = loader_id
+        # Until then a "stopped loading" event is about the page before it.
+        self.started = loader_id is not None
+        # The document that is there, while it still loads.
+        self.shows: End | None = None
+
+
+class FrameLoads:
+    """The navigations that one input started in the frames of its page, by Chrome's frame id, until each ends.
+
+    Chrome sends `frameRequestedNavigation` first, and then `frameStartedNavigating` with the loader id. That one also
+    comes for navigations that no page asked for, such as another try of an error page's address, so it adds none.
+    It is experimental, and a Chrome that does not send it still sends `frameStartedLoading`.
+    """
+
+    def __init__(self) -> None:
+        self.going: dict[str, FrameLoad] = {}
+
+    def ask(self, frame_id: str) -> None:
+        self._begin(frame_id, FrameLoad())
+
+    def on_started_navigating(self, event: dict) -> None:
+        load = self.going.get(event["frameId"])
+        if load is None or event["navigationType"] in ("sameDocument", "historySameDocument"):
+            return
+        if load.loader_id is None:
+            load.loader_id, load.started = event["loaderId"], True
+        elif load.loader_id != event["loaderId"]:  # a step in the history, or a command such as `goto`
+            self._begin(event["frameId"], FrameLoad(event["loaderId"]))
+
+    def on_started_loading(self, frame_id: str) -> None:
+        if frame_id in self.going:
+            self.going[frame_id].started = True
+
+    def on_navigated(self, frame: dict, *, main: bool) -> bool:
+        """Returns False for the page of an earlier navigation, when its frame has set off again since."""
+        load = self.going.get(frame["id"])
+        expected = load is None or load.loader_id in (None, frame["loaderId"])
+        if load is not None and expected:
+            load.loader_id = frame["loaderId"]
+            load.shows = End.ERROR_PAGE if frame.get("unreachableUrl") else End.PAGE
+        if main:
+            # The frames of the page before it are gone, and Chrome may not say so of each.
+            for other in self.going.keys() - {frame["id"]}:
+                self.finish(other, End.GONE)
+        return expected
+
+    def on_stopped_loading(self, frame_id: str) -> None:
+        load = self.going.get(frame_id)
+        # A frame that comes from another process started loading there, and that event does not come here.
+        if load is not None and (load.started or load.shows):
+            self.finish(frame_id, load.shows or End.NO_PAGE)
+
+    def on_file(self, frame_id: str) -> None:
+        # "Started loading" can come before the request, from another process, and "stopped loading" then says nothing.
+        # Once it has come in order, the frame's "stopped loading" ends the wait: this file may be one that the page
+        # saves while it goes elsewhere.
+        if frame_id in self.going and not self.going[frame_id].started:
+            self.finish(frame_id, End.NO_PAGE)
+
+    def on_stay(self) -> None:
+        for frame_id in [frame_id for frame_id, load in self.going.items() if not load.started]:
+            self.finish(frame_id, End.NO_PAGE)
+
+    def on_gone(self) -> None:
+        for frame_id in list(self.going):
+            self.finish(frame_id, End.GONE)
+
+    def finish(self, frame_id: str, end: End) -> None:
+        if (load := self.going.pop(frame_id, None)) is not None:
+            load.finish(end)
+
+    def _begin(self, frame_id: str, load: FrameLoad) -> None:
+        self.finish(frame_id, End.OVERTAKEN)
+        self.going[frame_id] = load
+
+
+class Trip(Navigation):
+    """A navigation as Playwright's events tell of it: from its request until its page or an error page is there.
+
+    Playwright gives neither the frame id nor the loader id, so nothing ties this to a `FrameLoad`. It does tell of the
+    frames and windows in every process, and says when the document in them is another one.
+    """
 
     def __init__(self, frame, request) -> None:
+        super().__init__()
         self.frame = frame
         self.request = request
         # For a window's trip, the command on that window that sent it, if any.
@@ -77,15 +196,22 @@ class Trip:
         # Whether a server answered, or the request failed. Until then Chrome may run no script in the frame.
         self.answered = False
         self.failed = False
-        # Whether it ended with a page. It does not when the page turns into a file, or when Chrome tries the
-        # address of an error page again by itself and that fails too.
-        self.arrived = False
-        self.over = asyncio.Event()
+        # Its listener on the frame.
+        self.heard = None
+
+    @property
+    def arrived(self) -> bool:
+        return self.end in (End.PAGE, End.ERROR_PAGE)
 
     @property
     def window(self):
         """The page whose main frame this is, or None for an iframe's trip."""
         return self.frame.page if self.frame == self.frame.page.main_frame else None
+
+
+def _addresses(frame):
+    """Playwright's own emitter for `frame`. The public `framenavigated` does not tell a new page from `pushState`."""
+    return frame._impl_obj._event_emitter
 
 
 class Trips:
@@ -106,49 +232,57 @@ class Trips:
                     last.request, last.answered = request, False
                     return None
                 if last is not None:
-                    self._end(last)
-                trip = self._going[request.frame] = Trip(request.frame, request)
+                    self._finish(last, End.OVERTAKEN)
+                trip = Trip(request.frame, request)
+                trip.heard = functools.partial(self._on_navigated, trip)
+                _addresses(trip.frame).on("navigated", trip.heard)
+                self._going[trip.frame] = trip
                 return trip
         return None
 
     def on_response(self, response) -> None:
         if (trip := self._with(response.request)) is not None and not is_redirect(response):
             trip.answered = True
+            if response.status == 204:  # Chrome stays on the page, and Playwright does not call the request failed
+                self._finish(trip, End.NO_PAGE)
 
     def on_failed(self, request) -> None:
         if (trip := self._with(request)) is None:
             return
         trip.answered = True
         if request.failure == "net::ERR_ABORTED":  # it turned into a file, or the server sent no page
-            self._end(trip)
+            self._finish(trip, End.NO_PAGE)
         else:
             trip.failed = True
-            asyncio.get_running_loop().call_later(ERROR_PAGE_SECONDS, self._end, trip)
+            # When Chrome tries the address of an error page again by itself and that fails too, no page comes.
+            asyncio.get_running_loop().call_later(ERROR_PAGE_SECONDS, self._finish, trip, End.NO_PAGE)
 
-    def on_navigated(self, frame) -> None:
-        # Until the answer is there, it is the page before this one that changes its own address.
-        trip = self._going.get(frame)
-        if trip is not None and trip.answered:
-            trip.arrived = True
-            self._end(trip)
+    def _on_navigated(self, trip: Trip, event: dict) -> None:
+        # The frame has another address, and `newDocument` says that another document came with it. Until the answer is
+        # there, that is the one before this trip's. With `error` it is the document that will not come, and `on_failed`
+        # hears of that next.
+        if trip.answered and "newDocument" in event and "error" not in event:
+            self._finish(trip, End.ERROR_PAGE if event["url"].startswith(ERROR_PAGE) else End.PAGE)
 
     def drop(self, page) -> None:
         """`page` is gone, and all its frames with it."""
         for trip in [trip for frame, trip in self._going.items() if frame.page == page]:
-            self._end(trip)
+            self._finish(trip, End.GONE)
 
     def drop_frame(self, frame) -> None:
         """`frame` was removed from its page."""
         if (trip := self._going.get(frame)) is not None:
-            self._end(trip)
+            self._finish(trip, End.GONE)
 
     def _with(self, request) -> Trip | None:
         return next((trip for trip in self._going.values() if trip.request is request), None)
 
-    def _end(self, trip: Trip) -> None:
+    def _finish(self, trip: Trip, end: End) -> None:
         if self._going.get(trip.frame) is trip:
             del self._going[trip.frame]
-        trip.over.set()
+            _addresses(trip.frame).remove_listener("navigated", trip.heard)
+            trip.heard = None  # it refers to the trip
+        trip.finish(end)
 
 
 async def _first_opener(page):
@@ -396,9 +530,7 @@ class Interaction:
         self._started = False
         self._page_target = self._root = ""
         self._changed = asyncio.Event()
-        # Frames on their way to another page, and whether Chrome has started loading that page. Until then
-        # a "stopped loading" event is about the page before it.
-        self._frames: dict[str, bool] = {}
+        self._loads = FrameLoads()
         self._answered: set[str] = set()
         # Whether Chrome has said where the click went. A frame that sets off later does so on its own.
         self.settled = False
@@ -457,7 +589,7 @@ class Interaction:
                         turn.pass_on(self)
                     await self._see_pages_arrive()
             except TimeoutError:
-                own = (self._own_ids & self._frames.keys()) - self._answered
+                own = (self._own_ids & self._loads.going.keys()) - self._answered
                 trip = self._trip_of_iframe()
                 iframe_unanswered = trip is not None and not trip.answered and not trip.over.is_set()
                 if self._tab_expected() or own or iframe_unanswered or await self._window_unanswered():
@@ -500,9 +632,9 @@ class Interaction:
     def _trip_of_iframe(self) -> Trip | None:
         """The last trip of the iframe that this acted in, while Chrome still says that some iframe is on its way.
 
-        Its id is not known when it shares its parent's process, so `_frames` cannot tell it from another one.
+        Its id is not known when it shares its parent's process, so `_loads` cannot tell it from another one.
         """
-        if not self._frames.keys() - self._own_ids:
+        if not self._loads.going.keys() - self._own_ids:
             return None
         trips = (trip for trip in reversed(self._trips) if trip.frame == self._acted_in and trip.window is None)
         return next(trips, None)
@@ -511,17 +643,17 @@ class Interaction:
         """Whether the page, the frame that this acted in, or a tab that it opened is on its way."""
         trip = self._trip_of_iframe()
         iframe = trip is not None and not trip.over.is_set()
-        return iframe or self._tab_expected() or not self._own_ids.isdisjoint(self._frames)
+        return iframe or self._tab_expected() or not self._own_ids.isdisjoint(self._loads.going)
 
     async def _see_pages_arrive(self) -> None:
         """Wait for the pages that this led to, and then for the other frames, but for those only a while."""
         clock = asyncio.get_running_loop().time
         until = clock() + OTHER_FRAMES_SECONDS
         await self._see_own_pages_arrive()
-        while (self._frames or self._swapped) and clock() < until:
+        while (self._loads.going or self._swapped) and clock() < until:
             with contextlib.suppress(TimeoutError):
                 async with asyncio.timeout_at(until):
-                    await self._until(lambda: not self._frames or self._own_pending())
+                    await self._until(lambda: not self._loads.going or self._own_pending())
                     while self._swapped and not self._own_pending():
                         with contextlib.suppress(Exception):
                             await self._swapped[0].wait_for_load_state()
@@ -530,7 +662,7 @@ class Interaction:
             await self._see_own_pages_arrive()
 
     async def _see_own_pages_arrive(self) -> None:
-        await self._until(lambda: self._own_ids.isdisjoint(self._frames) and not self._tab_expected())
+        await self._until(lambda: self._own_ids.isdisjoint(self._loads.going) and not self._tab_expected())
         own_iframe = self._acted_in if self._acted_in in self._swapped else None
         while (trip := self._trip_of_iframe()) is not None:
             own_iframe = self._acted_in
@@ -592,7 +724,7 @@ class Interaction:
     def sends(self, window) -> bool:
         """Whether this counts for a trip of `window` that begins now, as the command on that window."""
         # Chrome may have said that the page leaves before the request for the next one is there.
-        return window == self.page and (not self.settled or self._page_target in self._frames)
+        return window == self.page and (not self.settled or self._page_target in self._loads.going)
 
     def on_trip(self, trip: Trip) -> None:
         self._trips.append(trip)
@@ -622,7 +754,7 @@ class Interaction:
         """Wait until Chrome has said what the click started."""
         # The page's events so far arrive before this reply.
         asking = clicked.send("Runtime.evaluate", {"expression": "0"})
-        await self._chrome_to_answer(asking, lambda: self._root in self._frames)
+        await self._chrome_to_answer(asking, lambda: self._root in self._loads.going)
         self.settled = True
         await self._until(lambda: not self._tabs_requested)
 
@@ -678,7 +810,8 @@ class Interaction:
     def _frame_events(self) -> dict:
         return {
             "Page.frameRequestedNavigation": self._on_requested,
-            "Page.frameStartedLoading": self._on_started,
+            "Page.frameStartedNavigating": self._loads.on_started_navigating,
+            "Page.frameStartedLoading": lambda event: self._loads.on_started_loading(event["frameId"]),
             "Page.frameNavigated": self._on_navigated,
             "Page.frameStoppedLoading": self._on_stopped,
             "Page.frameDetached": self._on_detached,
@@ -705,60 +838,48 @@ class Interaction:
                 self.overtaken = True
             # Else the others have ended, and the page that arrived goes on by itself: it stays whose it was.
             self._arrived = False
-        if frame_id not in self._frames and (self.settled or not self._owns_events()):
+        if frame_id not in self._loads.going and (self.settled or not self._owns_events()):
             return
         if disposition == "currentTab":
             # The next page's own frames load as part of it.
-            if self._page_target not in self._frames or frame_id == self._page_target:
-                self._frames[frame_id] = False
+            if self._page_target not in self._loads.going or frame_id == self._page_target:
+                self._loads.ask(frame_id)
         elif disposition in ("newTab", "newWindow"):
             self._tabs_requested.append(event["url"])
         self._changed.set()
 
-    def _on_started(self, event: dict) -> None:
-        if event["frameId"] in self._frames:
-            self._frames[event["frameId"]] = True
-
     def _on_navigated(self, event: dict) -> None:
         if not self._started:
             return
-        self._answered.add(event["frame"]["id"])
-        if event["frame"]["id"] == self._page_target:
-            self._arrived = True
-            self.unreachable = event["frame"].get("unreachableUrl")
-            # The frames of the page before it are gone, and Chrome may not say so of each.
-            self._frames = {
-                frame_id: started for frame_id, started in self._frames.items() if frame_id == self._page_target
-            }
+        frame = event["frame"]
+        main = frame["id"] == self._page_target
+        if self._loads.on_navigated(frame, main=main):
+            self._answered.add(frame["id"])
+            if main:
+                self._arrived = True
+                self.unreachable = frame.get("unreachableUrl")
         self._changed.set()
 
     def _on_stopped(self, event: dict) -> None:
-        if self._frames.get(event["frameId"]):
-            self._leave(event["frameId"])
+        self._loads.on_stopped_loading(event["frameId"])
+        self._changed.set()
 
     def _on_file(self, event: dict) -> None:
-        # "Started loading" can come before the request, from another process, and "stopped loading" then says nothing.
-        # Once it has come in order, the frame's "stopped loading" ends the wait: this file may be one that the page
-        # saves while it goes elsewhere.
-        if self._frames.get(event["frameId"]) is False:
-            self._leave(event["frameId"])
+        self._loads.on_file(event["frameId"])
+        self._changed.set()
 
     def _on_detached(self, event: dict) -> None:
         # "swap": the frame's next page runs in another process, whose events do not come here.
-        if event["frameId"] in self._frames:
-            if event.get("reason") == "swap":
-                self._swapped.append(self._moved)
-            self._leave(event["frameId"])
+        if event["frameId"] in self._loads.going and event.get("reason") == "swap":
+            self._swapped.append(self._moved)
+        self._loads.finish(event["frameId"], End.GONE)
+        self._changed.set()
 
     def _on_dialog_closed(self, event: dict) -> None:
         # A `beforeunload` dialog answered with "stay".
         if not event["result"]:
-            for frame_id in [f for f, started in self._frames.items() if not started]:
-                self._leave(frame_id)
-
-    def _leave(self, frame_id: str) -> None:
-        del self._frames[frame_id]
-        self._changed.set()
+            self._loads.on_stay()
+            self._changed.set()
 
     def _on_moved(self, frame) -> None:
         self._moved = frame
@@ -807,7 +928,7 @@ class Interaction:
             self._changed.set()
 
     def _on_gone(self, _page) -> None:
-        self._frames.clear()
+        self._loads.on_gone()
         self._tabs_requested.clear()
         self._changed.set()
 
@@ -834,7 +955,7 @@ class PlainClick(Interaction):
         last = next((trip for trip in reversed(self._trips) if trip.window == self.page), None)
         if last is not None and last.failed and not isinstance(last.own, Unwatched):
             await last.over.wait()
-            if last.arrived and self.page.url.startswith(ERROR_PAGE):
+            if last.end is End.ERROR_PAGE:
                 raise RuntimeError(f"{last.request.failure} at {last.request.url}")
 
     async def _watch(self, _frame):
