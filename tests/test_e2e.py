@@ -1220,7 +1220,10 @@ FILE_PAGES = {
     # Its opener is gone by the time the next popup goes to the file.
     "/chain": """<title>chain</title><button onclick="window.open('/late'); window.close()">go</button>""",
     "/late": "<title>late</title><p>x</p><script>setTimeout(() => location.href = '/f.zip', 1500)</script>",
-    "/links": """<title>links</title><button onclick="window.open('/timer')">window</button>""",
+    "/links": """<title>links</title><a href="/slow">slow</a>
+        <button onclick="window.open('/timer')">window</button>""",
+    # Answers after the click on it has given up.
+    "/slow": "<title>slow</title><p>x</p><script>setTimeout(() => location.href = '/f.zip', 300)</script>",
 }
 
 
@@ -1234,6 +1237,8 @@ def files_site():
 
         def do_GET(self) -> None:
             file = self.path == "/f.zip"
+            if self.path == "/slow":
+                time.sleep(1.2)
             body = FILE_PAGES.get(self.path, "zip").encode()
             self.send_response(200)
             self.send_header("Content-Type", "application/zip" if file else "text/html")
@@ -1309,7 +1314,7 @@ class TestNoDownloads:
             run("close")
 
     def test_the_tab_that_asked_is_told(self, daemon, files_site):
-        """Of its popup's download."""
+        """Of its popup's download, and of a Ctrl+click tab that came after the click gave up."""
         run, press, downloads_within = _driver(daemon, {"session": "no-downloads-tab"})
         run("open", "about:blank", profile=f"e2e-nodl-tab-{daemon}")
         tab = {"tab": "work"}
@@ -1318,6 +1323,16 @@ class TestNoDownloads:
 
             press("button", "window", **tab)
             assert downloads_within(5, **tab) == REFUSED
+
+            found = run("find", role="link", name="slow", exact=True, **tab)["data"]
+            clicked = _cmd(
+                daemon,
+                "click",
+                [found[0]["ref"]],
+                {"session": "no-downloads-tab", **tab, "modifiers": "Control", "timeout-navigation": "200"},
+            )
+            assert clicked["success"] is False, clicked
+            assert downloads_within(6, **tab) == REFUSED
         finally:
             run("close")
 

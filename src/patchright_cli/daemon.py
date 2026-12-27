@@ -360,6 +360,8 @@ class Session:
             try:
                 info = await target_info(cdp)
                 link, named = self.link_clicks.take_tab(info["targetId"])
+                # A Ctrl+click's tab has no opener, so only the click says where it came from.
+                self._inherit_refusal(page, self.link_clicks.opened_from.pop(info["targetId"], None))
                 with contextlib.suppress(Exception):
                     await self.link_clicks.forget_closed(cdp)
             finally:
@@ -375,8 +377,7 @@ class Session:
             await placing.wait()
         if self.uses_host_context and opener is not None and opener in self.own_pages:
             self.own_pages.add(page)
-        # The tab of a Ctrl+click has no opener, but the click knows its page.
-        self._inherit_refusal(page, opener or (link and link.page))
+        self._inherit_refusal(page, opener)
         tracked = page in self.pages
         if not tracked:
             # A link click already knows its tab, which has no opener after a Ctrl+click.

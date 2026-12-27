@@ -55,6 +55,8 @@ class LinkClicks:
         # By CDP target id. `late` holds the tabs of named tabs whose click gave up on them.
         self.tabs: dict[str, LinkClick] = {}
         self.late: set[str] = set()
+        # Also by target id, the page whose click opened the tab, kept after the click gave up.
+        self.opened_from: weakref.WeakValueDictionary[str, object] = weakref.WeakValueDictionary()
 
     def turn_on(self, page) -> _Turn:
         return self._pages.setdefault(page, _Turn())
@@ -281,6 +283,7 @@ class LinkClick:
         else:
             return
         self._clicks.tabs[target["targetId"]] = self
+        self._clicks.opened_from[target["targetId"]] = self.page
         self._tabs_opening.add(target["targetId"])
         self._changed.set()
 
