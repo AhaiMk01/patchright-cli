@@ -177,7 +177,7 @@ async def test_an_open_gives_up_on_a_session_that_takes_too_long_to_open(launchi
     second = await _run(state, "open", URL, tab="agent")
     answered.set()
 
-    assert second["success"] is False and "still opening session 'default'" in second["output"]
+    assert second["success"] is False and "waiting for another `open`" in second["output"]
     assert (await first)["success"] is True
     context.new_page.assert_not_awaited()
     assert (await _run(state, "open", URL, tab="agent"))["success"] is True
@@ -196,6 +196,17 @@ async def test_a_host_attach_waiting_for_another_does_not_hold_up_its_session():
 
         assert reply["success"] is True
         attach.cancel()
+
+
+@pytest.mark.asyncio
+async def test_a_host_attach_gives_up_waiting_for_another(monkeypatch):
+    monkeypatch.setattr(daemon, "SESSION_START_WAIT_SECONDS", 0.05)
+    state = DaemonState()
+    async with state._host_attach_lock:
+        reply = await asyncio.wait_for(_run(state, "attach", cdp="http://127.0.0.1:9", context="host"), 1)
+
+    assert reply["success"] is False and "waiting for another `open` or `attach`" in reply["output"]
+    assert not state._host_attach_lock.locked()
 
 
 @pytest.mark.asyncio

@@ -1654,27 +1654,30 @@ class DaemonState:
         return time.monotonic() - self.last_activity > self.idle_timeout
 
     @contextlib.asynccontextmanager
-    async def _starting_session(self, name: str):
+    async def _starting_session(self, name: str, host: bool):
         """Hold the session `name` while it is looked up or started: others that need it wait, then share it.
 
         Not for long: a command that ran after its client had given up would surprise everyone.
         """
-        lock = self._session_locks.setdefault(name, asyncio.Lock())
-        try:
-            async with asyncio.timeout(SESSION_START_WAIT_SECONDS):
-                await lock.acquire()
-        except TimeoutError:
-            raise RuntimeError(f"Another command is still opening session '{name}'. Try again.") from None
-        try:
+        locks = [self._session_locks.setdefault(name, asyncio.Lock())]
+        if host:
+            # First, so that an attach waiting for it does not hold up this session's other callers.
+            locks.insert(0, self._host_attach_lock)
+        async with contextlib.AsyncExitStack() as held:
+            try:
+                async with asyncio.timeout(SESSION_START_WAIT_SECONDS):
+                    for lock in locks:
+                        await held.enter_async_context(lock)
+            except TimeoutError:
+                raise RuntimeError(
+                    f"Session '{name}' is still waiting for another `open` or `attach` to finish. Try again."
+                ) from None
             yield
-        finally:
-            lock.release()
 
     async def get_or_create_session(self, name: str = "default", **kwargs) -> Session:
-        host = kwargs.get("cdp_endpoint") and kwargs.get("context_mode") == "host"
+        host = bool(kwargs.get("cdp_endpoint")) and kwargs.get("context_mode") == "host"
         try:
-            # The Host lock comes first, so that an attach waiting for it does not hold up this session's other callers.
-            async with self._host_attach_lock if host else contextlib.nullcontext(), self._starting_session(name):
+            async with self._starting_session(name, host):
                 return await self._get_or_create_session(name, **kwargs)
         except Exception as exc:
             # A session that never got registered was never open, so there is no target to recover.
