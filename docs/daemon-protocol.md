@@ -167,9 +167,8 @@ the file; `path` can differ, since a download never replaces a file. A reply
 waits up to 5 seconds for its downloads.
 
 A download is listed for the tab whose page started it, and for the default tab
-when no named tab's page did, so the default tab also lists the saved downloads
-of popups. A `refused` download is listed for the tab that sent `no-downloads`,
-also when a popup of that tab started it.
+when no named tab's page did. So the default tab lists a popup's downloads,
+saved or refused, until the popup is adopted as a named tab.
 
 `open` and `background-open` with `"no-downloads": true` in `options` save no
 download of the tab they open or use, nor of its popups, until that tab closes.

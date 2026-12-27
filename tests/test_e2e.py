@@ -1326,8 +1326,8 @@ class TestNoDownloads:
         finally:
             run("close")
 
-    def test_the_tab_that_asked_is_told(self, daemon, files_site):
-        """Of its popup's download, and of a Ctrl+click tab that came after the click gave up."""
+    def test_popups_and_late_tabs_save_nothing(self, daemon, files_site):
+        """A named tab's popup, and a Ctrl+click tab that came after the click gave up. Neither is that tab's page."""
         run, press, downloads_within = _driver(daemon, {"session": "no-downloads-tab"})
         run("open", "about:blank", profile=f"e2e-nodl-tab-{daemon}")
         tab = {"tab": "work"}
@@ -1335,7 +1335,10 @@ class TestNoDownloads:
             run("open", f"{files_site}/links", **tab, **{"no-downloads": True})
 
             press("button", "window", **tab)
-            assert downloads_within(5, **tab) == REFUSED
+            assert downloads_within(5) == REFUSED
+            # The popup keeps the flag under the name it is adopted by.
+            run("adopt", "2", tab="popup")
+            assert run("goto", f"{files_site}/f.zip", tab="popup")["downloads"] == REFUSED
 
             found = run("find", role="link", name="slow", exact=True, **tab)["data"]
             clicked = _cmd(
@@ -1345,7 +1348,7 @@ class TestNoDownloads:
                 {"session": "no-downloads-tab", **tab, "modifiers": "Control", "timeout-navigation": "200"},
             )
             assert clicked["success"] is False, clicked
-            assert downloads_within(6, **tab) == REFUSED
+            assert downloads_within(6) == REFUSED
         finally:
             run("close")
 

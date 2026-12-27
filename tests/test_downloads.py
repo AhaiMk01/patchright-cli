@@ -481,18 +481,30 @@ async def test_the_flag_leaves_a_download_that_started_in_the_same_turn(tmp_path
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("depth", [1, 2], ids=["popup", "popup-of-a-popup"])
-async def test_a_popups_refusal_goes_to_the_tab_that_asked(tmp_path, depth):
+@pytest.mark.parametrize("flag", [True, False], ids=["refused", "saved"])
+async def test_a_popups_download_is_listed_by_the_page_that_started_it(tmp_path, flag):
     state, session, arrive, _ = await _marked()
-    await _run(state, tmp_path, "open", tab="work", **{"no-downloads": True})
-    page = session.tabs["work"].page
-    for _ in range(depth):
-        page = _popup_of(page, arrive)
+    await _run(state, tmp_path, "open", tab="work", **({"no-downloads": True} if flag else {}))
+    popup = session.tabs["work"].page
+    for _ in range(2):
+        popup = _popup_of(popup, arrive)
         await asyncio.sleep(0.01)
-    page.download("f.zip", b"zip")
+    session.context.pages = [*session.context.pages, popup]
 
-    assert "downloads" not in await _run(state, tmp_path, "wait", ["0"])
-    assert (await _run(state, tmp_path, "wait", ["0"], tab="work"))["downloads"] == REFUSED
+    async def listed(**tab):
+        reply = await _run(state, tmp_path, "wait", ["0"], **tab)
+        return [d["state"] for d in reply.get("downloads", [])]
+
+    expected = ["refused" if flag else "saved"]
+    popup.download("f.zip", b"zip")
+    assert await listed(tab="work") == []
+    assert await listed() == expected
+
+    index = str(session.pages.index(popup))
+    assert (await _run(state, tmp_path, "adopt", [index], tab="child"))["success"] is True
+    popup.download("g.zip", b"zip")
+    assert await listed() == []
+    assert await listed(tab="child") == expected
 
 
 @pytest.mark.asyncio
