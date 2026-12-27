@@ -166,6 +166,11 @@ More states can be added later. `suggested_filename` is the name the site gives
 the file; `path` can differ, since a download never replaces a file. A reply
 waits up to 5 seconds for its downloads.
 
+A download is listed for the tab whose page started it, and for the default tab
+when no named tab's page did, so the default tab also lists the saved downloads
+of popups. A `refused` download is listed for the tab that sent `no-downloads`,
+also when a popup of that tab started it.
+
 `open` and `background-open` with `"no-downloads": true` in `options` save no
 download of the tab they open or use, nor of its popups, until that tab closes.
 The open succeeds also when the URL is a file, and a `refused` entry says that it

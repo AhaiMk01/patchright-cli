@@ -1220,6 +1220,7 @@ FILE_PAGES = {
     # Its opener is gone by the time the next popup goes to the file.
     "/chain": """<title>chain</title><button onclick="window.open('/late'); window.close()">go</button>""",
     "/late": "<title>late</title><p>x</p><script>setTimeout(() => location.href = '/f.zip', 1500)</script>",
+    "/links": """<title>links</title><button onclick="window.open('/timer')">window</button>""",
 }
 
 
@@ -1251,25 +1252,38 @@ def files_site():
 REFUSED = [{"state": "refused", "suggested_filename": "f.zip"}]
 
 
+def _driver(port, session):
+    """Run commands in `session`, click by role and name, and wait for a reply that lists downloads."""
+
+    def run(command, *args, **options):
+        reply = _cmd(port, command, list(args), {**session, **options})
+        assert reply["success"] is True, reply
+        return reply
+
+    def press(role, name, **options):
+        # By text, which also looks into frames; a popup may still be loading.
+        deadline = time.monotonic() + 5
+        while True:
+            hits = run("find", name, **options)["data"]
+            ref = next((h["ref"] for h in hits if (h["role"], h["name"]) == (role, name)), None)
+            if ref or time.monotonic() > deadline:
+                return run("click", ref, **options)
+            time.sleep(0.1)
+
+    def downloads_within(seconds, **options):
+        deadline = time.monotonic() + seconds
+        while time.monotonic() < deadline:
+            if found := run("wait", "200", **options).get("downloads"):
+                return found
+
+    return run, press, downloads_within
+
+
 @pytest.mark.e2e
 class TestNoDownloads:
     @pytest.mark.parametrize("context", ["launched", "attached"])
     def test_the_tab_and_its_popups_save_nothing(self, daemon, files_site, running_chrome, context):
-        session = {"session": f"no-downloads-{context}"}
-
-        def run(command, *args, **options):
-            reply = _cmd(daemon, command, list(args), {**session, **options})
-            assert reply["success"] is True, reply
-            return reply
-
-        def press(role, name):
-            return run("click", run("find", role=role, name=name, exact=True)["data"][0]["ref"])
-
-        def downloads_within(seconds):
-            deadline = time.monotonic() + seconds
-            while time.monotonic() < deadline:
-                if found := run("wait", "200").get("downloads"):
-                    return found
+        run, press, downloads_within = _driver(daemon, {"session": f"no-downloads-{context}"})
 
         flag = {"no-downloads": True}
         if context == "attached":
@@ -1291,6 +1305,19 @@ class TestNoDownloads:
             saved = run("open", f"{files_site}/f.zip", tab="plain")["downloads"]
             assert [d["state"] for d in saved] == ["saved"]
             Path(saved[0]["path"]).unlink()
+        finally:
+            run("close")
+
+    def test_the_tab_that_asked_is_told(self, daemon, files_site):
+        """Of its popup's download."""
+        run, press, downloads_within = _driver(daemon, {"session": "no-downloads-tab"})
+        run("open", "about:blank", profile=f"e2e-nodl-tab-{daemon}")
+        tab = {"tab": "work"}
+        try:
+            run("open", f"{files_site}/links", **tab, **{"no-downloads": True})
+
+            press("button", "window", **tab)
+            assert downloads_within(5, **tab) == REFUSED
         finally:
             run("close")
 

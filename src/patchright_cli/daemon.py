@@ -223,10 +223,11 @@ class Session:
         self._unclaimed_requests: list[dict] = []
         self._known_pages: weakref.WeakSet = weakref.WeakSet()
         self.unreported_downloads: list = []
-        # Pages of `open --no-downloads` and their popups.
-        self._no_download_pages: weakref.WeakSet = weakref.WeakSet()
-        # The downloads to refuse, and per download the task that settles it.
-        self._refused: weakref.WeakSet = weakref.WeakSet()
+        # The pages that take no download: those of `open --no-downloads`, each with None, and their popups,
+        # each with the page of the tab that asked.
+        self._no_download_pages: weakref.WeakKeyDictionary = weakref.WeakKeyDictionary()
+        # Per download: the page of the tab that refused it, and the task that settles it.
+        self._refused_for: weakref.WeakKeyDictionary = weakref.WeakKeyDictionary()
         self._settling: weakref.WeakKeyDictionary = weakref.WeakKeyDictionary()
         self._pending_dialog_action: tuple | None = None
         # Media features set by `set-color-scheme` and friends, as emulate_media
@@ -375,8 +376,7 @@ class Session:
         if self.uses_host_context and opener is not None and opener in self.own_pages:
             self.own_pages.add(page)
         # The tab of a Ctrl+click has no opener, but the click knows its page.
-        if (opener or (link and link.page)) in self._no_download_pages:
-            self.refuse_downloads(page)
+        self._inherit_refusal(page, opener or (link and link.page))
         tracked = page in self.pages
         if not tracked:
             # A link click already knows its tab, which has no opener after a Ctrl+click.
@@ -537,18 +537,26 @@ class Session:
 
     def refuse_downloads(self, page) -> None:
         """Save no download of `page`, or of the popups it opens from now on."""
-        self._no_download_pages.add(page)
+        self._no_download_pages[page] = None
+
+    def _asking_tab(self, page):
+        """The page of the tab whose `--no-downloads` covers `page`, or None."""
+        return (self._no_download_pages[page] or page) if page in self._no_download_pages else None
+
+    def _inherit_refusal(self, page, source) -> None:
+        if (tab := self._asking_tab(source)) is not None:
+            self._no_download_pages.setdefault(page, tab)
 
     def _refuse_if_marked(self, download) -> None:
-        if download.page in self._no_download_pages:
-            self._refused.add(download)
+        if (tab := self._asking_tab(download.page)) is not None:
+            self._refused_for[download] = tab
 
     async def _settle_download(self, download, placing: asyncio.Event | None) -> dict | None:
         """Refuse `download` if asked to, else wait for its end. Returns its entry, or None for one to save."""
         if placing is not None:
             await placing.wait()
             self._refuse_if_marked(download)
-        if download not in self._refused:
+        if download not in self._refused_for:
             with contextlib.suppress(Exception):
                 await download.failure()
             return None
@@ -570,11 +578,13 @@ class Session:
 
     def take_downloads(self) -> list:
         tab = self.active_tab
+        # A refused one goes to the tab that refused it, also when a popup started it.
+        pages = {d: self._refused_for.get(d, d.page) for d in self.unreported_downloads}
         if tab.page is not None:
-            taken = [d for d in self.unreported_downloads if d.page is tab.page]
+            taken = [d for d, page in pages.items() if page is tab.page]
         else:
             named = [t.page for t in self.tabs.values() if t.page is not None]
-            taken = [d for d in self.unreported_downloads if d.page not in named]
+            taken = [d for d, page in pages.items() if page not in named]
         self.unreported_downloads = [d for d in self.unreported_downloads if d not in taken]
         return taken
 

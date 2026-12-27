@@ -481,6 +481,21 @@ async def test_the_flag_leaves_a_download_that_started_in_the_same_turn(tmp_path
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("depth", [1, 2], ids=["popup", "popup-of-a-popup"])
+async def test_a_popups_refusal_goes_to_the_tab_that_asked(tmp_path, depth):
+    state, session, arrive, _ = await _marked()
+    await _run(state, tmp_path, "open", tab="work", **{"no-downloads": True})
+    page = session.tabs["work"].page
+    for _ in range(depth):
+        page = _popup_of(page, arrive)
+        await asyncio.sleep(0.01)
+    page.download("f.zip", b"zip")
+
+    assert "downloads" not in await _run(state, tmp_path, "wait", ["0"])
+    assert (await _run(state, tmp_path, "wait", ["0"], tab="work"))["downloads"] == REFUSED
+
+
+@pytest.mark.asyncio
 async def test_a_phrase_in_a_call_log_does_not_make_a_failure_a_file(tmp_path):
     page = _Page()
     log = 'Call log:\n  - navigating to "https://site.example/Download is starting"'
