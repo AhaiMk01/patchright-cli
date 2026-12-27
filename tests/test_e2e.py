@@ -478,6 +478,9 @@ def file_on_load():
                 "/bare": b"<title>page</title><script>location.href = '/file.zip'</script>",
                 "/bare-204": b"<title>page</title><script>location.href = '/204'</script>",
                 "/svg": b"<svg xmlns='http://www.w3.org/2000/svg'/>",
+                "/moved": b"<body><button>go</button><script>onload = () => { const div = "
+                b"document.createElement('div'); document.documentElement.append(div); div.append(document.body) }"
+                b"</script>",
             }.get(self.path, b"zip")
             if self.path in ("/late", "/slow.png"):
                 time.sleep(2)
@@ -619,6 +622,16 @@ class TestFileOnLoad:
                 saved = re.search(r"- Saved to (.+file.*\.zip)", reply["output"])
                 assert saved, reply["output"]
                 Path(saved[1]).unlink()
+        finally:
+            _cmd(daemon, "close", options=tab)
+
+    def test_a_body_moved_under_another_element_is_still_read(self, daemon, file_on_load):
+        """`document.body` is null there, while the snapshot's own `body` selector still finds it."""
+        tab = {"tab": "moved-body"}
+        assert _cmd(daemon, "open", ["about:blank"], tab)["success"] is True
+        try:
+            reply = _cmd(daemon, "goto", [file_on_load + "moved"], tab)
+            assert 'button "go"' in Path(reply["snapshot_path"]).read_text(encoding="utf-8"), reply
         finally:
             _cmd(daemon, "close", options=tab)
 

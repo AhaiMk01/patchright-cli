@@ -2110,7 +2110,7 @@ class RefFormatError(ValueError):
 
 
 async def _has_no_body(session: Session, page) -> bool:
-    """Whether `page` is a complete document without a body, as when a script left before the body began.
+    """Whether `page` is a complete document with nothing to snapshot, as when a script left before the body began.
 
     aria_snapshot waits for a body as long as it may, which a document still being parsed does need. Not asked under
     the debugger, where it would be one more call to pause.
@@ -2120,7 +2120,8 @@ async def _has_no_body(session: Session, page) -> bool:
     with contextlib.suppress(Exception):
         # Bounded, because a page held by a dialog or a long script does not answer.
         async with asyncio.timeout(1):
-            state, has_body = await page.evaluate("[document.readyState, !!document.body]")
+            # What aria_snapshot looks for, anywhere: a body moved under another element is not `document.body`.
+            state, has_body = await page.evaluate("[document.readyState, !!document.querySelector('body,frameset')]")
         return state == "complete" and not has_body
     return False
 
