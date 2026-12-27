@@ -35,9 +35,9 @@ class _Page:
     def is_closed(self) -> bool:
         return False
 
-    def fire(self, event: str) -> None:
+    def fire(self, event: str, about=None) -> None:
         for handler in list(self._handlers.get(event, [])):
-            handler(self)
+            handler(about or self)
 
 
 async def _state(*urls: str, host_has: int | None = None) -> tuple[DaemonState, Session, list[_Page]]:
@@ -1263,3 +1263,13 @@ async def test_a_tab_close_during_another_callers_close_does_not_hit_the_tab_tha
     two.close.assert_not_awaited()
     assert (await _run(state, "title", tab="two"))["output"] == "https://two.test"
     assert (await _run(state, "title"))["output"] == "https://mine.test"
+
+
+@pytest.mark.asyncio
+async def test_a_frame_that_leaves_and_is_removed_is_let_go():
+    _, session, (page,) = await _state("https://a.test")
+    iframe = MagicMock(page=page)
+    session.interactions.on_request(MagicMock(frame=iframe, redirected_from=None))
+    assert session.is_leaving(iframe)
+    page.fire("framedetached", iframe)
+    assert not session.is_leaving(iframe)

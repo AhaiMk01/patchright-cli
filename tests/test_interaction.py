@@ -2,8 +2,10 @@
 
 import ast
 import asyncio
+import gc
 import inspect
 import time
+import weakref
 from unittest.mock import AsyncMock, MagicMock
 
 import pytest
@@ -373,6 +375,10 @@ async def test_a_plain_click_that_opens_nothing_waits_for_nothing_and_listens_on
 ERROR_PAGE = "chrome-error://chromewebdata/"
 
 
+async def never(*_):
+    await asyncio.Event().wait()
+
+
 class Goes:
     """What a Session passes on: the requests of a context's frames, and the pages that come of them."""
 
@@ -389,8 +395,8 @@ class Goes:
         request.failure = reason
         self.clicks.trips.on_failed(request)
 
-    def answers(self, request):
-        self.clicks.trips.on_response(MagicMock(request=request))
+    def answers(self, request, status=200, **headers):
+        self.clicks.trips.on_response(MagicMock(request=request, status=status, headers=headers))
 
     def arrives(self, frame, url):
         frame.page.url = url
@@ -697,8 +703,194 @@ async def test_a_window_belongs_to_the_last_click_that_can_reach_it():
     assert [click.link.windows for click in (root, popup, stranger)] == [[], [window], []]
 
 
-async def never(*_):
-    await asyncio.Event().wait()
+@pytest.mark.parametrize("settled", [False, True])
+@pytest.mark.parametrize("last", ["its own click", "the other click"])
+async def test_a_window_is_sent_by_the_click_on_it_and_not_by_one_that_could_reach_it(settled, last):
+    clicks = Interactions()
+    opener, own = Click(clicks, new_tab=False), Click(clicks, new_tab=False)
+    own.page.opener = AsyncMock(return_value=opener.page)
+    own.page.main_frame.parent_frame = None
+    opener.page.context.pages = own.page.context.pages = [opener.page, own.page]
+    pressing = asyncio.Event()
+
+    async def leave():
+        if settled:  # Chrome has said where it goes, and its request is still to come
+            own.emit("Page.frameRequestedNavigation", frameId="opener", disposition="currentTab")
+        else:
+            await pressing.wait()
+
+    acts = {own: leave, opener: pressing.wait}
+    tasks = {}
+    for click in (own, opener) if last == "the other click" else (opener, own):
+        tasks[click] = asyncio.create_task(click.run(acts[click]))
+        await click.settle()
+    goes_to = Goes(clicks)
+    request = goes_to.asks(own.page.main_frame)
+    pressing.set()
+    assert await asyncio.wait_for(tasks[opener], 1) is None
+    goes_to.fails(request)
+    goes_to.arrives(own.page.main_frame, ERROR_PAGE)
+    assert opener.link.windows == []
+    tasks[own].cancel()
+
+
+@pytest.mark.parametrize("first", ["the load", "the click"])
+async def test_a_window_that_a_load_sends_elsewhere_is_not_the_clicks(beside, first):
+    window, pressing = beside.window_there, asyncio.Event()
+    load = beside.clicks.unwatched(window)
+    if first == "the load":
+        await load.__aenter__()
+    task = asyncio.create_task(beside.run(pressing.wait))
+    await beside.settle()
+    if first == "the click":
+        await load.__aenter__()
+    request = beside.goes_to.asks(window.main_frame)
+    beside.goes_to.answers(request)
+    beside.goes_to.arrives(window.main_frame, "http://a.test/js")
+    # The page that the load brought goes on by itself.
+    beside.goes_to.fails(beside.goes_to.asks(window.main_frame))
+    beside.goes_to.arrives(window.main_frame, ERROR_PAGE)
+    pressing.set()
+    assert await asyncio.wait_for(task, 1) is None
+    assert beside.link.windows == []
+    await load.__aexit__(None, None, None)
+
+
+async def test_a_window_that_the_click_takes_from_a_load_is_the_clicks(beside):
+    window = beside.window_there
+    async with beside.clicks.unwatched(window):
+        beside.goes_to.asks(window.main_frame)
+        task, request = await sends(beside, window)
+        assert not task.done()
+        beside.goes_to.fails(request)
+        beside.goes_to.arrives(window.main_frame, ERROR_PAGE)
+        assert await asyncio.wait_for(task, 1) is None
+    assert beside.link.windows == [window]
+
+
+@pytest.mark.parametrize("while_it", ["is on its way", "loads"])
+async def test_a_load_that_takes_a_clicks_window_ends_the_wait_for_it(beside, while_it):
+    window = beside.window_there
+    task, request = await sends(beside, window)
+    if while_it == "loads":
+        window.wait_for_load_state = never
+        beside.goes_to.answers(request)
+        beside.goes_to.arrives(window.main_frame, "http://a.test/slow")
+        await beside.settle()
+    assert not task.done()
+    async with beside.clicks.unwatched(window):
+        request = beside.goes_to.asks(window.main_frame)
+        # Nothing answers the load.
+        assert await asyncio.wait_for(task, 1) is None
+    assert beside.link.windows == []
+
+
+async def test_a_window_whose_page_goes_on_by_itself_stays_the_clicks(beside):
+    window = beside.window_there
+    task, request = await sends(beside, window)
+    beside.goes_to.answers(request)
+    beside.goes_to.arrives(window.main_frame, "http://a.test/js")
+    request = beside.goes_to.asks(window.main_frame)
+    await beside.settle()
+    assert not task.done()
+    beside.goes_to.fails(request)
+    beside.goes_to.arrives(window.main_frame, ERROR_PAGE)
+    assert await asyncio.wait_for(task, 1) is None
+    assert beside.link.windows == [window]
+
+
+async def test_a_load_that_takes_the_clicks_own_page_takes_the_blame():
+    click = Click(new_tab=False)
+    goes_to = Goes(click.clicks)
+    leave = AsyncMock(
+        side_effect=lambda: click.emit("Page.frameRequestedNavigation", frameId="opener", disposition="currentTab")
+    )
+    task = asyncio.create_task(click.run(leave))
+    await click.settle()
+    goes_to.asks(click.page.main_frame)
+    assert not click.link.overtaken
+    async with click.clicks.unwatched(click.page):
+        goes_to.asks(click.page.main_frame)
+        assert click.link.overtaken
+    task.cancel()
+
+
+async def test_a_load_that_takes_a_plain_clicks_own_page_takes_the_blame(no_hurry, monkeypatch):
+    monkeypatch.setattr(interaction, "TURN_SECONDS", 0.01)
+    click, pressing = Failing(), asyncio.Event()
+    task = asyncio.create_task(click.run(pressing.wait))
+    await click.settle()
+    async with click.clicks.unwatched(click.page):
+        click.fails()
+        click.moves(ERROR_PAGE)
+        pressing.set()
+        assert await asyncio.wait_for(task, 1) is None
+
+
+async def test_a_load_holds_up_the_next_click_only_until_it_sets_off():
+    click = Click()
+    async with click.clicks.unwatched(click.page):
+        Goes(click.clicks).asks(click.page.main_frame)
+        started = time.monotonic()
+        task = asyncio.create_task(click.run())
+        assert await asyncio.wait_for(task, 5) is None
+        assert time.monotonic() - started < 0.5
+
+
+@pytest.mark.parametrize("status", [301, 302, 303, 307, 308])
+def test_a_redirect_is_no_answer_yet(status):
+    clicks, window = Interactions(), window_of()
+    goes_to = Goes(clicks)
+    request = goes_to.asks(window.main_frame)
+    goes_to.answers(request, status, location="/two")
+    goes_to.arrives(window.main_frame, "http://a.test/one#state")  # the page it leaves, before the next request
+    trip = clicks.trips.of(window.main_frame)
+    assert trip is not None and not trip.answered
+    redirected = goes_to.asks(window.main_frame, redirected_from=request)
+    assert clicks.trips.of(window.main_frame) is trip
+    goes_to.answers(redirected)
+    goes_to.arrives(window.main_frame, "http://a.test/two")
+    assert trip.arrived and clicks.trips.of(window.main_frame) is None
+
+
+def test_a_redirect_without_an_address_is_the_answer():
+    """Chrome shows its body."""
+    clicks, window = Interactions(), window_of()
+    goes_to = Goes(clicks)
+    goes_to.answers(goes_to.asks(window.main_frame), 302)
+    goes_to.arrives(window.main_frame, "http://a.test/nowhere")
+    assert clicks.trips.of(window.main_frame) is None
+
+
+def test_a_frame_that_is_gone_is_not_kept():
+    trips, page = Interactions().trips, window_of()
+
+    class Frame:
+        parent_frame = page.main_frame
+
+    frame = Frame()
+    frame.page = page
+    request = MagicMock(frame=frame, redirected_from=None)
+    trip = trips.begin(request)
+    trips.drop_frame(frame)
+    assert trip.over.is_set()
+    gone = weakref.ref(frame)
+    del frame, request, trip
+    gc.collect()
+    assert gone() is None
+
+
+@pytest.mark.parametrize("kind", [Click, Plain])
+async def test_a_blank_window_that_chrome_says_nothing_about_is_an_error(kind):
+    """It is on its way, and its request came before its page was known."""
+    click = kind()
+    tab = window_of(click.page, url="about:blank")
+    use_link(tab, MagicMock(), "http://a.test/").send.side_effect = never
+    task = asyncio.create_task(click.run(AsyncMock(side_effect=lambda: click.target("tab", openerId="opener")), 0.05))
+    await click.settle()
+    click.link.tab_ready(tab)
+    with pytest.raises(TimeoutError):
+        await task
 
 
 @pytest.mark.parametrize("leaves", [True, False])

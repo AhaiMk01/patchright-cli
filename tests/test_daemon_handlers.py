@@ -8,7 +8,7 @@ from unittest.mock import AsyncMock, MagicMock, patch
 import pytest
 
 from patchright_cli.daemon import DaemonState, Launched, Session, handle_command
-from patchright_cli.interaction import Interactions
+from patchright_cli.interaction import Interaction, Interactions
 from tests.ref_helpers import use_link, use_refs
 from tests.session_helpers import attached, report_page
 
@@ -1518,6 +1518,7 @@ async def test_attaching_a_page_sends_no_runtime_enable():
         "crash",
         "download",
         "framenavigated",
+        "framedetached",
     ]
 
 
@@ -1821,3 +1822,87 @@ async def test_generate_locator_flags_too_many_matches(mock_state, mock_session)
 
     r = await handle_command(mock_state, {"command": "generate-locator", "args": ["e1"]})
     assert r["output"] == "getByRole('button', { name: 'Buy', exact: true })  # ambiguous: 25 matches"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("command", ["goto", "reload", "go-back", "go-forward"])
+async def test_an_input_is_not_blamed_for_a_load_of_its_page(mock_state, command):
+    page = MagicMock(url="https://a.test/", title=AsyncMock(return_value="A"))
+    use_link(page, MagicMock(), None)
+    page.aria_snapshot = AsyncMock(return_value="- button [ref=e1]")
+    session = Session("default", page.context, [page])
+    session.tabs["default"].history = ["https://a.test/0", "https://a.test/", "https://a.test/2"]
+    session.tabs["default"].history_index = 1
+    mock_state.sessions = {"default": session}
+    pressing = asyncio.Event()
+    press = Interaction(page, session.interactions, named=False)
+
+    async def press_until_loaded():
+        await press.run(page.main_frame, pressing.wait, 5)
+
+    async def load(*_, **__):
+        request = MagicMock(frame=page.main_frame, redirected_from=None)
+        session.interactions.on_request(request)
+
+    page.goto = page.reload = load
+    with patch("patchright_cli.interaction.TURN_SECONDS", 0.01):
+        pressed = asyncio.create_task(press_until_loaded())
+        await asyncio.sleep(0.01)
+        assert not press.overtaken
+        args = ["https://a.test/3"] if command == "goto" else []
+        reply = await handle_command(mock_state, {"command": command, "args": args})
+    assert reply["success"] is True, reply
+    assert press.overtaken
+    pressing.set()
+    await pressed
+
+
+def _in_an_iframe(session, **handle):
+    """A ref in a page with an iframe. Returns the handle that is asked for the element's frame."""
+    locator = use_refs(session)
+    locator.hover = AsyncMock()
+    use_link(session.page, locator, None)
+    session.page.frames = [session.page.main_frame, MagicMock()]
+    element = MagicMock(dispose=AsyncMock(), **handle)
+    locator.element_handle = AsyncMock(return_value=element)
+    return element
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "ask",
+    [
+        {"return_value": MagicMock(parent_frame=None)},
+        {"return_value": None},  # the element has gone meanwhile
+        {"side_effect": RuntimeError("Execution context was destroyed")},
+    ],
+    ids=["found", "gone", "fails"],
+)
+@pytest.mark.parametrize("command", ["hover", "click"])
+async def test_the_handle_that_names_the_frame_is_let_go(mock_state, mock_session, command, ask):
+    mock_state.sessions = {"default": mock_session}
+    element = _in_an_iframe(mock_session, owner_frame=AsyncMock(**ask))
+    # A page that has closed meanwhile is no reason to fail.
+    element.dispose.side_effect = RuntimeError("Target closed")
+    locator = mock_session.page.get_by_ref.return_value
+    locator.evaluate = AsyncMock(return_value="https://a.test/" if command == "click" else None)
+    locator.click = AsyncMock()
+    reply = await handle_command(mock_state, {"command": command, "args": ["e2"]})
+    element.dispose.assert_awaited_once()
+    assert reply["success"] is ("side_effect" not in ask), reply
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("focused", [True, False])
+async def test_the_handle_that_names_the_focus_is_let_go(mock_state, mock_session, focused):
+    mock_state.sessions = {"default": mock_session}
+    page = mock_session.page
+    use_link(page, MagicMock(), None)
+    page.keyboard.press = AsyncMock()
+    handle = MagicMock(dispose=AsyncMock())
+    handle.as_element.return_value = MagicMock(content_frame=AsyncMock(return_value=None)) if focused else None
+    page.main_frame.child_frames = [MagicMock()]
+    page.main_frame.evaluate_handle = AsyncMock(return_value=handle)
+    reply = await handle_command(mock_state, {"command": "press", "args": ["a"]})
+    assert reply["success"] is True, reply
+    handle.dispose.assert_awaited_once()

@@ -561,12 +561,15 @@ def error_site():
         "/windows": "<title>windows</title><button onclick=\"window.open('/two', 'win')\">open</button>"
         "<button onclick=\"window.open(origin.replace('127.0.0.1', 'localhost') + '/two', 'win')\">other site</button>"
         f"<a href='{dead}' target='win'>link</a> <a href='/slow' target='win'>slow link</a> "
+        "<a href='/nowhere' target='win'>nowhere</a> "
         f"<button onclick=\"window.open('{dead}', 'win')\">button</button>"
         f"<button onclick=\"window.open('about:blank').location = '{dead}'\">blank</button>"
         f"<a href='#' onclick=\"window.open('about:blank').location = '{dead}'\">blank link</a>"
         "<button onclick=\"window.open('about:blank').location = '/slow'\">blank slow</button>"
         "<button onclick=\"window.open('about:blank')\">stays blank</button><button>nothing</button>"
         f"<input aria-label='key' onkeydown=\"window.open('about:blank').location = '{dead}'\">",
+        "/new-tab": "<title>new tab</title><a href='/stream' target='_blank'>streams</a>",
+        "/overtaken": "<title>overtaken</title><form action='/slow'><input aria-label='slow'></form><a href='/slow'>slow link</a>",
         "/inner": "<title>inner</title><form action='/slow'><input aria-label='inner'></form><script>"
         "addEventListener('keydown', event => { if (event.key == 'i') parent.postMessage('heard', '*') })</script>",
     }
@@ -581,6 +584,15 @@ def error_site():
             body = pages.get(self.path, f"<title>{self.path[1:]}</title>")
             if self.path in ("/slow", "/leads"):
                 time.sleep(1.5)
+            if self.path == "/stream":  # its body ends late, so it stays loading
+                self.send_response(200)
+                self.send_header("Content-Type", "text/html")
+                self.end_headers()
+                self.wfile.write(b"<title>stream</title>" + b" " * 2048)
+                self.wfile.flush()
+                time.sleep(3)
+                self.close_connection = True
+                return
             if self.path == "/drop":
                 time.sleep(1.5)
                 self.close_connection = True
@@ -588,8 +600,14 @@ def error_site():
             if self.path == "/once":
                 visits.append(self.path)
                 body = leaves if len(visits) > 1 else body
-            if self.path == "/moved":
+            if self.path in ("/moved", "/nowhere"):
                 self.send_response(302)
+                if self.path == "/nowhere":
+                    self.send_header("Content-Type", "text/html")
+                    self.send_header("Content-Length", str(len(body)))
+                    self.end_headers()
+                    self.wfile.write(body.encode())
+                    return
                 self.send_header("Location", dead)
                 self.end_headers()
                 return
@@ -936,6 +954,91 @@ class TestErrorPage:
                 dead = callers.submit(run, "click", "link=link", tab="two")
                 assert dead.result()["success"] is False, dead.result()
                 assert fine.result()["success"] is True, fine.result()
+
+    @pytest.fixture
+    def shared(self, error_site, on):
+        """Tab `one` on a page that opened a window, and tab `two` in that window. Yields `run`."""
+        run = on("/windows", tab="one")
+        assert run("click", "button=open", tab="one")["success"] is True
+        window = next(tab["index"] for tab in run("tab-list")["data"] if tab["url"] == f"{error_site[0]}/two")
+        assert run("adopt", str(window), tab="two")["success"] is True
+        return run
+
+    @pytest.mark.parametrize("command", ["click", "press", "goto", "goto redirecting", "reload"])
+    def test_an_input_is_not_blamed_for_what_a_command_in_a_window_it_can_reach_does(self, error_site, shared, command):
+        """A `hover` failed when a caller in the window that its page had opened went to a dead address meanwhile."""
+        run, (site, dead) = shared, error_site
+        button = run("find", role="button", name="nothing", tab="one")["data"][0]["ref"]
+        done = threading.Event()
+
+        def hover() -> list[str]:
+            failures = []
+            while not done.is_set():
+                reply = run("hover", button, tab="one")
+                if not reply["success"]:
+                    failures.append(reply["output"])
+            return failures
+
+        def goes_to_the_dead_address() -> dict:
+            if command == "goto":
+                return run("goto", dead, tab="two")
+            if command == "goto redirecting":
+                return run("goto", f"{site}/js", tab="two")
+            assert run("goto", site + ("/keys" if command == "press" else "/links"), tab="two")["success"] is True
+            if command == "click":
+                return run("click", "link=same", tab="two")
+            if command == "press":
+                assert run("click", "textbox=form", tab="two")["success"] is True
+                return run("press", "Enter", tab="two")
+            assert run("eval", "history.replaceState(null, '', '/js')", tab="two")["success"] is True
+            return run("reload", tab="two")
+
+        with ThreadPoolExecutor(1) as other:
+            hovering = other.submit(hover)
+            try:
+                for _ in range(8):
+                    reply = goes_to_the_dead_address()
+                    assert reply["success"] is False and "ERR_CONNECTION_REFUSED" in reply["output"], reply
+            finally:
+                done.set()
+            assert hovering.result() == []
+
+    def test_a_click_is_not_blamed_for_a_load_that_took_its_window(self, error_site, shared):
+        run = shared
+        with ThreadPoolExecutor(1) as other:
+            waiting = other.submit(run, "click", "link=slow link", tab="one")
+            time.sleep(0.8)
+            assert run("goto", error_site[1], tab="two")["success"] is False
+            assert waiting.result()["success"] is True, waiting.result()
+
+    def test_a_click_is_not_blamed_for_a_load_that_took_its_new_tab(self, daemon, error_site, on):
+        """The default tab is in the new tab before that has loaded, and so is its next command."""
+        run = on("/new-tab")
+        with ThreadPoolExecutor(1) as other:
+            waiting = other.submit(run, "click", "link=streams")
+            deadline = time.monotonic() + 5
+            while not run("url")["output"].endswith("/stream"):
+                assert time.monotonic() < deadline
+            assert run("goto", error_site[1])["success"] is False
+            assert waiting.result()["success"] is True, waiting.result()
+
+    @pytest.mark.parametrize("command", [["click", "link=slow link"], ["press", "Enter"]], ids=lambda value: value[0])
+    def test_an_input_is_not_blamed_for_a_load_that_took_its_own_page(self, error_site, on, command):
+        run = on("/overtaken", tab="one")
+        assert run("click", "textbox=slow", tab="one")["success"] is True
+        with ThreadPoolExecutor(1) as other:
+            waiting = other.submit(run, *command, tab="one")
+            time.sleep(0.8)
+            assert run("goto", error_site[1], tab="one")["success"] is False
+            assert waiting.result()["success"] is True, waiting.result()
+
+    def test_a_redirect_that_leads_nowhere_is_a_page(self, shared):
+        """Chrome shows the body of a 302 without a `Location`, and asks for no other page."""
+        started = time.monotonic()
+        reply = shared("click", "link=nowhere", tab="one")
+        assert reply["success"] is True, reply
+        assert time.monotonic() - started < 10
+        assert shared("title", tab="two")["output"] == "nowhere"
 
     def test_a_click_is_not_blamed_for_a_failure_that_is_not_its_own(self, daemon, error_site, session):
         site, dead = error_site
