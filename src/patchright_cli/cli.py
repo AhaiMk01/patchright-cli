@@ -467,7 +467,8 @@ def _warn_outdated_version() -> None:
         except OSError:
             pass
 
-    if _version_tuple(latest) > _version_tuple(__version__):
+    # None until a request has succeeded.
+    if latest and _version_tuple(latest) > _version_tuple(__version__):
         echo(
             f"note: patchright-cli {latest} is available (you have {__version__}). "
             f"Upgrade with `pip install -U patchright-cli`.",
