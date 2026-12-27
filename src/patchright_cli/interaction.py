@@ -627,6 +627,10 @@ class Interaction:
         if event["frame"]["id"] == self._page_target:
             self._arrived = True
             self.unreachable = event["frame"].get("unreachableUrl")
+            # The frames of the page before it are gone, and Chrome may not say so of each.
+            self._frames = {
+                frame_id: started for frame_id, started in self._frames.items() if frame_id == self._page_target
+            }
         self._changed.set()
 
     def _on_stopped(self, event: dict) -> None:

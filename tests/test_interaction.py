@@ -309,6 +309,24 @@ async def test_no_answer_in_time_is_an_error(click, disposition):
     click.page.remove_listener.assert_called()
 
 
+async def test_the_next_page_takes_the_frames_of_the_one_before_with_it(click):
+    """A form sent to a hidden frame, and then the page leaves: Chrome may say no more about that frame."""
+
+    def leave():
+        click.emit("Page.frameRequestedNavigation", frameId="hidden", disposition="currentTab")
+        click.emit("Page.frameStartedLoading", frameId="hidden")
+        click.goes("currentTab")
+
+    task = asyncio.create_task(click.run(AsyncMock(side_effect=leave)))
+    await click.settle()
+    click.emit("Page.frameStartedLoading", frameId=MAIN)
+    click.emit("Page.frameNavigated", frame={"id": MAIN})
+    await click.settle()
+    assert not task.done()  # the page itself still loads
+    click.emit("Page.frameStoppedLoading", frameId=MAIN)
+    assert await asyncio.wait_for(task, 1) is None
+
+
 def an_ad_hangs(click):
     click.emit("Page.frameRequestedNavigation", frameId="ad", disposition="currentTab")
     click.emit("Page.frameStartedLoading", frameId="ad")
