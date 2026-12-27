@@ -530,6 +530,11 @@ def error_site():
         f"<button onclick=\"document.querySelector('iframe').src = '{dead}'\">framed</button>"
         "<button onclick=\"location.href = '/ok'\">fine</button><iframe></iframe>"
         "<button onclick=\"window.open('/slow')\">slow window</button>",
+        "/keys": f"<title>keys</title><form action='{dead}'><input aria-label='form'></form>"
+        f"<form action='{dead}' target='_blank'><input aria-label='window'></form>"
+        f"<input aria-label='script' onkeydown=\"if (event.key == 'Enter') location.href = '{dead}'\">"
+        "<form action='/slow'><input aria-label='slow'></form><form action='/file'><input aria-label='file'></form>"
+        "<input aria-label='dialog' onkeydown=\"if (event.key == 'Enter') alert('hi')\"><input aria-label='plain'>",
     }
     visits = []
 
@@ -538,6 +543,7 @@ def error_site():
             pass
 
         def do_GET(self) -> None:
+            self.path = self.path.removesuffix("?")  # a form without fields to send adds it
             body = pages.get(self.path, f"<title>{self.path[1:]}</title>")
             if self.path == "/slow":
                 time.sleep(1.5)
@@ -658,6 +664,42 @@ class TestErrorPage:
         succeeded, output = click("fine")
         assert succeeded and "- Page Title: ok" in output, output
         assert click("window") == (False, f"{failed}\nhelp: the click opened a new tab; run `tab-list`")
+
+    def test_enter_waits_for_the_page_it_leads_to_and_fails_when_that_does(self, daemon, error_site, session):
+        """The reply came before the next page, described the one before it, and said it worked (#106)."""
+        site, dead = error_site
+
+        def enter(name, how):
+            assert _cmd(daemon, "goto", [f"{site}/keys"], session)["success"] is True
+            found = _cmd(daemon, "find", options={**session, "role": "textbox", "name": name, "exact": True})
+            ref = found["data"][0]["ref"]
+            if how == "fill":
+                return _cmd(daemon, "fill", [ref, "x"], {**session, "submit": True})
+            assert _cmd(daemon, "click", [ref], session)["success"] is True
+            if how == "submit":
+                return _cmd(daemon, "type", ["x"], {**session, "submit": True})
+            return _cmd(daemon, *{"newline": ("type", ["x\n"]), "press": ("press", ["Enter"])}[how], session)
+
+        assert _cmd(daemon, "open", [f"{site}/one"], session)["success"] is True
+        failed = f"Error: net::ERR_CONNECTION_REFUSED at {dead}"
+        for how in ("fill", "submit", "newline", "press"):
+            assert _outcome(enter("form", how)) == (False, f"{failed}?"), how
+            slow = enter("slow", how)
+            assert slow["success"] is True and "- Page Title: slow" in slow["output"], (how, slow)
+            assert f"- Page URL: {site}/slow" in slow["output"], (how, slow)
+        assert _outcome(enter("script", "press")) == (False, failed)
+        for name in ("plain", "dialog"):
+            started = time.monotonic()
+            reply = enter(name, "press")
+            assert reply["success"] is True and "- Page Title: keys" in reply["output"], reply
+            assert time.monotonic() - started < 5, name
+        saved = enter("file", "press")
+        assert saved["success"] is True, saved
+        Path(re.search(r"- Saved to (.+\.csv)", saved["output"])[1]).unlink()
+        assert _outcome(enter("window", "press")) == (
+            False,
+            f"{failed}?\nhelp: the key press opened a new tab; run `tab-list`",
+        )
 
     def test_a_click_is_not_blamed_for_a_failure_that_is_not_its_own(self, daemon, error_site, session):
         site, dead = error_site
