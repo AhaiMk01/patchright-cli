@@ -86,6 +86,8 @@ With `--context=host`:
   they spawn). Plain `close` and `delete-data` are refused, and `tab-close`
   refuses the Host's own tabs: use `detach`. `detach`, `close-all` and
   `kill-all` close your Pages and leave the Host's tabs and state untouched.
+- `open <url>` never replaces one of the Host's tabs. When the default tab is on
+  one, it loads the URL in a new tab.
 - If the Host restarts Chrome, re-run the same `attach`: the stale session is
   replaced automatically and the output says so.
 
@@ -140,12 +142,12 @@ when anyone opens or closes a tab. Close a named tab by name. When `tab-close`
 closes the default tab's page, the default tab moves to the nearest unnamed
 page. It does not move to a tab that a named tab opened, or to one of the Host's
 tabs. If nothing else is left, it has no page, and commands without `--tab` fail
-until `tab-new` or `tab-select`.
+until `tab-new`, `open <url>` or `tab-select`.
 
 If `tab-close` removes the default tab's last page, only the named tabs keep
 the session open, and closing the last of them closes it. If `tab-close`
-removes every page, the session stays open with no page until `tab-new` or
-`close`. A command
+removes every page, the session stays open with no page until `tab-new`,
+`open <url>` or `close`. A command
 addressed to a tab that was never opened is an error rather than a silent
 fallback to the default tab -- a typo in a tab name should not quietly drive
 someone else's page.

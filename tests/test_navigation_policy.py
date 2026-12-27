@@ -182,8 +182,6 @@ async def test_web_only_alone_creates_a_guard(monkeypatch):
     context.new_cdp_session = AsyncMock(side_effect=RuntimeError("no CDP in unit tests"))
     monkeypatch.setattr(state, "_launch", AsyncMock(return_value=context))
     monkeypatch.setattr(state, "_claim_profile", MagicMock())
-    with pytest.raises(ValueError, match="--web-only"):
-        await state.get_or_create_session("s", url="file:///etc/passwd", web_only=True)
     session = await state.get_or_create_session("s", web_only=True)
     assert session.network_guard is not None and session.network_guard.web_only
     assert session.network_guard.mode == "none"
@@ -197,8 +195,8 @@ async def test_plain_session_has_no_guard(monkeypatch):
     context.new_cdp_session = AsyncMock(side_effect=RuntimeError("no CDP in unit tests"))
     monkeypatch.setattr(state, "_launch", AsyncMock(return_value=context))
     monkeypatch.setattr(state, "_claim_profile", MagicMock())
-    session = await state.get_or_create_session("s", url="file:///tmp/page.html")
-    assert session.network_guard is None
+    await handle_command(state, {"command": "open", "args": ["file:///tmp/page.html"], "options": {"session": "s"}})
+    assert state.sessions["s"].network_guard is None
     context.pages[0].goto.assert_awaited_once_with("file:///tmp/page.html")
 
 

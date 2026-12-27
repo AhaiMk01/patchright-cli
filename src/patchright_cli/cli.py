@@ -731,7 +731,7 @@ COMMAND_SPECS: dict[str, dict] = {
     # Core
     "open": {
         "usage": "open [url]",
-        "summary": "Open browser (starts daemon if needed)",
+        "summary": "Open browser, or use the open one, and load the URL (starts daemon if needed)",
         "flags": {
             "block-networks": "Refuse navigation to link-local|private addresses (default: allow all)",
             "headed": "Force a headed window on a daemon started with --headless (default: off)",

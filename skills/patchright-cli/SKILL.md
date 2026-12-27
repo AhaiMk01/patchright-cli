@@ -114,7 +114,7 @@ These go *after* the command instead:
                         # takes the browser (and its login) with it. Default 1800.
                         # Also settable up front via $PATCHRIGHT_CLI_IDLE_TIMEOUT.
 --timeout-action=10000  # Default action timeout (ms)
---timeout-navigation=30000 # Default navigation timeout (ms)
+--timeout-navigation=30000 # Default navigation timeout (ms); on `open` and `tab-new` too
 ```
 
 ---
@@ -124,7 +124,8 @@ These go *after* the command instead:
 ### Browser lifecycle
 
 ```bash
-open [url]                    # Launch browser (optionally navigate)
+open [url]                    # Launch browser and load the URL, if one is given. On an open session it loads
+                              # the URL in the current tab, or in a new one if that tab has no page
 open --profile=work           # Run on a named profile (cookies with an expiry and storage persist; one session at a time)
 open --headless               # Headless mode
 open --no-snapshot            # Do not write a snapshot file; `snapshot` takes one later
@@ -466,7 +467,7 @@ arguments shows whether the daemon is up and which sessions are open.
 <!-- BEGIN GENERATED: commands (scripts/gen_skill.py from COMMAND_SPECS; do not edit by hand) -->
 ```bash
 # Core
-open [url] [--block-networks] [--headed] [--background] [--no-snapshot] [--webmcp]  # Open browser (starts daemon if needed)
+open [url] [--block-networks] [--headed] [--background] [--no-snapshot] [--webmcp]  # Open browser, or use the open one, and load the URL (starts daemon if needed)
 attach --cdp=<url> [--cdp-headers] [--cdp-timeout] [--block-networks]  # Attach to running Chrome via CDP
 goto <url>                              # Navigate to URL
 click <ref> [button] [--modifiers] [--scroll]  # Click element

@@ -370,6 +370,70 @@ def passkey_site(tmp_path_factory):
     server.shutdown()
 
 
+@pytest.mark.e2e
+class TestOpen:
+    @pytest.fixture
+    def site(self):
+        """Every page has its path as its title, except `/hang`, which answers only when the test is over."""
+        over = threading.Event()
+
+        class Site(SimpleHTTPRequestHandler):
+            def log_message(self, *_args) -> None:
+                pass
+
+            def do_GET(self) -> None:
+                if self.path == "/hang":
+                    over.wait(20)
+                body = f"<title>{self.path}</title>".encode()
+                with contextlib.suppress(OSError):  # the browser gave up on /hang
+                    self.send_response(200)
+                    self.send_header("Content-Type", "text/html")
+                    self.send_header("Content-Length", str(len(body)))
+                    self.end_headers()
+                    self.wfile.write(body)
+
+        with ThreadingHTTPServer(("127.0.0.1", 0), Site) as server:
+            threading.Thread(target=server.serve_forever, daemon=True).start()
+            yield f"http://127.0.0.1:{server.server_port}"
+            over.set()
+            server.shutdown()
+
+    @pytest.fixture
+    def session(self, daemon):
+        options = {"session": "open-e2e", "profile": f"open-e2e-{daemon}"}
+        yield options
+        _cmd(daemon, "close", options=options)
+
+    def test_every_open_loads_its_url(self, daemon, site, session):
+        """A second `open <url>` said it worked and stayed on the page before (#91)."""
+        for path in ("/first", "/second"):
+            reply = _cmd(daemon, "open", [site + path], session)
+            assert reply["success"] is True and f"- Page Title: {path}" in reply["output"], reply
+        assert _cmd(daemon, "tab-close", ["0"], session)["success"] is True
+
+        reply = _cmd(daemon, "open", [f"{site}/third"], session)
+
+        assert reply["success"] is True and "- Page Title: /third" in reply["output"], reply
+        assert [tab["url"] for tab in _cmd(daemon, "tab-list", options=session)["data"]] == [f"{site}/third"]
+
+    def test_the_navigation_timeout_holds_for_every_page_a_command_opens(self, daemon, site, session):
+        """Only `goto` kept to it; the others waited for 30 s (#89)."""
+        short = {**session, "timeout-navigation": "1000"}
+
+        def times_out(command, **options):
+            started = time.monotonic()
+            reply = _cmd(daemon, command, [f"{site}/hang"], {**short, **options})
+            assert reply["success"] is False and "timed out after 1s" in reply["output"], reply
+            return time.monotonic() - started
+
+        # Starting Chrome counts here too.
+        assert times_out("open") < 15
+        assert _cmd(daemon, "open", [], session)["success"] is True
+        assert times_out("open") < 8
+        assert times_out("open", tab="other") < 8
+        assert times_out("tab-new") < 8
+
+
 @pytest.fixture
 def file_on_load():
     """`/` goes to a file while it loads, `/late` answers after 2 s, and `/image` waits 2 s for its image."""

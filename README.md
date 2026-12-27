@@ -226,7 +226,7 @@ authentication, message framing, replies, and compatibility rules.
 
 ### Core
 ```bash
-patchright-cli open [url]              # Launch browser
+patchright-cli open [url]              # Launch browser and load the URL; on an open session, load it in the current tab
 patchright-cli open --profile=work     # Named profile any session can use (logins persist)
 patchright-cli open --headless         # Run headless (later opens on this daemon stay headless)
 patchright-cli open --headed           # Headed window even on a headless daemon
