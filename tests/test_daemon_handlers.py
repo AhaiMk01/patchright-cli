@@ -320,25 +320,6 @@ async def test_snapshot_with_depth(mock_state, mock_session, tmp_path):
 
 
 @pytest.mark.asyncio
-async def test_timeouts_applied(mock_state, mock_session):
-    mock_state.sessions = {"default": mock_session}
-    mock_session.page.set_default_timeout = MagicMock()
-    mock_session.page.set_default_navigation_timeout = MagicMock()
-
-    response = await handle_command(
-        mock_state,
-        {
-            "command": "url",
-            "args": [],
-            "options": {"timeout-action": "10000", "timeout-navigation": "30000"},
-        },
-    )
-    assert response["success"] is True
-    mock_session.page.set_default_timeout.assert_called_once_with(10000.0)
-    mock_session.page.set_default_navigation_timeout.assert_called_once_with(30000.0)
-
-
-@pytest.mark.asyncio
 async def test_video_chapter(mock_state, mock_session):
     mock_state.sessions = {"default": mock_session}
     mock_session._video_recording = True

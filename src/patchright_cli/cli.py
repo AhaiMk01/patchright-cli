@@ -1773,8 +1773,8 @@ def _print_help():
     echo("  --help              Show this help; `<command> --help` shows one command")
     echo("\nThese go after the command, not before:")
     echo("  --timeout=<seconds>   Daemon idle timeout before it exits (default: 1800)")
-    echo("  --timeout-action=ms   Default action timeout (0: no limit)")
-    echo("  --timeout-navigation=ms Default navigation timeout (0: no limit)")
+    echo("  --timeout-action=ms   Action timeout of this command (default: 30000, 0: no limit)")
+    echo("  --timeout-navigation=ms Navigation timeout of this command (default: 30000, 0: no limit)")
     echo("  --web-only            Keep this request's navigations on the web\n")
     echo("Commands:")
     for cat_name, cmds in COMMAND_CATEGORIES:

@@ -304,17 +304,6 @@ async def test_a_sessions_first_load_has_the_requests_timeout(launching):
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("args", [[], [URL]])
-async def test_the_timeout_of_an_open_stays_out_of_later_commands(args):
-    page = _page()
-    state, _, _ = _running(page)
-
-    await _run(state, "open", *args, timeout_navigation="50")
-
-    page.set_default_navigation_timeout.assert_not_called()
-
-
-@pytest.mark.asyncio
 async def test_a_tab_select_while_the_url_loads_does_not_change_the_history():
     page, other = _page(), _page("https://other.example/")
     state, session, _ = _running(page, other)

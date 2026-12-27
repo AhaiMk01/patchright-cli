@@ -79,12 +79,23 @@ async def test_a_command_runs_under_its_own_limits(page, run, options, limits):
 
 @pytest.mark.parametrize(
     "command, args",
-    [("title", []), ("goto", ["https://b.example"]), ("open", ["https://b.example"]), ("tab-list", []), ("hover", ["e9"])],
+    [
+        ("title", []),
+        ("goto", ["https://b.example"]),
+        ("open", []),
+        ("open", ["https://b.example"]),
+        ("tab-new", []),
+        ("tab-new", ["https://b.example"]),
+        ("tab-select", ["1"]),
+        ("tab-list", []),
+        ("hover", ["e9"]),  # fails: there is no such ref
+    ],
 )
 async def test_the_next_command_has_the_defaults_again(page, run, command, args):
     reply = await run(command, *args, timeout_action="60", timeout_navigation="50")
     assert reply["success"] is (command != "hover"), reply
 
+    assert (await run("tab-select", "0"))["success"] is True
     await run("wait", url="next")
 
     assert page.limits["next"] == DEFAULTS

@@ -70,10 +70,11 @@ to `default`. Command-specific arguments and options follow CLI help.
 snapshot.
 
 `timeout-action` and `timeout-navigation` are in milliseconds, and `0` means no
-limit. A command can spend one of them more than once, and `open` and `attach`
-may first wait up to 60 seconds for another command to open their session, so a
-client's own read timeout has to allow for both. `list` is answered while other
-commands run, which tells a busy daemon from a wedged one.
+limit. They hold only for the command that carries them. A command can spend one
+of them more than once, and `open` and `attach` may first wait up to 60 seconds
+for another command to open their session, so a client's own read timeout has to
+allow for both. `list` is answered while other commands run, which tells a busy
+daemon from a wedged one.
 
 A file the daemon names itself, such as `page-<milliseconds>.yml`, is never
 given to a second writer, also by another daemon using the same directory. The
