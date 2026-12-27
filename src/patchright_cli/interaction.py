@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import functools
 import weakref
 
 # How long a click waits in all for those before it. That one may have to wait itself: for its link to be uncovered,
@@ -21,7 +22,14 @@ ERROR_PAGE_SECONDS = 1
 
 ERROR_PAGE = "chrome-error:"
 
+_REDIRECTS = frozenset({301, 302, 303, 307, 308})
+
 _detaching: set[asyncio.Future] = set()
+
+
+def is_redirect(response) -> bool:
+    """Whether Chrome asks for another address now. It shows a redirect that names none like any other page."""
+    return response.status in _REDIRECTS and bool(response.headers.get("location"))
 
 
 class _Turn:
@@ -41,7 +49,7 @@ class _Turn:
         self._free.clear()
         self.owner = click
 
-    def pass_on(self, click: Interaction) -> None:
+    def pass_on(self, click: object) -> None:
         if self.owner is click:
             self._free.set()
 
@@ -54,11 +62,13 @@ class _Turn:
 class Trip:
     """A frame's way to another page: from the request until that page, or Chrome's error page, is there."""
 
-    def __init__(self, frame, request, during: tuple[Interaction, ...]) -> None:
+    def __init__(self, frame, request) -> None:
         self.frame = frame
         self.request = request
-        # The interactions that may have caused it, the last one to start last.
-        self.during = during
+        # For a window's trip, the command on that window that sent it, if any.
+        self.own: Interaction | Unwatched | None = None
+        # The interactions that may have caused it otherwise, the last one to start last.
+        self.during: list[Interaction] = []
         # Whether a server answered, or the request failed. Until then Chrome may run no script in the frame.
         self.answered = False
         self.failed = False
@@ -82,7 +92,7 @@ class Trips:
     def of(self, frame) -> Trip | None:
         return self._going.get(frame)
 
-    def begin(self, request, during: tuple[Interaction, ...]) -> Trip | None:
+    def begin(self, request) -> Trip | None:
         """The trip that `request` begins, if any."""
         with contextlib.suppress(Exception):  # a new tab's request may not know its frame yet
             if request.is_navigation_request():
@@ -92,12 +102,12 @@ class Trips:
                     return None
                 if last is not None:
                     self._end(last)
-                trip = self._going[request.frame] = Trip(request.frame, request, during)
+                trip = self._going[request.frame] = Trip(request.frame, request)
                 return trip
         return None
 
     def on_response(self, response) -> None:
-        if (trip := self._with(response.request)) is not None:
+        if (trip := self._with(response.request)) is not None and not is_redirect(response):
             trip.answered = True
 
     def on_failed(self, request) -> None:
@@ -122,6 +132,11 @@ class Trips:
         for trip in [trip for frame, trip in self._going.items() if frame.page == page]:
             self._end(trip)
 
+    def drop_frame(self, frame) -> None:
+        """`frame` was removed from its page."""
+        if (trip := self._going.get(frame)) is not None:
+            self._end(trip)
+
     def _with(self, request) -> Trip | None:
         return next((trip for trip in self._going.values() if trip.request is request), None)
 
@@ -137,13 +152,35 @@ async def _first_opener(page):
     return page
 
 
+class Unwatched:
+    """A command on `page` that is no Interaction: a load, which has its own wait, or keys that nothing waits after.
+
+    It counts for the page's next trip, and for those of the page that comes then, so that no Interaction is blamed.
+    """
+
+    settled = True  # it sends no other window anywhere
+
+    def __init__(self, page, turn: _Turn) -> None:
+        self.page = page
+        self._turn = turn
+        self._trip: Trip | None = None
+
+    def sends(self, window) -> bool:
+        return window == self.page and (self._trip is None or self._trip.arrived)
+
+    def on_trip(self, trip: Trip) -> None:
+        if trip.own is self:
+            self._trip = trip
+            self._turn.pass_on(self)
+
+
 class Interactions:
     """A Session's clicks and key presses, and the tabs they opened whose pages have not arrived yet."""
 
     def __init__(self) -> None:
         self.trips = Trips()
         # In the order they started, until they return.
-        self._running: list[Interaction] = []
+        self._running: list[Interaction | Unwatched] = []
         self._pages: weakref.WeakKeyDictionary[object, _Turn] = weakref.WeakKeyDictionary()
         # For clicks with a modifier key or the middle button: their tabs do not even name the page.
         self.new_tab_turn = _Turn()
@@ -203,26 +240,30 @@ class Interactions:
         return frame_id in self._windows
 
     def on_request(self, request) -> None:
-        trip = self.trips.begin(request, tuple(one for one in self._running if not one.settled))
-        if trip is not None:
-            for one in self._running:
-                one.on_trip(trip)
+        if (trip := self.trips.begin(request)) is None:
+            return
+        trip.own = next((one for one in reversed(self._running) if one.sends(trip.window)), None)
+        trip.during = [one for one in self._running if not one.settled]
+        for one in self._running:
+            one.on_trip(trip)
 
-    def started(self, one: Interaction) -> None:
+    def started(self, one: Interaction | Unwatched) -> None:
         self._running.append(one)
 
-    def ended(self, one: Interaction) -> None:
+    def ended(self, one: Interaction | Unwatched) -> None:
         if one in self._running:
             self._running.remove(one)
 
-    async def sender(self, trip: Trip) -> Interaction | None:
-        """The interaction that sent a window on `trip`, if any: the last to start whose page can reach that window.
+    async def sender(self, trip: Trip) -> Interaction | Unwatched | None:
+        """The command that sent a window on `trip`: one on that window, or else the last interaction that can reach it.
 
         A page reaches the windows it opened, those that opened it, and any other they opened, by name or by script.
         """
+        if trip.own is not None:
+            return trip.own
         family = await _first_opener(trip.window)
         for one in reversed(trip.during):
-            if one.page == trip.window or await _first_opener(one.page) == family:
+            if await _first_opener(one.page) == family:
                 return one
         return None
 
@@ -231,12 +272,15 @@ class Interactions:
 
     @contextlib.asynccontextmanager
     async def unwatched(self, page):
-        """For keys that nothing waits after: what they start is not taken for an earlier click's."""
-        turn, this = self.turn_on(page), object()
+        """For a load, or keys that nothing waits after: what they start is not taken for an interaction's."""
+        turn = self.turn_on(page)
+        this = Unwatched(page, turn)
         await turn.take(this, asyncio.get_running_loop().time() + TURN_SECONDS)
+        self.started(this)
         try:
             yield
         finally:
+            self.ended(this)
             turn.leave(this)
 
     @property
@@ -272,11 +316,13 @@ class Interaction:
         self.named = named
         # The page of the tab it opened.
         self.tab = None
+        # Whether another command sent that tab elsewhere since. A failure there is not this one's.
+        self.tab_overtaken = False
         # The windows, open already before it, that it sent to a page that has come.
         self.windows: list = []
         # Whether a tab it opened closed without ever having a page, as one does whose address is a file.
         self.tab_was_file = False
-        # Whether another click or key press sent the page somewhere meanwhile. A failure there is not this one's.
+        # Whether another command sent the page somewhere meanwhile. A failure there is not this one's.
         self.overtaken = False
         # Whether another page, or the error page, has come in this one's place. Chrome also tries an error page's
         # address again by itself, and then none does.
@@ -297,7 +343,8 @@ class Interaction:
         self.settled = False
         self._trips: list[Trip] = []
         self._already_open: list = []
-        self._waits_for: list = []
+        # Whether the tab it opened is blank, and Chrome has not said yet whether it stays so.
+        self._tab_undecided = False
         self._downloading = False
         self._moved = None
         self._swapped = []
@@ -347,7 +394,7 @@ class Interaction:
                                 await loading.wait_for_load_state()
                     await self._see_windows_arrive()
             except TimeoutError:
-                if self._tab_expected() or self._frames.keys() - self._answered or self._window_unanswered():
+                if self._tab_expected() or self._frames.keys() - self._answered or await self._window_unanswered():
                     raise
             return self.tab
         finally:
@@ -384,36 +431,57 @@ class Interaction:
         """
         if self.tab is not None and self.tab.url == "about:blank":
             # Chrome has heard of the address by the time it answers for that tab. One that stays blank answers at once.
+            self._tab_undecided = True
             asking = self._all.watch(self.tab)
             await self._chrome_to_answer(asking, lambda: self._all.trips.of(self.tab.main_frame))
-        self._waits_for = [window for window in (self.tab, *await self._sent_windows()) if window is not None]
-        for window in self._waits_for:
-            while (trip := self._all.trips.of(window.main_frame)) is not None:
+            self._tab_undecided = False
+        for window in await self._windows():
+            leaving = functools.partial(self._all.trips.of, window.main_frame)
+            while (trip := leaving()) is not None and window in await self._windows():
                 await trip.over.wait()
                 # Playwright misses the `load` event of an error page that comes after another one.
                 if not window.url.startswith(ERROR_PAGE):
-                    with contextlib.suppress(Exception):
-                        await window.wait_for_load_state()
-        self.windows = [
-            window
-            for window in await self._sent_windows()
-            if any(trip.arrived and trip.window == window for trip in self._trips)
-        ]
+                    await self._chrome_to_answer(window.wait_for_load_state(), leaving)
+        self.windows = [window for window, trips in (await self._sent()).items() if any(trip.arrived for trip in trips)]
 
-    async def _sent_windows(self) -> list:
-        """The windows open before that this sent elsewhere, unless another click sent them on since."""
-        senders = {}
+    async def _windows(self) -> list:
+        """The tab this opened, and the windows it sent elsewhere, unless another command sent them on since."""
+        tab = [] if self.tab is None or self.tab_overtaken else [self.tab]
+        return [*tab, *await self._sent()]
+
+    async def _sent(self) -> dict[object, list[Trip]]:
+        """The windows open before that this sent elsewhere, unless another command sent them on since.
+
+        With their trips from then on: a page that goes on by itself stays this one's.
+        """
+        sent: dict[object, list[Trip]] = {}
         for trip in self._trips:
-            if trip.window in self._already_open and (sender := await self._all.sender(trip)) is not None:
-                senders[trip.window] = sender
-        return [window for window, sender in senders.items() if sender is self]
+            if trip.window not in self._already_open:
+                continue
+            sender = await self._all.sender(trip)
+            if sender is self:
+                sent.setdefault(trip.window, []).append(trip)
+            elif sender is not None:
+                sent.pop(trip.window, None)
+            elif trip.window in sent:
+                sent[trip.window].append(trip)
+        return sent
 
-    def _window_unanswered(self) -> bool:
-        trips = [self._all.trips.of(window.main_frame) for window in self._waits_for]
-        return any(trip is not None and not trip.answered for trip in trips)
+    async def _window_unanswered(self) -> bool:
+        trips = [self._all.trips.of(window.main_frame) for window in await self._windows()]
+        return self._tab_undecided or any(trip is not None and not trip.answered for trip in trips)
+
+    def sends(self, window) -> bool:
+        """Whether this counts for a trip of `window` that begins now, as the command on that window."""
+        # Chrome may have said that the page leaves before the request for the next one is there.
+        return window == self.page and (not self.settled or self._page_target in self._frames)
 
     def on_trip(self, trip: Trip) -> None:
         self._trips.append(trip)
+        if trip.window == self.page and isinstance(trip.own, Unwatched):
+            self.overtaken, self._arrived = True, False
+        if self.tab is not None and trip.window == self.tab and trip.own is not None:
+            self.tab_overtaken = True
         self._changed.set()
 
     def tab_ready(self, page) -> None:
@@ -618,7 +686,7 @@ class PlainClick(Interaction):
 
     async def _check_error_page(self) -> None:
         last = next((trip for trip in reversed(self._trips) if trip.window == self.page), None)
-        if last is not None and last.failed:
+        if last is not None and last.failed and not isinstance(last.own, Unwatched):
             await last.over.wait()
             if last.arrived and self.page.url.startswith(ERROR_PAGE):
                 raise RuntimeError(f"{last.request.failure} at {last.request.url}")

@@ -36,7 +36,7 @@ from patchright_cli.background import browser_context_id, launch_background, new
 from patchright_cli.capture import drawn
 from patchright_cli.cli import COMMAND_SPECS, GLOBAL_FLAGS, RENAMED_FLAGS
 from patchright_cli.debugger import SessionDebugger
-from patchright_cli.interaction import Interaction, Interactions, PlainClick, detach_soon, target_info
+from patchright_cli.interaction import Interaction, Interactions, PlainClick, detach_soon, is_redirect, target_info
 from patchright_cli.output_files import output_file
 from patchright_cli.protocol import (
     DEFAULT_CDP_TIMEOUT,
@@ -94,7 +94,6 @@ DOWNLOAD_WAIT_SECONDS = 5.0
 POPUP_WAIT_SECONDS = 5.0
 # How long after a document is complete its `load` event may still be on its way.
 LOAD_EVENT_SECONDS = 0.5
-_REDIRECTS = frozenset({301, 302, 303, 307, 308})
 # `attach --context=`: "new" creates an Isolated Context inside the Host's
 # Chrome; "host" uses the Host Context (see GLOSSARY.md).
 CDP_CONTEXT_MODES = ("new", "host")
@@ -339,6 +338,7 @@ class Session:
         page.on("crash", lambda *_: self._on_crash(page))
         page.on("download", self._on_download)
         page.on("framenavigated", self.interactions.trips.on_navigated)
+        page.on("framedetached", self.interactions.trips.drop_frame)
 
     def _follow_once_addressed(self, page) -> None:
         """Send the default tab to `page` when that has an address. All but a file's tab have one by now."""
@@ -1051,9 +1051,10 @@ class Session:
         call), so it holds for this navigation without changing the session's guard.
         `timeout` (ms) likewise: the page's default, which other commands share, stays.
         """
-        await _guarded_goto(
-            self.network_guard, page, url, web_only, self.debugging, timeout, self.file_left_to_host(page)
-        )
+        await self.check_navigation(url, web_only)
+        limit = {} if timeout is None else {"timeout": timeout}
+        async with self.interactions.unwatched(page):
+            await _load(page, lambda: page.goto(url, **limit), self.debugging, self.file_left_to_host(page))
 
     def push_history(self, url: str) -> None:
         """Record a URL in our navigation history. Chrome's error page is not one: there is nothing to go back to."""
@@ -1507,21 +1508,6 @@ def _requested_guard(block_networks: str | None, web_only: bool) -> NetworkGuard
     return NetworkGuard(mode, web_only) if mode != "none" or web_only else None
 
 
-async def _guarded_goto(
-    guard: NetworkGuard | None,
-    page,
-    url: str,
-    web_only: bool = False,
-    debugging: Callable[[], bool] = lambda: False,
-    timeout: float | None = None,
-    host_file: Callable[[], None] | None = None,
-) -> None:
-    """Navigate `page` to `url` once `guard` (if any) and the request's `web_only` allow it."""
-    await _check_navigation(guard, url, web_only)
-    limit = {} if timeout is None else {"timeout": timeout}
-    await _load(page, lambda: page.goto(url, **limit), debugging, host_file)
-
-
 @contextlib.contextmanager
 def _error_page_watch(source):
     """Yields `check(page)`, which raises when a navigation left `page` on Chrome's error page.
@@ -1579,7 +1565,7 @@ async def _load(
         nonlocal answered
         with contextlib.suppress(Exception):
             if response.request.is_navigation_request() and response.frame == page.main_frame and not debugging():
-                answered = response.status not in _REDIRECTS
+                answered = not is_redirect(response)
 
     def on_navigated(frame) -> None:
         # The page before this one can change its own address, but not once the answer for the new one is here.
@@ -2666,7 +2652,8 @@ async def cmd_go_forward(
 
 @register("reload")
 async def cmd_reload(session: Session, page, args: list, options: dict, cwd: str | None, state: DaemonState) -> dict:
-    await _load(page, page.reload, session.debugging, session.file_left_to_host(page))
+    async with session.interactions.unwatched(page):
+        await _load(page, page.reload, session.debugging, session.file_left_to_host(page))
     return await _page_info(session, cwd)
 
 
@@ -2837,7 +2824,7 @@ def _navigation_seconds(options: dict) -> float | None:
 def _check_windows(check_error_page, one: Interaction, opened, noun: str) -> None:
     """Raise when a window that `one` opened, or sent to another page, is on Chrome's error page."""
     for window, how in [
-        (opened, "opened a new tab"),
+        (None if one.tab_overtaken else opened, "opened a new tab"),
         *((window, "sent another window there") for window in one.windows),
     ]:
         if window is not None:
@@ -2891,9 +2878,24 @@ def _with_tab(session: Session, page, reply: dict, opened, unlisted: list[str]) 
     return reply
 
 
+@contextlib.asynccontextmanager
+async def _brief(handle):
+    """Yield the element or JS handle that `handle` resolves to. The page keeps what it points at until the end."""
+    handle = await handle
+    try:
+        yield handle
+    finally:
+        with contextlib.suppress(Exception):  # the page may be gone by now
+            await handle.dispose()
+
+
 async def _frame_of(page, elem):
     """The frame that `elem` is in. Only a page with several frames has to be asked."""
-    return await (await elem.element_handle()).owner_frame() if len(page.frames) > 1 else page.main_frame
+    if len(page.frames) <= 1:
+        return page.main_frame
+    async with _brief(elem.element_handle()) as handle:
+        # An element that was removed meanwhile is in none.
+        return await handle.owner_frame() or page.main_frame
 
 
 async def _act(
@@ -2992,8 +2994,9 @@ async def _focused_frame(session: Session, page):
     frame = page.main_frame
     with contextlib.suppress(Exception):  # it left meanwhile
         while frame.child_frames and not session.is_leaving(frame):
-            focused = (await frame.evaluate_handle(_FOCUSED_JS)).as_element()
-            inner = await focused.content_frame() if focused else None
+            async with _brief(frame.evaluate_handle(_FOCUSED_JS)) as handle:
+                focused = handle.as_element()
+                inner = await focused.content_frame() if focused else None
             if inner is None:
                 break
             frame = inner
