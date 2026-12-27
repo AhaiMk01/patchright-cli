@@ -34,7 +34,7 @@ from urllib.parse import unquote, urlparse
 from patchright_cli import __version__, daemon_pid, protocol, snapshot_text, values
 from patchright_cli.background import browser_context_id, launch_background, new_background_page
 from patchright_cli.capture import drawn
-from patchright_cli.cli import COMMAND_SPECS, GLOBAL_FLAGS
+from patchright_cli.cli import COMMAND_SPECS, GLOBAL_FLAGS, RENAMED_FLAGS
 from patchright_cli.debugger import SessionDebugger
 from patchright_cli.link_click import LinkClick, LinkClicks, detach_soon, target_info
 from patchright_cli.output_files import output_file
@@ -5455,6 +5455,13 @@ async def _run_command(state: DaemonState, msg: dict) -> dict:
     options = dict(msg.get("options", {}))
     cwd = msg.get("cwd")
 
+    # A config file or a raw client may spell these two in camel case. From here on they are the flags, which is
+    # also how a codegen script has to write them.
+    for alias in ("userAgent", "grantPermissions"):
+        value = options.pop(alias, None)
+        if value and not options.get(RENAMED_FLAGS[alias]):
+            options[RENAMED_FLAGS[alias]] = value
+
     protected_background = cmd == "background-open"
     if protected_background:
         cmd = "open"
@@ -5522,8 +5529,8 @@ async def _run_command(state: DaemonState, msg: dict) -> dict:
                 locale=options.get("locale"),
                 timezone=options.get("timezone"),
                 geolocation=options.get("geolocation"),
-                user_agent=options.get("user-agent") or options.get("userAgent"),
-                grant_permissions=options.get("grant-permissions") or options.get("grantPermissions"),
+                user_agent=options.get("user-agent"),
+                grant_permissions=options.get("grant-permissions"),
                 block_networks=options.get("block-networks"),
                 web_only=web_only,
                 webmcp=bool(options.get("webmcp")),
@@ -5586,8 +5593,8 @@ async def _run_command(state: DaemonState, msg: dict) -> dict:
                 locale=options.get("locale"),
                 timezone=options.get("timezone"),
                 geolocation=options.get("geolocation"),
-                user_agent=options.get("user-agent") or options.get("userAgent"),
-                grant_permissions=options.get("grant-permissions") or options.get("grantPermissions"),
+                user_agent=options.get("user-agent"),
+                grant_permissions=options.get("grant-permissions"),
                 block_networks=options.get("block-networks"),
                 web_only=_web_only(options),
             )

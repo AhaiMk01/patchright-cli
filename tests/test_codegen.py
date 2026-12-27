@@ -6,11 +6,11 @@ import shutil
 import subprocess
 import sys
 from pathlib import Path
-from unittest.mock import MagicMock
+from unittest.mock import AsyncMock, MagicMock
 
 import pytest
 
-from patchright_cli import cli
+from patchright_cli import cli, daemon
 from patchright_cli.daemon import _CODEGEN_RECORDABLE, DaemonState, Session, _record_codegen, handle_command
 
 PAGE_URL = "https://example.com/?a=1&b='$HOME'"
@@ -140,6 +140,23 @@ async def test_a_config_file_puts_nothing_in_a_recorded_line_that_the_cli_refuse
     command, args, options = _sent(monkeypatch, shlex.split(line)[1:])  # the CLI exits 2 on a line it refuses
     assert (command, args, options["timeout-action"]) == ("click", ["e1"], "5000")
     assert options.get("viewport") == ({"width": "800", "height": "600"} if "viewport" in config else None)
+
+
+async def test_the_script_writes_a_config_alias_as_its_flag(tmp_path, monkeypatch):
+    state, session, message = _recording(tmp_path)
+    monkeypatch.setattr(daemon, "_page_info", AsyncMock(return_value={"success": True, "output": ""}))
+    state.get_or_create_session = AsyncMock(return_value=session)
+    state.opens_headless.return_value = True
+    session.goto = session.check_navigation = AsyncMock()
+    await handle_command(state, {**message, "command": "codegen"})
+    config = {"userAgent": "Agent/42", "grantPermissions": "geolocation"}
+    await handle_command(state, {**message, "command": "open", "args": [PAGE_URL], "options": config})
+    await handle_command(state, {**message, "command": "codegen-stop", "args": [str(tmp_path / "flow.sh")]})
+
+    line = (tmp_path / "flow.sh").read_text(encoding="utf-8").splitlines()[-1]
+    _, _, options = _sent(monkeypatch, shlex.split(line)[1:])
+    assert (options["user-agent"], options["grant-permissions"]) == ("Agent/42", "geolocation")
+    assert state.get_or_create_session.call_args.kwargs["user_agent"] == "Agent/42"
 
 
 def test_every_recorded_command_has_its_flags_listed():
