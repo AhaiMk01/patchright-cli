@@ -80,6 +80,9 @@ MAX_CLOSED_OPENERS = 100
 PLACING_SECONDS = 2.0
 
 DOWNLOAD_WAIT_SECONDS = 5.0
+# How long a command waits for another one to open the session it needs. With a load of its own after that, it still
+# answers before the CLI stops listening (cli.DEFAULT_SOCKET_TIMEOUT).
+SESSION_START_WAIT_SECONDS = 60
 # How long after a document is complete its `load` event may still be on its way.
 LOAD_EVENT_SECONDS = 0.5
 _REDIRECTS = frozenset({301, 302, 303, 307, 308})
@@ -1631,6 +1634,8 @@ class DaemonState:
         # Serialises Host Context attaches: the one-Session-per-Host-Context
         # check and the registration it guards straddle awaits.
         self._host_attach_lock = asyncio.Lock()
+        # One per session name, kept only while a command holds or awaits it.
+        self._session_locks: weakref.WeakValueDictionary[str, asyncio.Lock] = weakref.WeakValueDictionary()
 
     @contextlib.contextmanager
     def command_running(self):
@@ -1648,12 +1653,32 @@ class DaemonState:
             return False
         return time.monotonic() - self.last_activity > self.idle_timeout
 
+    @contextlib.asynccontextmanager
+    async def _starting_session(self, name: str, host: bool):
+        """Hold the session `name` while it is looked up or started: others that need it wait, then share it.
+
+        Not for long: a command that ran after its client had given up would surprise everyone.
+        """
+        locks = [self._session_locks.setdefault(name, asyncio.Lock())]
+        if host:
+            # First, so that an attach waiting for it does not hold up this session's other callers.
+            locks.insert(0, self._host_attach_lock)
+        async with contextlib.AsyncExitStack() as held:
+            try:
+                async with asyncio.timeout(SESSION_START_WAIT_SECONDS):
+                    for lock in locks:
+                        await held.enter_async_context(lock)
+            except TimeoutError:
+                raise RuntimeError(
+                    f"Session '{name}' is still waiting for another `open` or `attach` to finish. Try again."
+                ) from None
+            yield
+
     async def get_or_create_session(self, name: str = "default", **kwargs) -> Session:
+        host = bool(kwargs.get("cdp_endpoint")) and kwargs.get("context_mode") == "host"
         try:
-            if kwargs.get("cdp_endpoint") and kwargs.get("context_mode") == "host":
-                async with self._host_attach_lock:
-                    return await self._get_or_create_session(name, **kwargs)
-            return await self._get_or_create_session(name, **kwargs)
+            async with self._starting_session(name, host):
+                return await self._get_or_create_session(name, **kwargs)
         except Exception as exc:
             # A session that never got registered was never open, so there is no target to recover.
             if is_target_closed(exc) and name not in self.sessions:

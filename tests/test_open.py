@@ -133,6 +133,101 @@ async def test_it_loads_in_a_session_that_another_open_started_meanwhile(launchi
     page.goto.assert_awaited_once_with(URL)
 
 
+def _starts_slowly(state, context):
+    """Chrome takes a moment to start, so that commands sent together overlap."""
+
+    async def launch(*_args, **_options):
+        await asyncio.sleep(0.01)
+        return context
+
+    state._launch = AsyncMock(side_effect=launch)
+    context.new_page = AsyncMock(side_effect=_page)
+
+
+@pytest.mark.asyncio
+async def test_parallel_first_opens_share_one_session(launching):
+    """All but one failed, naming a Chrome outside the daemon that did not exist (#93)."""
+    state, _, context = launching
+    _starts_slowly(state, context)
+
+    replies = await asyncio.gather(*[_run(state, "open", URL, tab=f"agent-{i}") for i in range(5)])
+
+    assert [reply["success"] for reply in replies] == [True] * 5, replies
+    state._launch.assert_awaited_once()
+    session = state.sessions["default"]
+    assert len({id(session.tabs[f"agent-{i}"].page) for i in range(5)}) == 5
+    assert session.default_in_use is False
+    assert not state._session_locks
+
+
+@pytest.mark.asyncio
+async def test_an_open_gives_up_on_a_session_that_takes_too_long_to_open(launching, monkeypatch):
+    state, page, context = launching
+    context.new_page = AsyncMock(side_effect=_page)
+    monkeypatch.setattr(daemon, "SESSION_START_WAIT_SECONDS", 0.05)
+    answered = asyncio.Event()
+
+    async def goto(_url):
+        await answered.wait()
+
+    page.goto.side_effect = goto
+
+    first = asyncio.create_task(_run(state, "open", URL))
+    await asyncio.sleep(0)
+    second = await _run(state, "open", URL, tab="agent")
+    answered.set()
+
+    assert second["success"] is False and "waiting for another `open`" in second["output"]
+    assert (await first)["success"] is True
+    context.new_page.assert_not_awaited()
+    assert (await _run(state, "open", URL, tab="agent"))["success"] is True
+
+
+@pytest.mark.asyncio
+async def test_a_host_attach_waiting_for_another_does_not_hold_up_its_session():
+    state, _, _ = _running(_page())
+    async with state._host_attach_lock:
+        attach = asyncio.create_task(
+            state.get_or_create_session(cdp_endpoint="http://127.0.0.1:9", context_mode="host")
+        )
+        await asyncio.sleep(0.01)
+
+        reply = await asyncio.wait_for(_run(state, "open"), 1)
+
+        assert reply["success"] is True
+        attach.cancel()
+
+
+@pytest.mark.asyncio
+async def test_a_host_attach_gives_up_waiting_for_another(monkeypatch):
+    monkeypatch.setattr(daemon, "SESSION_START_WAIT_SECONDS", 0.05)
+    state = DaemonState()
+    async with state._host_attach_lock:
+        reply = await asyncio.wait_for(_run(state, "attach", cdp="http://127.0.0.1:9", context="host"), 1)
+
+    assert reply["success"] is False and "waiting for another `open` or `attach`" in reply["output"]
+    assert not state._host_attach_lock.locked()
+
+
+@pytest.mark.asyncio
+async def test_an_open_behind_one_that_failed_starts_the_session_itself(launching):
+    state, _, context = launching
+    _starts_slowly(state, context)
+    launch, starts = state._launch.side_effect, []
+
+    async def fails_once(*args, **options):
+        starts.append(args)
+        if len(starts) == 1:
+            raise RuntimeError("Chrome did not start")
+        return await launch(*args, **options)
+
+    state._launch.side_effect = fails_once
+
+    first, second = await asyncio.gather(_run(state, "open", URL), _run(state, "open", URL))
+
+    assert (first["success"], second["success"]) == (False, True), (first, second)
+
+
 @pytest.mark.asyncio
 async def test_a_failed_load_leaves_an_open_session_open():
     page = _page()

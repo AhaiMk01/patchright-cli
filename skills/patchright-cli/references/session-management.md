@@ -121,6 +121,9 @@ with it only when it was the last tab in use, and the reply says so. `close`
 without `--tab` closes the whole session, every tab included; `--tab=default
 close` is the same command.
 
+The callers can start together, too: the first `open` starts the browser, and
+the others wait for it and open their tabs in it.
+
 What counts as in use:
 
 - A named tab, until it is closed.
