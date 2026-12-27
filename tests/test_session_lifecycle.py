@@ -7,6 +7,7 @@ import pytest
 
 from patchright_cli import daemon
 from patchright_cli.daemon import DaemonState, Session, handle_command
+from tests.session_helpers import attached
 
 URL = "https://site.example/"
 
@@ -288,7 +289,7 @@ async def test_other_commands_on_an_ended_session_name_open(launching, command, 
 @pytest.mark.asyncio
 async def test_an_ended_attached_session_names_attach():
     state, session = await _state(_Page())
-    session.is_attached, session.cdp_endpoint = True, "http://127.0.0.1:9222"
+    session.mode = attached()
     _end(session.context)
 
     reply = await _run(state, "title")
@@ -302,8 +303,7 @@ async def test_an_ended_attached_session_names_attach():
 async def test_a_named_tab_of_an_ended_attached_session_names_attach(context_mode):
     """`open <url>` there would swap the attachment for a launched browser."""
     state, session = await _state(_Page())
-    session.is_attached, session.cdp_endpoint = True, "http://127.0.0.1:9222"
-    session.uses_host_context = context_mode == "host"
+    session.mode = attached(host=context_mode == "host")
     _end(session.context)
 
     reply = await _run(state, "title", tab="inbox")
@@ -326,10 +326,11 @@ async def test_tab_list_of_a_session_with_no_page_names_a_command_that_opens_one
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("attached, step", [(False, "open [url]"), (True, "attach --cdp=http://127.0.0.1:9222")])
-async def test_tab_list_of_an_ended_session_names_the_step_that_starts_it_again(attached, step):
+@pytest.mark.parametrize("is_attached, step", [(False, "open [url]"), (True, "attach --cdp=http://127.0.0.1:9222")])
+async def test_tab_list_of_an_ended_session_names_the_step_that_starts_it_again(is_attached, step):
     state, session = await _state()
-    session.is_attached, session.cdp_endpoint = attached, "http://127.0.0.1:9222" if attached else None
+    if is_attached:
+        session.mode = attached()
     _end(session.context)
 
     reply = await _run(state, "tab-list")
@@ -543,7 +544,7 @@ async def test_closing_does_not_wait_for_an_open_that_looks_up_its_proxy(launchi
 @pytest.mark.asyncio
 async def test_close_does_not_wait_for_an_open_that_asks_the_browser_for_its_context(monkeypatch):
     state, session = await _state(_Page())
-    session.is_attached, session.cdp_endpoint = True, "http://127.0.0.1:9222"
+    session.mode = attached()
 
     async def no_answer(*_args):
         await asyncio.Event().wait()

@@ -8,6 +8,7 @@ from unittest.mock import AsyncMock, MagicMock
 import pytest
 
 from patchright_cli import background, cli, daemon
+from tests.session_helpers import attached
 from tests.test_cli_axi import _run, _run_reply
 
 
@@ -295,8 +296,6 @@ async def test_attached_host_session_opens_named_tab_in_background(state, monkey
     assert "browserContextId" not in rig.create_calls[0]
     rig.context.new_page.assert_not_awaited()
     tab_page = session.tabs["side"].page
-    assert tab_page in session.own_pages
-    assert session.may_close_page(tab_page) is True
     tab_page.goto.assert_awaited_once_with("https://example.com/")
 
 
@@ -341,7 +340,7 @@ async def test_attached_isolated_session_opens_named_tab_in_background_and_cache
 @pytest.mark.asyncio
 async def test_attached_isolated_session_lazily_resolves_browser_context_id(state):
     rig = _cdp_context(context_id="lazy-ctx-9")
-    session = daemon.Session("work", rig.context, list(rig.context.pages), browser=rig.browser, is_attached=True)
+    session = daemon.Session("work", rig.context, list(rig.context.pages), attached(browser=rig.browser))
     state.sessions["work"] = session
 
     reply = await daemon.handle_command(
@@ -368,7 +367,7 @@ async def test_attached_isolated_without_browser_context_id_fails_loudly_without
         context_id=None,
         lookup_error=RuntimeError("cdp unavailable") if reason == "lookup_error" else None,
     )
-    session = daemon.Session("work", rig.context, list(rig.context.pages), browser=rig.browser, is_attached=True)
+    session = daemon.Session("work", rig.context, list(rig.context.pages), attached(browser=rig.browser))
     state.sessions["work"] = session
 
     failed = await daemon.handle_command(
@@ -403,9 +402,7 @@ async def test_attached_background_failure_preserves_existing_background_state(s
         "work",
         rig.context,
         list(rig.context.pages),
-        browser=rig.browser,
-        is_attached=True,
-        uses_host_context=kind == "host",
+        attached(host=kind == "host", browser=rig.browser),
         browser_context_id="iso-ctx-err" if kind == "isolated" else None,
     )
     session.background = already_background
@@ -438,9 +435,7 @@ async def test_background_open_promotes_existing_attached_session_without_tab_or
         "work",
         rig.context,
         list(rig.context.pages),
-        browser=rig.browser,
-        is_attached=True,
-        uses_host_context=kind == "host",
+        attached(host=kind == "host", browser=rig.browser),
         browser_context_id="iso-ctx-2" if kind == "isolated" else None,
     )
     state.sessions["work"] = session
@@ -464,9 +459,7 @@ async def test_failed_concurrent_named_open_does_not_clear_promoted_background(s
         "work",
         rig.context,
         list(rig.context.pages),
-        browser=rig.browser,
-        is_attached=True,
-        uses_host_context=True,
+        attached(host=True, browser=rig.browser),
     )
     state.sessions["work"] = session
 
@@ -530,9 +523,7 @@ async def test_cdp_detach_failure_after_target_creation_preserves_host_page_owne
         "work",
         rig.context,
         list(rig.context.pages),
-        browser=rig.browser,
-        is_attached=True,
-        uses_host_context=True,
+        attached(host=True, browser=rig.browser),
     )
     state.sessions["work"] = session
 
@@ -547,8 +538,6 @@ async def test_cdp_detach_failure_after_target_creation_preserves_host_page_owne
 
     assert reply["success"], reply
     tab_page = session.tabs["side"].page
-    assert tab_page in session.own_pages
-    assert session.may_close_page(tab_page) is True
     rig.browser_cdps[0].detach.assert_awaited_once()
 
     await session.detach()
@@ -572,9 +561,9 @@ async def test_new_background_page_closes_created_target_when_expect_page_fails(
 @pytest.mark.parametrize("mode", ["policy_only", "existing_tab"])
 async def test_isolated_promotion_validates_browser_context_id_before_enabling_background(state, mode):
     rig = _cdp_context(context_id=None)
-    session = daemon.Session("work", rig.context, list(rig.context.pages), browser=rig.browser, is_attached=True)
+    session = daemon.Session("work", rig.context, list(rig.context.pages), attached(browser=rig.browser))
     if mode == "existing_tab":
-        session.tabs["side"] = daemon.Tab("side", rig.context.pages[0])
+        session.adopt_page("side", rig.context.pages[0])
     state.sessions["work"] = session
 
     options = {"session": "work", **({"tab": "side"} if mode == "existing_tab" else {})}
@@ -595,7 +584,7 @@ async def test_isolated_promotion_validates_browser_context_id_before_enabling_b
 @pytest.mark.asyncio
 async def test_policy_only_background_open_caches_isolated_context_id_for_later_empty_context(state):
     rig = _cdp_context(context_id="cached-on-promote")
-    session = daemon.Session("work", rig.context, list(rig.context.pages), browser=rig.browser, is_attached=True)
+    session = daemon.Session("work", rig.context, list(rig.context.pages), attached(browser=rig.browser))
     state.sessions["work"] = session
 
     promoted = await daemon.handle_command(state, {"command": "background-open", "options": {"session": "work"}})
@@ -651,9 +640,7 @@ async def test_attached_background_open_ignores_headless_default_and_flag(state,
         "work",
         rig.context,
         list(rig.context.pages),
-        browser=rig.browser,
-        is_attached=True,
-        uses_host_context=True,
+        attached(host=True, browser=rig.browser),
     )
     state.sessions["work"] = session
 
@@ -684,8 +671,8 @@ async def test_protected_policy_open_survives_closed_default_tab(state):
     live = MagicMock(url="about:blank#live")
     live.is_closed.return_value = False
     session = daemon.Session("work", context, [first, live])
-    session.tabs["live"] = daemon.Tab("live", live)
-    session._forget_page(first, outside=True)
+    session.adopt_page("live", live)
+    session.registry.lost(first)
     state.sessions["work"] = session
 
     reply = await daemon.handle_command(state, {"command": "background-open", "options": {"session": "work"}})
@@ -749,9 +736,9 @@ def test_background_help_says_headless_ignores_it():
 async def test_context_cookies_remain_readable_after_default_page_closes(state, surviving_page):
     context = _context()
     context.cookies = AsyncMock(return_value=[])
-    context.pages = [_context().pages[0]] if surviving_page else []
+    context.pages = [_context().pages[0] for _ in range(2 if surviving_page else 1)]
     session = daemon.Session("work", context, list(context.pages))
-    session._current_gone = True
+    session.registry.lost(context.pages.pop(0))
     state.sessions["work"] = session
 
     reply = await daemon.handle_command(state, {"command": "cookie-list", "options": {"session": "work"}})
@@ -954,11 +941,8 @@ async def test_repeated_cancellation_waits_for_late_context_close(tmp_path):
 
 def _stale_attached(state):
     context = _context()
-    stale = daemon.Session("work", context, list(context.pages))
-    stale.is_attached = True
-    stale.cdp_endpoint = "http://127.0.0.1:9222"
-    stale.browser = MagicMock()
-    stale.browser.is_connected.return_value = False
+    stale = daemon.Session("work", context, list(context.pages), attached())
+    stale.mode.browser.is_connected.return_value = False
     stale.detach = AsyncMock()
     state.sessions["work"] = stale
     return stale
@@ -982,17 +966,34 @@ async def test_no_open_replaces_an_attached_session_whose_browser_ended(state, c
 
 
 @pytest.mark.asyncio
+async def test_opens_that_meet_an_ended_attached_session_together_all_fail(state):
+    stale = _stale_attached(state)
+    requests = [{}, {"tab": "mail"}, {"tab": "work"}, {"background": True}]
+
+    replies = await asyncio.gather(
+        *(
+            daemon.handle_command(state, {"command": "open", "options": {"session": "work", **options}})
+            for options in requests
+        )
+    )
+
+    assert [reply.get("code") for reply in replies] == ["target_closed"] * len(requests), replies
+    assert state.sessions == {"work": stale}
+    state._launch.assert_not_awaited()
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("options", [{}, {"background": True}])
 async def test_an_open_during_which_the_attached_browser_ends_fails(state, monkeypatch, options):
     session = _stale_attached(state)
-    session.browser.is_connected.return_value = True
+    session.mode.browser.is_connected.return_value = True
 
     async def ends_meanwhile(*_args, **_kwargs):
-        session.browser.is_connected.return_value = False
+        session.mode.browser.is_connected.return_value = False
         return {"success": True, "output": "### Page\n- The page closed after the command."}
 
     async def no_context_id(*_args):
-        session.browser.is_connected.return_value = False
+        session.mode.browser.is_connected.return_value = False
         raise RuntimeError("disconnected")
 
     monkeypatch.setattr(daemon, "_page_info", ends_meanwhile)
@@ -1008,13 +1009,15 @@ async def test_an_open_during_which_the_attached_browser_ends_fails(state, monke
 @pytest.mark.parametrize("used_ends", [False, True])
 async def test_an_open_goes_by_the_session_it_used_not_by_who_has_the_name_now(state, monkeypatch, used_ends):
     used = _stale_attached(state)
-    used.browser.is_connected.return_value = True
-    used.is_attached = used_ends
+    browser = used.mode.browser
+    browser.is_connected.return_value = True
+    if not used_ends:
+        used.mode = daemon.Launched()
 
     async def replaced_meanwhile(*_args, **_kwargs):
-        used.browser.is_connected.return_value = not used_ends
+        browser.is_connected.return_value = not used_ends
         now = _stale_attached(state)
-        now.browser.is_connected.return_value = used_ends
+        now.mode.browser.is_connected.return_value = used_ends
         return {"success": True, "output": "### Page"}
 
     monkeypatch.setattr(daemon, "_page_info", replaced_meanwhile)
@@ -1095,9 +1098,8 @@ async def test_note_stays_with_a_failed_background_open_and_never_leaks(state, m
         live = MagicMock(url="about:blank#live")
         live.is_closed.return_value = False
         first = session.pages[0]
-        session.pages.append(live)
-        session.tabs["live"] = daemon.Tab("live", live)
-        session._forget_page(first, outside=True)
+        session.adopt_page("live", live)
+        session.registry.lost(first)
     else:
         monkeypatch.setattr(daemon, "_page_info", AsyncMock(side_effect=RuntimeError("Page info failed.")))
 

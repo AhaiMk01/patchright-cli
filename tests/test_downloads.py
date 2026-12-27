@@ -8,6 +8,7 @@ import pytest
 
 from patchright_cli import daemon
 from patchright_cli.daemon import DaemonState, Session, handle_command
+from tests.session_helpers import attached
 from tests.test_cli_axi import _run_reply
 
 
@@ -42,8 +43,8 @@ class _Page:
         return item
 
 
-async def _open(*pages, uses_host_context=False):
-    session = Session("default", MagicMock(), list(pages), uses_host_context=uses_host_context)
+async def _open(*pages, **session_options):
+    session = Session("default", MagicMock(), list(pages), **session_options)
     await session.setup_listeners()
     state = MagicMock(spec=DaemonState)
     state.sessions = {"default": session}
@@ -164,7 +165,7 @@ async def test_a_failed_download_is_reported_and_leaves_no_file(tmp_path):
 async def test_a_download_is_reported_to_the_tab_it_came_from(tmp_path):
     mine, other = _Page("https://mine.example/"), _Page("https://other.example/")
     state, session = await _open(mine, other)
-    session.tabs["inbox"] = daemon.Tab("inbox", other)
+    session.adopt_page("inbox", other)
     other.download("other.csv")
 
     assert "other.csv" not in (await _run(state, tmp_path, "snapshot"))["output"]
@@ -177,7 +178,7 @@ async def test_a_download_is_reported_to_the_tab_it_came_from(tmp_path):
 @pytest.mark.asyncio
 async def test_a_host_pages_download_is_left_to_the_host(tmp_path):
     page = _Page()
-    state, _ = await _open(page, uses_host_context=True)
+    state, _ = await _open(page, mode=attached(host=True))
     page.download("private.pdf")
     assert "private.pdf" not in (await _run(state, tmp_path, "snapshot"))["output"]
     assert _saved(tmp_path) == {}
@@ -207,9 +208,7 @@ async def test_a_file_url_in_a_host_context_succeeds_at_once(tmp_path, command):
     """That Chrome saves the file and reports no download, and the command waited 5 s for one (#94)."""
     page = _site("https://site.example/", reports=False)
     page.reload = AsyncMock(side_effect=RuntimeError("Page.reload: Download is starting"))
-    state, session, _ = await _browser(page, uses_host_context=True)
-    if command == "reload":
-        session.own_pages.add(page)
+    state, _, _ = await _browser(page, mode=attached(host=True), own_pages=[page] if command == "reload" else [])
     args = [] if command == "reload" else ["https://site.example/f.csv"]
 
     reply = await asyncio.wait_for(_run(state, tmp_path, command, args), 1)
@@ -223,8 +222,7 @@ async def test_a_file_url_in_a_host_context_succeeds_at_once(tmp_path, command):
 async def test_a_navigation_that_fails_in_a_host_context_still_fails(tmp_path):
     page = _Page()
     page.goto = AsyncMock(side_effect=RuntimeError("Page.goto: net::ERR_NAME_NOT_RESOLVED"))
-    state, session = await _open(page, uses_host_context=True)
-    session.own_pages.add(page)
+    state, _ = await _open(page, mode=attached(host=True), own_pages=[page])
     reply = await _run(state, tmp_path, "goto", ["https://nope.example/"])
     assert reply["success"] is False
     assert "downloads" not in reply
@@ -371,7 +369,7 @@ async def test_a_popup_takes_downloads_as_its_opener_does(tmp_path, flag):
 
 @pytest.mark.asyncio
 async def test_no_downloads_cannot_work_in_a_host_context_and_says_so(tmp_path):
-    state, _, _ = await _browser(_site(reports=False), uses_host_context=True)
+    state, _, _ = await _browser(_site(reports=False), mode=attached(host=True))
 
     reply = await _run(state, tmp_path, "open", [ZIP], **{"no-downloads": True})
 
@@ -527,8 +525,7 @@ async def test_a_phrase_in_a_call_log_does_not_make_a_failure_a_file(tmp_path):
     page = _Page()
     log = 'Call log:\n  - navigating to "https://site.example/Download is starting"'
     page.goto = AsyncMock(side_effect=RuntimeError(f"Page.goto: net::ERR_EMPTY_RESPONSE\n{log}"))
-    state, session = await _open(page, uses_host_context=True)
-    session.own_pages.add(page)
+    state, _ = await _open(page, mode=attached(host=True), own_pages=[page])
 
     reply = await _run(state, tmp_path, "goto", ["https://site.example/Download is starting"])
 

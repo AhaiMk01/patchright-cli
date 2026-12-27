@@ -67,13 +67,10 @@ def _session(driver: FakeDriverDebugger) -> Session:
     context = MagicMock()
     context.debugger = driver
     context.close = AsyncMock(side_effect=close)
-    session = Session("dbg", context, pages=[MagicMock()])
     page = MagicMock()
     page.is_closed.return_value = False
     page.evaluate = AsyncMock(side_effect=evaluate)
-    session.pages = [page]
-    session.tabs["default"].page = page
-    return session
+    return Session("dbg", context, [page])
 
 
 @pytest.fixture

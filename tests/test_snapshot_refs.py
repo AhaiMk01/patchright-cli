@@ -30,7 +30,6 @@ def session(state):
     session.take_downloads = MagicMock(return_value=[])
     session.name = "default"
     session.pages = []
-    session.current_tab = 0
     session.context = MagicMock()
     session.page = MagicMock()
     session.page.url = "https://example.com/"

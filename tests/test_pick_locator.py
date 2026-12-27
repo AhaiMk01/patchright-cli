@@ -23,7 +23,6 @@ def state_with_page():
     session.activate_tab = MagicMock()
     session.uses_host_context = False
     session.pages = []
-    session.current_tab = 0
     session.context = MagicMock()
     session.network_guard = None
     session._codegen = None

@@ -6,7 +6,7 @@ from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
 
-from patchright_cli.daemon import DaemonState, Session, handle_command
+from patchright_cli.daemon import DaemonState, Launched, Session, handle_command
 from tests.ref_helpers import use_refs
 
 
@@ -25,9 +25,8 @@ def mock_session():
     session.take_downloads = MagicMock(return_value=[])
     session.name = "default"
     session.browser_ended = False
-    session.browser = None
+    session.mode = Launched()
     session.pages = []
-    session.current_tab = 0
     session.last_raw = None
     session.context = MagicMock()
     session.context.cookies = AsyncMock(return_value=[])

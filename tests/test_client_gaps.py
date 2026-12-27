@@ -105,9 +105,7 @@ async def test_a_known_command_without_a_session_is_not_unknown(tmp_path, comman
 async def test_open_no_snapshot_takes_none_and_writes_no_file(tmp_path, tab):
     page, mail = _page(), _page("https://mail.example/")
     state, session = _state(page)
-    session.open_tab = AsyncMock(
-        side_effect=lambda name, background=None: session.adopt_page(name, mail) or session.tabs[name]
-    )
+    session.open_tab = AsyncMock(side_effect=lambda name, background=None: session.adopt_page(name, mail))
 
     reply = await _run(state, tmp_path, "open", ["https://site.example/"], tab=tab, **{"no-snapshot": True})
 
@@ -125,7 +123,7 @@ async def test_open_without_a_url_succeeds_on_a_session_whose_default_tab_has_no
     first, mail = _page(), _page("https://mail.example/")
     state, session = _state(first, mail)
     session.adopt_page("mail", mail)
-    session._forget_page(first)
+    session.registry.release(first)
 
     bare = await _run(state, tmp_path, "open")
 
