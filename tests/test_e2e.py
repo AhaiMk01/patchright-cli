@@ -886,6 +886,21 @@ class TestErrorPage:
         succeeded, output = _outcome(do(*command))
         assert not succeeded and output.rstrip("?") == f"Error: net::ERR_CONNECTION_REFUSED at {error_site[1]}", output
 
+    @pytest.mark.parametrize(
+        "command", [["click", "link=go"], ["click", "button=go"], ["hover", "button=over"]], ids=str
+    )
+    def test_a_page_that_chrome_blocks_before_any_request_fails_the_input(self, on, command):
+        """An extension that is not there. Chrome shows its error page, and no request fails."""
+        blocked = f"chrome-extension://{'a' * 32}/x.html"
+        run = on("/one")
+        body = (
+            f"<a href='{blocked}'>go</a><button onclick=\"location.href = '{blocked}'\">go</button>"
+            f"<button onmouseover=\"location.href = '{blocked}'\">over</button>"
+        )
+        assert run("eval", f"document.body.innerHTML = {json.dumps(body)}, 0")["success"] is True
+        reply = run(*command)
+        assert reply["success"] is False and "chrome-extension://" in reply["output"], reply
+
     def test_an_input_waits_for_the_page_it_leads_to(self, on):
         reply = on("/inputs")("select", "combobox=fine", "b")
         assert reply["success"] is True and "- Page Title: slow" in reply["output"], reply

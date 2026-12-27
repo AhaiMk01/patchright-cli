@@ -5,6 +5,7 @@ from unittest.mock import AsyncMock, MagicMock
 import pytest
 
 from patchright_cli.daemon import Session
+from tests.ref_helpers import use_link, use_refs
 from tests.test_downloads import _open, _Page, _run
 
 ERROR_PAGE = "chrome-error://chromewebdata/"
@@ -95,6 +96,39 @@ async def test_a_file_saved_from_an_error_page_is_no_failure(tmp_path):
     reply = await _run(state, tmp_path, "goto", ["https://site.example/report"])
 
     assert reply["success"] is True, reply
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("href", ["https://blocked.example/", None], ids=["link", "button"])
+@pytest.mark.parametrize("blocked", [True, False])
+async def test_a_click_to_a_page_that_chrome_blocks_before_any_request_fails(tmp_path, href, blocked):
+    """A policy of the browser does that. No request fails then, and only Chrome's event has the address."""
+    page = _page()
+    page.context = MagicMock()
+    state, session = await _open(page)
+    locator = MagicMock()
+    chrome = use_link(page, locator, href)
+    page.frames = [page.main_frame]
+    use_refs(session, locator)
+    arrives = {"id": "opener", "url": "https://blocked.example/"}
+    if blocked:
+        arrives = {"id": "opener", "url": ERROR_PAGE, "unreachableUrl": "https://blocked.example/"}
+
+    async def click(**_options):
+        chrome.emit("Page.frameRequestedNavigation", frameId="opener", disposition="currentTab")
+        chrome.emit("Page.frameStartedLoading", frameId="opener")
+        page.url = arrives["url"]
+        _fire(page, "framenavigated", page.main_frame)
+        chrome.emit("Page.frameNavigated", frame=arrives)
+        chrome.emit("Page.frameStoppedLoading", frameId="opener")
+
+    locator.click = click
+
+    reply = await _run(state, tmp_path, "click", ["e1"])
+
+    assert reply["success"] is not blocked, reply
+    if blocked:
+        assert "https://blocked.example/" in reply["output"]
 
 
 def test_the_error_page_never_enters_the_history():

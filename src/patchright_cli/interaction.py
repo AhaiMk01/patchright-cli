@@ -331,6 +331,8 @@ class Interaction:
         # Whether another page, or the error page, has come in this one's place. Chrome also tries an error page's
         # address again by itself, and then none does.
         self.page_moved = False
+        # When Chrome's error page has come in its place, the address that it stands for.
+        self.unreachable: str | None = None
         # Whether a page has arrived since the page last set off. What starts then can be that page's own script.
         self._arrived = False
         self._all = every
@@ -622,7 +624,9 @@ class Interaction:
         if not self._started:
             return
         self._answered.add(event["frame"]["id"])
-        self._arrived = self._arrived or event["frame"]["id"] == self._page_target
+        if event["frame"]["id"] == self._page_target:
+            self._arrived = True
+            self.unreachable = event["frame"].get("unreachableUrl")
         self._changed.set()
 
     def _on_stopped(self, event: dict) -> None:
@@ -731,9 +735,13 @@ class PlainClick(Interaction):
         # Without a watch the click still goes ahead, and only its window is not listed.
         with contextlib.suppress(Exception):
             cdp, self._page_target = await self._all.watch(self.page)
-            self._listen(cdp, self._target_events)
+            self._listen(cdp, {**self._target_events, "Page.frameNavigated": self._on_navigated})
             return cdp
         return None
+
+    def _on_navigated(self, event: dict) -> None:
+        if not self.settled:
+            super()._on_navigated(event)
 
     async def _settle(self, clicked) -> None:
         if clicked is not None:
