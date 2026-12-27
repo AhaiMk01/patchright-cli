@@ -192,8 +192,20 @@ async def test_a_tab_that_closes_before_its_page_arrives_ends_the_wait(click):
     click.target("links")
     click.emit("Target.targetDestroyed", targetId="links")
     assert await task is None
+    assert click.link.tab_closed
     assert click.clicks.tabs == {}
     assert not click.clicks.opened_from
+
+
+async def test_a_tab_that_closes_after_its_page_arrived_did_not_close_at_once(click):
+    task = await start(click, "newTab")
+    click.target("links")
+    loading = asyncio.Event()
+    click.link.tab_ready(MagicMock(wait_for_load_state=loading.wait))
+    click.emit("Target.targetDestroyed", targetId="links")
+    loading.set()
+    await task
+    assert not click.link.tab_closed
 
 
 @pytest.mark.parametrize("disposition", ["currentTab", "newTab"])
@@ -291,6 +303,55 @@ async def test_a_plain_click_that_opens_nothing_waits_for_nothing_and_listens_on
     assert first.cdp.send.await_count == sent
     assert list(first.cdp.handlers) == ["close"]  # no click listens any more
     first.cdp.detach.assert_not_awaited()
+
+
+async def pressed_and_failed(click, *requests):
+    """Run the click, with `requests` failing meanwhile: (frame, reason, whether it is a navigation)."""
+    heard = {}
+    click.page.on = heard.__setitem__
+
+    def press():
+        for frame, reason, navigation in requests:
+            heard["requestfailed"](
+                MagicMock(frame=frame, failure=reason, **{"is_navigation_request.return_value": navigation})
+            )
+
+    task = asyncio.create_task(click.run(AsyncMock(side_effect=press)))
+    await click.settle()
+    return task, heard
+
+
+@pytest.mark.parametrize("ends", ["the error page", "the page closes"])
+async def test_a_plain_click_whose_navigation_failed_waits_for_the_error_page(monkeypatch, ends):
+    monkeypatch.setattr(link_click, "ERROR_PAGE_SECONDS", 3600)
+    click = Plain()
+    main, iframe = click.page.main_frame, MagicMock()
+    task, heard = await pressed_and_failed(click, (main, "net::ERR_FAILED", True), (iframe, "net::ERR_FAILED", True))
+    heard["framenavigated"](iframe)
+    await click.settle()
+    assert not task.done()
+    heard["close"](click.page) if ends == "the page closes" else heard["framenavigated"](main)
+    assert await asyncio.wait_for(task, 1) is None
+
+
+async def test_a_plain_click_waits_for_no_error_page_that_will_not_come(monkeypatch):
+    monkeypatch.setattr(link_click, "ERROR_PAGE_SECONDS", 3600)
+    click = Plain()
+    main = click.page.main_frame
+    task, _ = await pressed_and_failed(
+        click,
+        (main, "net::ERR_ABORTED", True),
+        (main, "net::ERR_FAILED", False),
+        (MagicMock(), "net::ERR_FAILED", True),
+    )
+    assert await asyncio.wait_for(task, 1) is None
+
+
+async def test_a_plain_click_gives_up_on_an_error_page_that_does_not_come(monkeypatch):
+    monkeypatch.setattr(link_click, "ERROR_PAGE_SECONDS", 0.01)
+    click = Plain()
+    task, _ = await pressed_and_failed(click, (click.page.main_frame, "net::ERR_FAILED", True))
+    assert await asyncio.wait_for(task, 1) is None
 
 
 async def test_a_plain_click_waits_for_its_window_and_claims_no_ownership():

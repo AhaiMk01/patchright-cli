@@ -15,6 +15,9 @@ import weakref
 # in the debugger, or for a page that hangs.
 TURN_SECONDS = 1
 
+# How long to wait for Chrome's error page once a navigation has failed. It takes some 20 ms.
+ERROR_PAGE_SECONDS = 1
+
 _detaching: set[asyncio.Future] = set()
 
 
@@ -128,6 +131,8 @@ class LinkClick:
         # The page of the tab it opened, and whether the default tab moved to it.
         self.tab = None
         self.followed = False
+        # Whether a tab it opened closed before its page arrived, as one does that turns out to be a file.
+        self.tab_closed = False
         self._clicks = clicks
         self._turn = clicks.turn_on(page)
         self._turns = [self._turn, clicks.new_tab_turn] if new_tab else [self._turn]
@@ -331,6 +336,7 @@ class LinkClick:
             self._clicks.tabs.pop(event["targetId"], None)
             self._clicks.opened_from.pop(event["targetId"], None)
             self._tabs_opening.discard(event["targetId"])
+            self.tab_closed = self.tab is None
             self._changed.set()
 
     def _on_download(self, _download) -> None:
@@ -348,12 +354,21 @@ class LinkClick:
 class PlainClick(LinkClick):
     """One click that follows no link. It waits only for a window opened during it, such as with `window.open`.
 
-    Navigations are left to Playwright's own wait, and whose tab the window is stays with its opener.
+    Navigations are left to Playwright's own wait, and whose tab the window is stays with its opener. That wait ends
+    when a navigation fails, just before Chrome shows its error page, so the click waits for that page itself.
     """
 
     def __init__(self, page, clicks: LinkClicks) -> None:
         super().__init__(page, clicks, named=None)
         self._listening: list = []
+        self._failing = False
+
+    async def run(self, frame, click, timeout: float | None):
+        self.page.on("requestfailed", self._on_failed)
+        try:
+            return await super().run(frame, click, timeout)
+        finally:
+            self.page.remove_listener("requestfailed", self._on_failed)
 
     async def _watch(self, _frame):
         # Without a watch the click still goes ahead, and only its window is not listed.
@@ -369,6 +384,24 @@ class PlainClick(LinkClick):
     async def _settle(self, _clicked) -> None:
         # Chrome reports a window before it finishes the click that opened it. A later one is not this click's.
         self._settled = True
+        with contextlib.suppress(TimeoutError):
+            async with asyncio.timeout(ERROR_PAGE_SECONDS):
+                await self._until(lambda: not self._failing)
+
+    def _on_failed(self, request) -> None:
+        # ERR_ABORTED: another navigation took its place, or it turned into a file. The page stays then.
+        if request.is_navigation_request() and request.failure != "net::ERR_ABORTED":
+            with contextlib.suppress(Exception):  # a request may not know its frame yet
+                self._failing = self._failing or request.frame == self.page.main_frame
+
+    def _on_moved(self, frame) -> None:
+        if frame == self.page.main_frame:
+            self._failing = False
+            self._changed.set()
+
+    def _on_gone(self, page) -> None:
+        self._failing = False
+        super()._on_gone(page)
 
     def _owns_events(self) -> bool:
         return not self._settled and super()._owns_events()
