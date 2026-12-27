@@ -105,6 +105,10 @@ CDP_CONTEXT_MODES = ("new", "host")
 _ACTIVE_TAB: contextvars.ContextVar = contextvars.ContextVar("patchright_active_tab", default=None)
 
 
+class TargetClosedError(Exception):
+    """Same name as Patchright's, which is how `is_target_closed` tells one."""
+
+
 class Tab:
     """One caller's view of a session: a page, its refs, and its own history.
 
@@ -159,6 +163,8 @@ class Session:
     ):
         self.name = name
         self.context = context
+        # Set when Chrome closes the context: a person, a crash, a dropped connection, or this daemon.
+        self._context_closed = asyncio.Event()
         self.browser = browser  # Browser handle for CDP-connected sessions (None for launch_persistent_context)
         self.is_attached = is_attached  # True if created via `attach --cdp=...`
         self.cdp_endpoint = cdp_endpoint
@@ -195,6 +201,12 @@ class Session:
         # Such a page is in `pages`, but no command holds it yet.
         self._opening: list[str] = []
         self._arriving_pages: weakref.WeakSet = weakref.WeakSet()
+        # Tabs that commands are about to open (DEFAULT_TAB for `open <url>` and `tab-new`), in use
+        # before any has a page. Commands that want the same new name take its lock in turn, so it gets one page.
+        self._wanted_tabs: list[str] = []
+        # A `close --tab` kept the session only for those, so it ends if the last of them fails.
+        self.close_waits_for_opens = False
+        self._tab_locks: weakref.WeakValueDictionary[str, asyncio.Lock] = weakref.WeakValueDictionary()
         # The pages that a `tab-new` still loads, and the popups of those, by the
         # page that `tab-new` opened. The default tab goes to none of them on its own.
         self._loading_pages: weakref.WeakKeyDictionary = weakref.WeakKeyDictionary()
@@ -288,7 +300,8 @@ class Session:
         return await self.debugger.unattended(coro)
 
     async def setup_listeners(self):
-        """Attach the context's network, dialog and page listeners."""
+        """Attach the context's close, network, dialog and page listeners."""
+        self.context.on("close", lambda *_: self._context_closed.set())
         # Dialogs are handled on the context, not per page: a new page can show
         # one before its page listeners are attached, and with no listener at
         # all Playwright closes the dialog itself (a Host Page's included).
@@ -788,21 +801,37 @@ class Session:
 
     async def open_tab(self, name: str, *, background: bool | None = None) -> Tab:
         """Return the named tab, giving it a fresh page on first use."""
-        existing = self.tabs.get(name)
-        if existing is not None and not existing.gone:
-            return existing
-        # Leaves the default tab's page alone: whatever it does meanwhile (a
-        # close outside, a tab-select) stands.
-        async with self._opening_page(name, background=background) as page:
-            self._had_named_tabs = True
-            tab = Tab(name, page)
-            if self._is_dead(page):
-                tab.gone = True
-            elif page not in self.pages:
-                self.pages.append(page)
-            self.tabs[name] = tab
-            self._named_callers_pages.add(page)
+        lock = self._tab_locks.setdefault(name, asyncio.Lock())
+        with self.wanting_tab(name):
+            async with lock:
+                existing = self.tabs.get(name)
+                if existing is not None and not existing.gone:
+                    return existing
+                # Leaves the default tab's page alone: whatever it does meanwhile (a
+                # close outside, a tab-select) stands.
+                async with self._opening_page(name, background=background) as page:
+                    self._had_named_tabs = True
+                    tab = Tab(name, page)
+                    if self._is_dead(page):
+                        tab.gone = True
+                    elif page not in self.pages:
+                        self.pages.append(page)
+                    self.tabs[name] = tab
+                    self._named_callers_pages.add(page)
         return tab
+
+    @property
+    def has_pending_opens(self) -> bool:
+        return bool(self._wanted_tabs)
+
+    @contextlib.contextmanager
+    def wanting_tab(self, name: str):
+        """Count the tab `name` as in use while a command is about to open it."""
+        self._wanted_tabs.append(name)
+        try:
+            yield
+        finally:
+            self._wanted_tabs.remove(name)
 
     @contextlib.asynccontextmanager
     async def opening_default_page(self):
@@ -849,7 +878,7 @@ class Session:
         return next((name for name, tab in self.tabs.items() if tab.page is page), None)
 
     def is_opening(self, name: str) -> bool:
-        return name in self._opening
+        return name in self._wanted_tabs
 
     def may_be_opening(self, page) -> bool:
         """Whether `page` may belong to a tab that a command is still opening."""
@@ -894,16 +923,26 @@ class Session:
         return in_use > 0
 
     def tab_counts(self) -> tuple[int, int]:
-        """How many open pages are in use, and how many are not.
+        """How many tabs are in use, and how many open pages are not.
 
-        A named tab's page is in use. The pages no named tab owns are the
-        default tab's: in use once someone works in the default tab, otherwise
-        unused (the page Chrome launched with, in a session opened only through
-        `--tab`). The two add up to what `tab-list` shows.
+        A named tab is in use. The pages no named tab owns are the default
+        tab's: in use once someone works in the default tab, otherwise unused
+        (the page Chrome launched with, in a session opened only through
+        `--tab`). A tab that a command is still opening is in use too.
         """
         named = {id(tab.page) for name, tab in self.tabs.items() if name != DEFAULT_TAB and not tab.gone}
-        others = sum(1 for page in self.pages if id(page) not in named)
-        return (len(named) + others, 0) if self.default_in_use else (len(named), others)
+        wanted = set(self._wanted_tabs)
+        opening = {name for name in wanted - {DEFAULT_TAB} if name not in self.tabs or self.tabs[name].gone}
+        # The default tab counts once, and `_opening` already has it while `tab-new` gets its page.
+        wants_default = int(DEFAULT_TAB in wanted and DEFAULT_TAB not in self._opening)
+        in_use = len(named) + len(opening) + self._opening.count(DEFAULT_TAB)
+        # A page that arrived while a tab opens is probably that tab's, counted above.
+        others = sum(1 for page in self.pages if id(page) not in named and page not in self._arriving_pages)
+        # `_loading_pages`: a `tab-new` whose page is still loading.
+        if self.default_in_use or self._loading_pages:
+            # The pages in `others` are the default tab's, and already count for it.
+            return in_use + others or wants_default, 0
+        return in_use + wants_default, others
 
     @contextlib.contextmanager
     def default_tab_command(self, page):
@@ -1027,17 +1066,41 @@ class Session:
             ) from lookup_error
         return self.browser_context_id
 
+    @property
+    def browser_ended(self) -> bool:
+        """Whether Chrome closed the context. Pages say nothing about this: a live browser can have none."""
+        return self._context_closed.is_set()
+
+    async def _unless_closed(self, opening: Awaitable):
+        """Await `opening` a page. Patchright can leave that unanswered when the context closes under it."""
+        opening = asyncio.ensure_future(opening)
+        closed = asyncio.ensure_future(self._context_closed.wait())
+        try:
+            await asyncio.wait({opening, closed}, return_when=asyncio.FIRST_COMPLETED)
+            if not opening.done():
+                # Its own error usually follows at once.
+                await asyncio.wait({opening}, timeout=1)
+            page = opening.result() if opening.done() else None
+            # A page that arrives after the context has closed is no use to anyone.
+            if page is None or self._context_closed.is_set():
+                raise TargetClosedError("Target page, context or browser has been closed")
+            return page
+        finally:
+            closed.cancel()
+            opening.cancel()
+
     async def new_page(self, *, background: bool | None = None):
         """Open a Page in this Session's context and record it as ours."""
         use_background = self.background if background is None else background
         if use_background:
             bc_id = await self.ensure_background_context_id()
             if bc_id is not None:
-                page = await new_background_page(self.context, browser_context_id=bc_id)
+                opening = new_background_page(self.context, browser_context_id=bc_id)
             else:
-                page = await new_background_page(self.context)
+                opening = new_background_page(self.context)
         else:
-            page = await self.context.new_page()
+            opening = self.context.new_page()
+        page = await self._unless_closed(opening)
         self.own_pages.add(page)
         if page in self._crashed:
             # It crashed before it was ours, so the crash handler could not close it.
@@ -1304,7 +1367,12 @@ def chrome_holds_profile(directory: Path) -> bool:
 
 
 def _is_stale(session: Session) -> bool:
-    """An Attached Session whose CDP connection has dropped, e.g. the Host restarted Chrome."""
+    """A Session whose browser is gone: Chrome ended, or an Attached Session's CDP connection dropped.
+
+    Never judged by its pages: a live browser with none left is still open.
+    """
+    if session.browser_ended:
+        return True
     browser = session.browser
     if browser is None:
         return False
@@ -1765,6 +1833,9 @@ class DaemonState:
         self._host_attach_lock = asyncio.Lock()
         # One per session name, kept only while a command holds or awaits it.
         self._session_locks: weakref.WeakValueDictionary[str, asyncio.Lock] = weakref.WeakValueDictionary()
+        # Commands inside `get_or_create_session`, for `kill-all` to give up.
+        self._starts: set[asyncio.Task] = set()
+        self.stopping = False
 
     @contextlib.contextmanager
     def command_running(self):
@@ -1803,16 +1874,49 @@ class DaemonState:
                 ) from None
             yield
 
-    async def get_or_create_session(self, name: str = "default", **kwargs) -> Session:
-        host = bool(kwargs.get("cdp_endpoint")) and kwargs.get("context_mode") == "host"
+    async def get_or_create_session(
+        self, name: str = "default", *, promote_background: bool = True, **kwargs
+    ) -> Session:
+        cdp_endpoint, proxy = kwargs.get("cdp_endpoint"), kwargs.get("proxy")
+        host = bool(cdp_endpoint) and kwargs.get("context_mode") == "host"
+        stopped = f"Session '{name}' was not started: the daemon is stopping (`kill-all`)."
+        task = asyncio.current_task()
+        self._starts.add(task)
         try:
+            if self.stopping:
+                raise RuntimeError(stopped)
+            # Before the lock: a lookup can take long, and others would wait for it.
+            guard = _requested_guard(kwargs.get("block_networks"), kwargs.get("web_only", False))
+            if guard is not None:
+                if cdp_endpoint:
+                    await guard.check_url(cdp_endpoint, "CDP endpoint")
+                if proxy:
+                    await guard.check_url(proxy if "://" in proxy else f"http://{proxy}", "Proxy")
             async with self._starting_session(name, host):
-                return await self._get_or_create_session(name, **kwargs)
+                session = await self._get_or_create_session(name, **kwargs)
+            # Outside the lock: it asks the browser. A headless one has no window to keep out of focus.
+            if kwargs.get("background") and promote_background and not session.headless:
+                await session.ensure_background_context_id()
+                session.background = True
+            return session
+        except asyncio.CancelledError:
+            if not self.stopping:
+                raise
+            task.uncancel()
+            raise RuntimeError(stopped) from None
         except Exception as exc:
             # A session that never got registered was never open, so there is no target to recover.
             if is_target_closed(exc) and name not in self.sessions:
                 raise RuntimeError(f"Chrome closed while opening session '{name}': {exc}") from exc
             raise
+        finally:
+            self._starts.discard(task)
+
+    def stop_starting(self) -> None:
+        """For `kill-all`: no session starts from here on, and a start that is under way is given up."""
+        self.stopping = True
+        for task in self._starts:
+            task.cancel()
 
     async def _get_or_create_session(
         self,
@@ -1839,7 +1943,6 @@ class DaemonState:
         web_only: bool = False,
         webmcp: bool = False,
         background: bool = False,
-        promote_background: bool = True,
         first_load: Callable[..., Awaitable[None]] | None = None,
     ) -> Session:
         """The Session `name`, started if it is not open.
@@ -1853,11 +1956,6 @@ class DaemonState:
             raise ValueError(f"Invalid --context={context_mode!r}; expected one of: {', '.join(CDP_CONTEXT_MODES)}.")
         use_host = bool(cdp_endpoint) and context_mode == "host"
         guard = _requested_guard(block_networks, web_only)
-        if guard is not None:
-            if cdp_endpoint:
-                await guard.check_url(cdp_endpoint, "CDP endpoint")
-            if proxy:
-                await guard.check_url(proxy if "://" in proxy else f"http://{proxy}", "Proxy")
 
         notices: list[str] = []
         existing = self.sessions.get(name)
@@ -1890,10 +1988,6 @@ class DaemonState:
                         raise ValueError(
                             f"Session '{name}' runs with {current.flags}. `close` it first to use {guard.flags}."
                         )
-                # A headless Session has no window, so there is nothing to keep out of focus.
-                if background and promote_background and not existing.headless:
-                    await existing.ensure_background_context_id()
-                    existing.background = True
                 return existing
 
         if self.playwright is None:
@@ -1954,8 +2048,10 @@ class DaemonState:
                 )
 
         if chosen is not None:
-            # No await between this check-and-claim and the options validated
-            # above, so a bad option can no longer strand a claimed Profile.
+            holder = self.sessions.get(self.profile_owners.get(chosen.key))
+            if holder is not None and _is_stale(holder):
+                await self._drop_stale(holder.name, holder, notices)
+            # Claimed only now, with every option validated, so a bad one cannot strand the claim.
             self._claim_profile(chosen, name)
         attached_browser = None
         context = None
@@ -2119,21 +2215,34 @@ class DaemonState:
         return self.profile_owners.get(profile.key)
 
     async def _drop_stale(self, name: str, session: Session, notices: list[str]) -> None:
-        """Forget a Session whose CDP connection is gone, so it can be replaced."""
+        """Forget a Session whose browser is gone and free its Profile, so it can be replaced."""
         self.sessions.pop(name, None)
-        await session.detach()
-        notices.append(
-            f"Replaced stale session '{name}': its connection to {session.cdp_endpoint} had dropped "
-            "(the browser was probably restarted)."
-        )
-
-    async def close_session(self, name: str) -> bool:
-        session = self.sessions.pop(name, None)
-        if session is None:
-            return False
-        await session.end()
+        # Before any await: whoever claims the Profile next must not lose it to this release.
         if session.profile is not None:
             self._release_profile(session.profile)
+        await session.detach()
+        why = (
+            f"its connection to {session.cdp_endpoint} had dropped (the browser was probably restarted)"
+            if session.is_attached
+            else "its browser had ended (closed or crashed)"
+        )
+        notices.append(f"Replaced stale session '{name}': {why}.")
+
+    async def close_session(self, name: str, *, unused: Session | None = None) -> bool:
+        """End the session `name`. With `unused`, only if that Session is still the open one and no tab of it is in use."""
+        if name not in self.sessions:
+            return False
+        # Held until the old Chrome is gone, so an `open` of this name starts after it,
+        # and the release below cannot drop the new Session's claim on the Profile.
+        lock = self._session_locks.setdefault(name, asyncio.Lock())
+        async with lock:
+            session = self.sessions.get(name)
+            if session is None or (unused is not None and (session is not unused or session.tab_counts()[0])):
+                return False
+            del self.sessions[name]
+            await session.end()
+            if session.profile is not None:
+                self._release_profile(session.profile)
         return True
 
     async def shutdown(self):
@@ -2142,6 +2251,26 @@ class DaemonState:
         if self.playwright:
             await self.playwright.stop()
             self.playwright = None
+
+
+@contextlib.asynccontextmanager
+async def _opening_tab(state: DaemonState, session: Session, name: str):
+    """A command is about to give `session` the tab `name`, which is in use from here until it has it or fails.
+
+    A `close --tab` that finds only such commands using the session leaves the ending to them.
+    """
+    try:
+        with session.wanting_tab(name):
+            yield
+    except BaseException:
+        if session.close_waits_for_opens:
+            session.close_waits_for_opens = session.has_pending_opens
+            await state.close_session(session.name, unused=session)
+        raise
+    if name == DEFAULT_TAB:
+        # Only now: an open that failed leaves the default tab as unused as it was.
+        session.default_in_use = True
+    session.close_waits_for_opens = False
 
 
 def _dir_size(directory: Path) -> int:
@@ -3638,17 +3767,21 @@ async def cmd_tab_list(session: Session, page, args: list, options: dict, cwd: s
         lines.append(f"  [{i}]{marker}{label} {p.url} — {t}")
         data.append({"index": i, "title": t, "url": p.url, "active": active})
     if not data:
-        lines.append("  0 tabs in this session (`tab-new [url]` opens one)")
+        step = (
+            f"`{_restart_step(session)}` starts the browser again" if _is_stale(session) else "`open <url>` opens one"
+        )
+        lines.append(f"  0 tabs in this session ({step})")
     return {"success": True, "output": "\n".join(lines), "data": data}
 
 
 @register("tab-new")
 async def cmd_tab_new(session: Session, page, args: list, options: dict, cwd: str | None, state: DaemonState) -> dict:
     url = args[0] if args else "about:blank"
-    await session.check_navigation(url, _web_only(options))
-    async with session.opening_default_page() as new_page:
-        if url and url != "about:blank":
-            await _load_url(session, new_page, url, options)
+    async with _opening_tab(state, session, DEFAULT_TAB):
+        await session.check_navigation(url, _web_only(options))
+        async with session.opening_default_page() as new_page:
+            if url and url != "about:blank":
+                await _load_url(session, new_page, url, options)
     with session.default_tab_command(new_page):
         return await _page_info(session, cwd)
 
@@ -5464,7 +5597,7 @@ async def _adopt(session: Session, name: str, idx: int, cwd: str | None) -> dict
     return await _page_info(session, cwd)
 
 
-_GET_A_PAGE = "help: run `tab-new [url]`, or `tab-list`, then `tab-select <index>`"
+_GET_A_PAGE = "help: run `open <url>` or `tab-new [url]`, or `tab-list`, then `tab-select <index>`"
 
 
 def _gone_reply() -> dict:
@@ -5637,11 +5770,34 @@ def _ignored_open_flags(state: DaemonState, msg: dict) -> list[str]:
     return notes
 
 
+def _restart_step(session: Session) -> str:
+    """The command that starts a Session again whose browser has ended."""
+    if not session.is_attached:
+        return "open [url]"
+    mode = " --context=host" if session.uses_host_context else ""
+    return f"attach --cdp={session.cdp_endpoint}{mode}"
+
+
+def _point_at_restart(state: DaemonState, msg: dict, reply: dict) -> None:
+    """When the Session's browser has ended, `tab-new` and `tab-select` cannot help: name the step that does."""
+    name = (msg.get("options") or {}).get("session") or "default"
+    session = state.sessions.get(name)
+    if session is None or not _is_stale(session):
+        return
+    # A launched session's `--tab x open <url>` starts it again, so that hint stands.
+    if reply["code"] == TAB_NOT_OPEN and not session.is_attached:
+        return
+    step = _restart_step(session)
+    reply["output"] = f"The browser of session '{name}' has ended.\nhelp: run `{step}` to start the session again"
+
+
 async def _dispatch_command(state: DaemonState, msg: dict) -> dict:
     # A note is tied to this reply, success or failure, and is never stored on the Session,
     # where a failed open would leave it for the next command to print.
     ignored = _ignored_open_flags(state, msg)
     reply = await _run_command(state, msg)
+    if reply.get("code") in (NO_PAGE, TARGET_CLOSED, TAB_NOT_OPEN):
+        _point_at_restart(state, msg, reply)
     if ignored and isinstance(reply.get("output", ""), str):
         note = "\n".join(f"Note: {n}" for n in ignored)
         output = reply.get("output", "")
@@ -5709,16 +5865,17 @@ async def _run_command(state: DaemonState, msg: dict) -> dict:
                 # Before Chrome starts for a URL it may not go to.
                 await _check_navigation(_requested_guard(options.get("block-networks"), web_only), url)
             existed = True
+            loaded = None  # the default tab's page that loaded the URL; by now a popup of it may be current
 
             async def first_load(new: Session, page) -> None:
-                nonlocal existed
+                nonlocal existed, loaded
                 existed = False
                 if named_tab:
                     # The URL goes to a page of its own. Nobody asked for the default tab, so it
                     # must not keep the session alive once the named tabs are all closed.
                     new.default_in_use = False
-                else:
-                    await _open_in(new, page, url, options)
+                elif url:
+                    loaded = await _open_in_default_tab(new, url, options)
 
             session = await state.get_or_create_session(
                 session_name,
@@ -5742,34 +5899,41 @@ async def _run_command(state: DaemonState, msg: dict) -> dict:
                 promote_background=not named_tab,
                 first_load=first_load,
             )
-            # An `open` without a URL uses the default tab's page as it is.
-            if not url and not named_tab and session.page is not None:
-                await _open_in(session, session.page, None, options)
             if protected_background and session.background and existed and not named_tab and not url:
+                if session.page is not None:
+                    await _open_in(session, session.page, None, options)
                 return {
                     "success": True,
                     "output": f"Session '{session_name}' uses background page creation.",
                     "data": {"background": True},
                 }
-            if url:
-                # The session's own guard can be stricter than this request.
-                await session.check_navigation(url, web_only)
+            # From here a `close --tab` of another tab must not end the session.
+            async with _opening_tab(state, session, tab_name):
+                if url:
+                    # The session's own guard can be stricter than this request.
+                    await session.check_navigation(url, web_only)
+                if named_tab:
+                    tab_background = True if (want_background and not session.headless) else None
+                    if tab_background:
+                        await session.ensure_background_context_id()
+                    tab = await session.open_tab(tab_name, background=tab_background)
+                else:
+                    session._ensure_default_tab()
+                    session.activate_tab(tab_name)
+                    # A tab-select or a popup can move the tab while the URL loads, so keep hold of the page that has it.
+                    if existed and url:
+                        loaded = await _open_in_default_tab(session, url, options)
+                    elif not url and session.page is not None:
+                        # Without a URL it uses the page as it is.
+                        await _open_in(session, session.page, None, options)
             if named_tab:
-                tab_background = True if (want_background and not session.headless) else None
-                if tab_background:
-                    await session.ensure_background_context_id()
-                tab = await session.open_tab(tab_name, background=tab_background)
                 if tab_background:
                     session.background = True
                 await _open_in(session, tab.page, url, options)
                 session.activate_tab(tab_name)
                 page = session.page
             else:
-                session.default_in_use = True
-                session._ensure_default_tab()
-                session.activate_tab(tab_name)
-                # A tab-select can move the tab while the URL loads, so keep hold of the page that has it.
-                page = await _open_in_default_tab(session, url, options) if existed and url else session.page
+                page = loaded or session.page
             if session.page is None and session.pages and not url:
                 # Without a URL, `open` asks for a running session, and this is one.
                 running = f"Session '{session_name}' is open. Its default tab has no page.\n{_GET_A_PAGE}"
@@ -5870,6 +6034,8 @@ async def _run_command(state: DaemonState, msg: dict) -> dict:
             return {"success": True, "output": f"Closed {len(names)} session(s)."}
 
         if cmd == "kill-all":
+            # First: a session that is still starting is not in the list below, and would keep the daemon up.
+            state.stop_starting()
             names = list(state.sessions.keys())
             for n in names:
                 # close_session ends each Session the way it is allowed to
@@ -5919,7 +6085,22 @@ async def _run_command(state: DaemonState, msg: dict) -> dict:
                     }
                 await session.close_tab(tab_name)
                 return {"success": True, "output": f"Tab '{tab_name}' closed; session stays attached until `detach`."}
-            if named_tab and await session.close_tab(tab_name):
+            if named_tab:
+                in_use_left = await session.close_tab(tab_name)
+                # Decided again under the lock: an `open` may have come, or the session may be another one by now.
+                if not in_use_left and await state.close_session(session_name, unused=session):
+                    return {
+                        "success": True,
+                        "output": (
+                            f"Tab '{tab_name}' closed; it was the last tab in use, so session '{session_name}' closed."
+                        ),
+                    }
+                if state.sessions.get(session_name) is not session:
+                    return {
+                        "success": True,
+                        "output": f"Tab '{tab_name}' closed; its session '{session_name}' had already closed.",
+                    }
+                session.close_waits_for_opens = session.has_pending_opens
                 # Tabs in use, not pages: `tab-list` also shows a launch page
                 # nobody uses, and that one will not keep the session open.
                 in_use, unused = session.tab_counts()
@@ -5935,14 +6116,8 @@ async def _run_command(state: DaemonState, msg: dict) -> dict:
                         "`close` without --tab closes the session."
                     ),
                 }
-            closed = await state.close_session(session_name)
-            if not closed:
+            if not await state.close_session(session_name):
                 return {"success": True, "output": f"Session '{session_name}' is not open (no-op)"}
-            if named_tab:
-                return {
-                    "success": True,
-                    "output": f"Tab '{tab_name}' closed; it was the last tab in use, so session '{session_name}' closed.",
-                }
             return {"success": True, "output": f"Session '{session_name}' closed."}
 
         if cmd == "detach":
@@ -5988,7 +6163,9 @@ async def _run_command(state: DaemonState, msg: dict) -> dict:
         in_default_tab = tab_name == DEFAULT_TAB and cmd in _PAGE_COMMANDS
         with session.default_tab_command(page) if in_default_tab else contextlib.nullcontext():
             if page is not None:
-                await _apply_timeouts(page, options)
+                # A page-less command works on another page, or none: this one keeps its defaults.
+                if cmd not in _PAGELESS:
+                    await _apply_timeouts(page, options)
                 await _draw_action_callout(session, page, cmd, args)
             succeeded = False
             try:

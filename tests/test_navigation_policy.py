@@ -202,7 +202,7 @@ async def test_plain_session_has_no_guard(monkeypatch):
 
 async def test_reopening_with_another_policy_is_refused():
     state = daemon.DaemonState()
-    existing = MagicMock(browser=None, profile=None, uses_host_context=False)
+    existing = MagicMock(browser_ended=False, browser=None, profile=None, uses_host_context=False)
     existing.network_guard = NetworkGuard("link-local", web_only=True)
     state.sessions["s"] = existing
     assert await state.get_or_create_session("s", block_networks="link-local", web_only=True) is existing

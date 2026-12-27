@@ -1,5 +1,6 @@
 """End-to-end tests exercising real daemon + browser."""
 
+import asyncio
 import contextlib
 import json
 import os
@@ -8,6 +9,7 @@ import shutil
 import socket
 import struct
 import subprocess
+import sys
 import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
@@ -18,7 +20,8 @@ from pathlib import Path
 import pytest
 
 from patchright_cli.cli import ensure_daemon_running
-from patchright_cli.protocol import read_daemon_token
+from patchright_cli.daemon import DaemonState, handle_command
+from patchright_cli.protocol import daemon_dir, read_daemon_token
 
 FIXTURE_URL = "file://" + os.path.join(os.path.dirname(__file__), "fixture.html")
 WEBMCP_FIXTURE_URL = (Path(__file__).parent / "webmcp_fixture.html").resolve().as_uri()
@@ -2074,3 +2077,165 @@ class TestLinkClicks:
         path = re.search(r"^- Saved to (.+links.*\.csv)$", self.click("file"), re.M)
         assert time.monotonic() - started < 5
         Path(path[1]).unlink()
+
+
+@pytest.mark.e2e
+class TestBrowserEndedE2E:
+    """Chrome quits under a launched session: `open` starts it again."""
+
+    @pytest.mark.asyncio
+    async def test_open_starts_the_session_again_after_chrome_quit(self, tmp_path):
+        state = DaemonState()
+        state.default_headless = True
+
+        async def run(command, *args):
+            options = {"profile": str(tmp_path / "profile")}
+            return await handle_command(state, {"command": command, "args": list(args), "options": options})
+
+        try:
+            assert (await run("open", FIXTURE_URL))["success"] is True
+            session = state.sessions["default"]
+            ended = asyncio.Event()
+            session.context.on("close", lambda *_: ended.set())
+            cdp = await session.context.browser.new_browser_cdp_session()
+            # The reply may never come: the browser that would send it is leaving.
+            with contextlib.suppress(Exception):
+                await asyncio.wait_for(cdp.send("Browser.close"), 5)
+            await asyncio.wait_for(ended.wait(), 30)
+
+            other = await run("title")
+            again = await run("open", FIXTURE_URL)
+
+            assert other["success"] is False and "help: run `open [url]`" in other["output"], other
+            assert again["success"] is True, again
+            assert "its browser had ended" in again["output"] and "Test Fixture" in again["output"]
+        finally:
+            await state.shutdown()
+
+
+@pytest.fixture
+def popup_site():
+    """`/opener` opens a popup the first time it loads, and its own load waits for a slow image."""
+    served = []
+
+    class Site(SimpleHTTPRequestHandler):
+        def log_message(self, *_args) -> None:
+            pass
+
+        def do_GET(self) -> None:
+            body = f"<title>{self.path}</title>"
+            if self.path == "/opener" and self.path not in served:
+                body += "<script>window.open('/popup')</script><img src=/slow.png>"
+            if self.path == "/slow.png":
+                time.sleep(2)
+            elif self.path == "/slow":
+                time.sleep(0.5)
+            served.append(self.path)
+            self.send_response(200)
+            self.send_header("Content-Type", "text/html")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body.encode())
+
+    with ThreadingHTTPServer(("127.0.0.1", 0), Site) as server:
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+        yield f"http://127.0.0.1:{server.server_port}"
+        server.shutdown()
+
+
+@pytest.mark.e2e
+class TestSessionLifecycleE2E:
+    """Sessions and tabs that go away or arrive while `open` runs."""
+
+    @pytest.fixture
+    def session(self, daemon):
+        options = {"session": "lifecycle-e2e", "profile": f"lifecycle-e2e-{daemon}"}
+        yield options
+        _cmd(daemon, "close", options=options)
+
+    def test_two_opens_of_one_new_tab_make_one_page(self, daemon, popup_site, session):
+        assert _cmd(daemon, "open", [], session)["success"] is True
+        with ThreadPoolExecutor(2) as pool:
+            sent = [pool.submit(_cmd, daemon, "open", [], {**session, "tab": "same"}) for _ in range(2)]
+            replies = [reply.result() for reply in sent]
+
+        assert [reply["success"] for reply in replies] == [True, True], replies
+        assert len(_cmd(daemon, "tab-list", options=session)["data"]) == 2
+
+    def test_closing_a_tab_while_another_opens_keeps_the_session(self, daemon, popup_site, session):
+        for attempt in range(5):
+            assert _cmd(daemon, "open", [], {**session, "tab": "a"})["success"] is True
+            with ThreadPoolExecutor(2) as pool:
+                opening = pool.submit(_cmd, daemon, "open", [f"{popup_site}/b"], {**session, "tab": "b"})
+                time.sleep(0.005 * attempt)
+                closed = _cmd(daemon, "close", options={**session, "tab": "a"})
+                opened = opening.result()
+
+            assert opened["success"] is True, (closed, opened)
+            assert _cmd(daemon, "title", options={**session, "tab": "b"})["output"] == "/b", closed
+            _cmd(daemon, "close", options=session)
+
+    def test_every_open_gets_a_reply_when_the_session_closes_under_it(self, daemon, popup_site, session):
+        """`new_page` could stay unanswered, and the daemon then could not stop."""
+        for attempt in range(6):
+            assert _cmd(daemon, "open", [], {**session, "tab": "a"})["success"] is True
+            with ThreadPoolExecutor(2) as pool:
+                opening = pool.submit(_cmd, daemon, "open", [], {**session, "tab": "b"})
+                time.sleep(0.01 * (attempt % 3))
+                assert _cmd(daemon, "close", options=session)["success"] is True
+                # _cmd gives up after 30 s, which fails the test.
+                opening.result()
+            _cmd(daemon, "close", options=session)
+
+    def test_the_first_open_records_the_page_it_loaded_not_its_popup(self, daemon, popup_site, tmp_path):
+        profile = tmp_path / "popups"
+        (profile / "Default").mkdir(parents=True)
+        allowed = {"profile": {"default_content_setting_values": {"popups": 1}}}
+        (profile / "Default" / "Preferences").write_text(json.dumps(allowed))
+        session = {"session": "popup-e2e", "profile": str(profile)}
+        try:
+            opened = _cmd(daemon, "open", [f"{popup_site}/opener"], session)
+            assert "- Page Title: /popup" in opened["output"], opened
+            assert _cmd(daemon, "goto", [f"{popup_site}/next"], session)["success"] is True
+
+            back = _cmd(daemon, "go-back", options=session)
+
+            assert "- Page Title: /opener" in back["output"], back
+        finally:
+            _cmd(daemon, "close", options=session)
+
+    def test_tab_new_keeps_its_timeout_off_the_page_before(self, daemon, popup_site, session):
+        assert _cmd(daemon, "open", [], session)["success"] is True
+        assert _cmd(daemon, "tab-new", [], {**session, "timeout-navigation": "50"})["success"] is True
+        assert _cmd(daemon, "tab-select", ["0"], session)["success"] is True
+
+        reply = _cmd(daemon, "goto", [f"{popup_site}/slow"], session)
+
+        assert reply["success"] is True, reply
+
+    def test_kill_all_stops_the_daemon_while_a_session_is_still_starting(self, tmp_path):
+        """A daemon of its own: this stops it."""
+        with socket.socket() as free:
+            free.bind(("127.0.0.1", 0))
+            port = free.getsockname()[1]
+        options = {"session": "starting", "profile": str(tmp_path / "profile"), "timeout-navigation": "0"}
+        pid_file = daemon_dir() / f"daemon-{port}.pid"
+        ensure_daemon_running(port=port, headless=True)
+        try:
+            # The kernel takes the connection; nothing ever answers it.
+            with socket.create_server(("127.0.0.1", 0)) as silent, ThreadPoolExecutor(1) as pool:
+                silent.settimeout(30)
+                url = f"http://127.0.0.1:{silent.getsockname()[1]}/"
+                opening = pool.submit(_cmd, port, "open", [url], options)
+                with silent.accept()[0]:
+                    assert _cmd(port, "kill-all")["success"] is True
+                    reply = opening.result()
+            deadline = time.monotonic() + 15
+            while pid_file.exists() and time.monotonic() < deadline:
+                time.sleep(0.2)
+
+            assert reply["success"] is False and "daemon is stopping" in reply["output"], reply
+            assert not pid_file.exists(), "the daemon is still up"
+        finally:
+            if pid_file.exists():
+                subprocess.run([sys.executable, "-m", "patchright_cli", f"--port={port}", "kill-all", "--force"])

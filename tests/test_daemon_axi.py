@@ -24,6 +24,8 @@ def mock_session():
     session = MagicMock(spec=Session)
     session.take_downloads = MagicMock(return_value=[])
     session.name = "default"
+    session.browser_ended = False
+    session.browser = None
     session.pages = []
     session.current_tab = 0
     session.last_raw = None

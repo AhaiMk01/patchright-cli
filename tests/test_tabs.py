@@ -320,7 +320,7 @@ async def test_named_close_of_the_last_tab_in_use_says_the_session_closed(state_
 
     response = await _close(state, tab="work")
 
-    state.close_session.assert_awaited_once_with("default")
+    state.close_session.assert_awaited_once_with("default", unused=session)
     assert "Tab 'work' closed" in response["output"]
     assert "last tab in use" in response["output"]
     assert "session 'default' closed" in response["output"]
@@ -365,7 +365,7 @@ async def test_two_named_tabs_in_a_tab_only_session_close_one_then_the_other(sta
 
     second = await _close(state, tab="b")
 
-    state.close_session.assert_awaited_once_with("default")
+    state.close_session.assert_awaited_once_with("default", unused=session)
     assert second["output"] == "Tab 'b' closed; it was the last tab in use, so session 'default' closed."
 
 
@@ -380,7 +380,7 @@ async def test_after_tab_close_removes_the_default_page_only_named_tabs_keep_the
 
     response = await _close(state, tab="work")
 
-    state.close_session.assert_awaited_once_with("default")
+    state.close_session.assert_awaited_once_with("default", unused=session)
     assert "last tab in use" in response["output"]
 
 
@@ -414,7 +414,7 @@ async def test_a_session_wide_command_does_not_put_the_default_tab_in_use(state_
 
     assert session.default_in_use is False
     await _close(state, tab="work")
-    state.close_session.assert_awaited_once_with("default")
+    state.close_session.assert_awaited_once_with("default", unused=session)
 
 
 @pytest.mark.asyncio

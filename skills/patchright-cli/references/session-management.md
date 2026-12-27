@@ -105,6 +105,9 @@ patchright-cli delete-data                 # Delete default session's profile da
 patchright-cli -s=mysession delete-data    # Delete named session's profile data
 ```
 
+None of the closing commands waits for an `open` that is still busy. `kill-all`
+also gives up a session that is still starting, and that `open` fails and says so.
+
 ## Concurrent tabs (shared identity)
 
 `--tab <name>` is the cheaper unit of concurrency: one browser, one login, but
@@ -141,6 +144,10 @@ What counts as in use:
   not in use. `tab-list` shows it, and the close reply mentions it separately
   ("1 tab(s) still in use ..., plus 1 unused page(s)"); closing the last named
   tab then closes the session.
+- A tab that another command is still opening is in use too: `--tab <name>
+  open`, `open <url>` and `tab-new`. If a `close --tab` leaves a session open
+  only for such commands and all of them fail, the session closes. Commands that
+  open the same new name at once share one tab, as they would an open one.
 
 `tab-close <index>` refuses another caller's named tab, because indexes shift
 when anyone opens or closes a tab. Close a named tab by name. When `tab-close`
@@ -156,6 +163,12 @@ removes every page, the session stays open with no page until `tab-new`,
 addressed to a tab that was never opened is an error rather than a silent
 fallback to the default tab -- a typo in a tab name should not quietly drive
 someone else's page.
+
+If the browser ends (a person closes its window, or Chrome crashes), the next
+`open`, in any form, starts the session again with that command's options and
+says so; the old tabs are gone. A session whose browser still runs stays open
+even with no page. An attached session is replaced the same way, but to reach the
+same browser again, run `attach`.
 
 Named tabs are pinned to their own page, so `tab-select` and popups cannot move
 them; `tab-select` addressed to a named tab is refused rather than silently
