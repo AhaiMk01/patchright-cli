@@ -697,7 +697,9 @@ async def test_protected_policy_open_survives_closed_default_tab(state):
     context.new_page.assert_not_awaited()
 
     reply = await daemon.handle_command(state, {"command": "open", "options": {"session": "work"}})
-    assert reply["success"] is False
+    assert reply["success"], reply
+    assert session.pages == [live]
+    context.new_page.assert_not_awaited()
 
 
 @pytest.mark.asyncio
@@ -1052,6 +1054,7 @@ async def test_note_stays_with_a_failed_background_open_and_never_leaks(state, m
         options["tab"] = "bad"
         args = ["http://127.0.0.1/"]
     elif failure == "gone":
+        args = ["https://site.example/"]
         live = MagicMock(url="about:blank#live")
         live.is_closed.return_value = False
         first = session.pages[0]

@@ -25,11 +25,12 @@ import sys
 import time
 import traceback
 import weakref
+from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
 from pathlib import Path
 from urllib.parse import unquote, urlparse
 
-from patchright_cli import daemon_pid, protocol, snapshot_text, values
+from patchright_cli import __version__, daemon_pid, protocol, snapshot_text, values
 from patchright_cli.background import browser_context_id, launch_background, new_background_page
 from patchright_cli.debugger import SessionDebugger
 from patchright_cli.link_click import LinkClick, LinkClicks, target_id
@@ -74,6 +75,8 @@ DEFAULT_TAB = "default"
 MAX_LOG_ENTRIES = 1000
 
 DOWNLOAD_WAIT_SECONDS = 5.0
+# How long after a document is complete its `load` event may still be on its way.
+LOAD_EVENT_SECONDS = 0.5
 # `attach --context=`: "new" creates an Isolated Context inside the Host's
 # Chrome; "host" uses the Host Context (see GLOSSARY.md).
 CDP_CONTEXT_MODES = ("new", "host")
@@ -1377,14 +1380,41 @@ async def _check_navigation(guard: NetworkGuard | None, url: str, web_only: bool
 async def _guarded_goto(guard: NetworkGuard | None, page, url: str, web_only: bool = False) -> None:
     """Navigate `page` to `url` once `guard` (if any) and the request's `web_only` allow it."""
     await _check_navigation(guard, url, web_only)
+    await _load(page, lambda: page.goto(url))
+
+
+async def _load(page, navigate: Callable[[], Awaitable]) -> None:
+    """Run `navigate`, a navigation of `page`, until the page has loaded or turned out to be a file."""
     downloading = asyncio.Event()
+    arrived = asyncio.Event()
+
+    def on_navigated(frame) -> None:
+        if frame.parent_frame is None:
+            arrived.set()
 
     def on_download(_download) -> None:
         downloading.set()
 
+    async def cut_short() -> None:
+        # Chrome stops loading a page that goes to a file meanwhile: the document is complete, but its `load` event
+        # never comes. Otherwise the event comes at once, so seeing "complete" twice means it is not coming.
+        await arrived.wait()
+        seen = 0
+        while seen < 2:
+            await asyncio.sleep(LOAD_EVENT_SECONDS)
+            try:
+                seen = seen + 1 if await page.evaluate("document.readyState") == "complete" else 0
+            except Exception:
+                seen = 0
+
+    page.on("framenavigated", on_navigated)
     page.on("download", on_download)
+    navigation = asyncio.ensure_future(navigate())
+    loaded = asyncio.create_task(cut_short())
     try:
-        await page.goto(url)
+        await asyncio.wait({navigation, loaded}, return_when=asyncio.FIRST_COMPLETED)
+        if navigation.done():
+            await navigation
     except Exception as exc:
         # The URL was a file: the page stays where it was and the reply names the file.
         if "Download is starting" not in str(exc):
@@ -1395,6 +1425,9 @@ async def _guarded_goto(guard: NetworkGuard | None, page, url: str, web_only: bo
         except TimeoutError:
             raise exc from None
     finally:
+        navigation.cancel()
+        loaded.cancel()
+        page.remove_listener("framenavigated", on_navigated)
         page.remove_listener("download", on_download)
 
 
@@ -2009,12 +2042,12 @@ async def _with_downloads(session: Session, cwd: str | None, reply: dict) -> dic
     return {**reply, "output": "\n".join([reply["output"], *lines])}
 
 
-async def _page_info(session: Session, cwd: str | None = None) -> dict:
-    """Return standard page info + snapshot after a state-changing command."""
-    return await _with_downloads(session, cwd, await _page_state(session, cwd))
+async def _page_info(session: Session, cwd: str | None = None, *, snapshot: bool = True) -> dict:
+    """Return standard page info after a state-changing command, and save a snapshot unless told not to."""
+    return await _with_downloads(session, cwd, await _page_state(session, cwd, snapshot))
 
 
-async def _page_state(session: Session, cwd: str | None) -> dict:
+async def _page_state(session: Session, cwd: str | None, snapshot: bool) -> dict:
     page = session.page
     if page is None:
         if session.pages:
@@ -2027,13 +2060,18 @@ async def _page_state(session: Session, cwd: str | None) -> dict:
     except Exception:
         title = ""
 
+    # The command's own action closed the page (a popup's "Done" button). It ran, so this is no failure.
+    closed = {"success": True, "output": f"### Page\n- Page URL: {url}\n- The page closed after the command."}
+    if not snapshot:
+        if page.is_closed():
+            return closed
+        return {"success": True, "output": f"### Page\n- Page URL: {url}\n- Page Title: {title}"}
     try:
         snap = await _ai_snapshot(session, page)
     except Exception as exc:
         if not is_target_closed(exc):
             raise
-        # The command's own action closed the page (a popup's "Done" button). It ran, so this is no failure.
-        return {"success": True, "output": f"### Page\n- Page URL: {url}\n- The page closed after the command."}
+        return closed
     snap_path = save_snapshot(_printed(snap), cwd)
 
     output_lines = [
@@ -2200,7 +2238,7 @@ async def cmd_go_forward(
 
 @register("reload")
 async def cmd_reload(session: Session, page, args: list, options: dict, cwd: str | None, state: DaemonState) -> dict:
-    await page.reload()
+    await _load(page, page.reload)
     return await _page_info(session, cwd)
 
 
@@ -2308,6 +2346,8 @@ SESSION_NOT_OPEN = "session_not_open"
 TAB_NOT_OPEN = "tab_not_open"
 TARGET_CLOSED = "target_closed"
 NO_PAGE = "no_page"
+AUTH_REJECTED = "auth_rejected"
+UNKNOWN_COMMAND = "unknown_command"
 
 
 def _error_reply(cmd: str, args: list, options: dict, exc: Exception, *extra: str) -> dict:
@@ -5011,14 +5051,14 @@ async def _adopt(session: Session, name: str, idx: int, cwd: str | None) -> dict
     return await _page_info(session, cwd)
 
 
+_GET_A_PAGE = "help: run `tab-new [url]`, or `tab-list`, then `tab-select <index>`"
+
+
 def _gone_reply() -> dict:
     """The default tab's page closed or crashed, and no page took its place."""
     return {
         "success": False,
-        "output": (
-            "The default tab has no page: it closed or crashed.\n"
-            "help: run `tab-new [url]`, or `tab-list`, then `tab-select <index>`"
-        ),
+        "output": f"The default tab has no page: it closed or crashed.\n{_GET_A_PAGE}",
         "code": TARGET_CLOSED,
     }
 
@@ -5292,10 +5332,15 @@ async def _run_command(state: DaemonState, msg: dict) -> dict:
                 session._ensure_default_tab()
             session.activate_tab(tab_name)
             if session.page is None and session.pages:
-                return _gone_reply()
+                if url:
+                    return _gone_reply()
+                # Without a URL, `open` asks for a running session, and this is one.
+                running = f"Session '{session_name}' is open. Its default tab has no page.\n{_GET_A_PAGE}"
+                return _with_notices(session, {"success": True, "output": running})
             if session.page:
                 session.push_history(session.page.url)
-            return _with_notices(session, await _page_info(session, cwd))
+            snapshot = not options.get("no-snapshot")
+            return _with_notices(session, await _page_info(session, cwd, snapshot=snapshot))
 
         if cmd == "attach":
             cdp = options.get("cdp")
@@ -5397,6 +5442,10 @@ async def _run_command(state: DaemonState, msg: dict) -> dict:
         if cmd in ("close", "detach") and session_name not in state.sessions:
             return {"success": True, "output": f"Session '{session_name}' is not open (no-op)"}
 
+        # Before the session is looked up: a client has to learn this without opening one.
+        if cmd not in COMMAND_HANDLERS and cmd not in ("close", "detach", "adopt"):
+            return {"success": False, "output": f"Unknown command: {cmd}", "code": UNKNOWN_COMMAND}
+
         # All other commands require an existing session
         session = state.sessions.get(session_name)
         if session is None:
@@ -5472,9 +5521,7 @@ async def _run_command(state: DaemonState, msg: dict) -> dict:
         if cmd == "adopt":
             return await _adopt(session, tab_name, int(args[0]), cwd)
 
-        handler = COMMAND_HANDLERS.get(cmd)
-        if handler is None:
-            return {"success": False, "output": f"Unknown command: {cmd}"}
+        handler = COMMAND_HANDLERS[cmd]
 
         # Route to the caller's tab last, so it cannot shadow an unknown command
         # or the page-less commands above, and re-read the page afterwards --
@@ -5748,6 +5795,11 @@ async def _handle_client(
     state: DaemonState,
 ):
     """Handle a single client connection: read one command, respond, close."""
+
+    async def reply(response: dict) -> None:
+        # The version this process started with: an upgrade replaces the package, not a running daemon.
+        await _write_message(writer, {**response, "daemon_version": __version__})
+
     addr = writer.get_extra_info("peername")
     logger.debug("Client connected: %s", addr)
     try:
@@ -5758,7 +5810,7 @@ async def _handle_client(
             return
         except RequestTooLarge as e:
             logger.warning("Rejected oversized request from %s: %s", addr, e)
-            await _write_message(writer, {"success": False, "output": str(e)})
+            await reply({"success": False, "output": str(e)})
             return
         if msg is None:
             return
@@ -5766,18 +5818,19 @@ async def _handle_client(
         denied = check_auth(msg, state.auth_token, port)
         if denied:
             logger.warning("Rejected unauthenticated command from %s", addr)
-            await _write_message(writer, {"success": False, "output": denied})
+            refused = {"success": False, "output": denied}
+            await reply({**refused, "code": AUTH_REJECTED} if isinstance(msg, dict) else refused)
             return
         state.last_activity = time.monotonic()
         with state.command_running():
             response = await handle_command(state, msg)
-        await _write_message(writer, response)
+        await reply(response)
     except asyncio.IncompleteReadError:
         logger.debug("Client disconnected prematurely")
     except Exception as e:
         logger.error("Error handling client: %s", e)
         try:
-            await _write_message(writer, {"success": False, "output": f"Daemon error: {e}"})
+            await reply({"success": False, "output": f"Daemon error: {e}"})
         except Exception:
             pass
     finally:

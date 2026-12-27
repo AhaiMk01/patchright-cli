@@ -115,4 +115,4 @@ async def test_read_timeout_does_not_bound_the_command(monkeypatch):
 
     await asyncio.wait_for(daemon._handle_client(reader, writer, _state()), 2)
 
-    assert writer.reply() == {"success": True, "output": "done"}
+    assert writer.reply()["output"] == "done"

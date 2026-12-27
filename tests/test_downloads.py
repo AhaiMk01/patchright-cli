@@ -1,4 +1,5 @@
 import asyncio
+import itertools
 from pathlib import Path
 from unittest.mock import AsyncMock, MagicMock
 
@@ -198,3 +199,58 @@ async def test_goto_a_download_the_host_keeps_fails_instead_of_looking_done(tmp_
     reply = await _run(state, tmp_path, "goto", ["https://site.example/f.csv"])
     assert reply["success"] is False
     assert "download is starting" in reply["output"].lower()
+
+
+def _arrive(page) -> None:
+    for handler in page.handlers["framenavigated"]:
+        handler(MagicMock(parent_frame=None))
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("command", ["goto", "reload"])
+async def test_a_page_that_goes_to_a_file_as_it_loads_has_loaded(tmp_path, monkeypatch, command):
+    """Chrome never reports `load` for it, and the command waited for that until it timed out."""
+    monkeypatch.setattr(daemon, "LOAD_EVENT_SECONDS", 0.01)
+    page = _Page()
+    page.evaluate = AsyncMock(return_value="complete")
+    state, _ = await _open(page)
+
+    async def navigate(*_args):
+        _arrive(page)
+        page.download("file.zip", b"zip")
+        await asyncio.Event().wait()
+
+    page.goto = page.reload = AsyncMock(side_effect=navigate)
+    args = ["https://site.example/"] if command == "goto" else []
+    reply = await asyncio.wait_for(_run(state, tmp_path, command, args), 2)
+
+    assert reply["success"] is True
+    assert _saved(tmp_path) == {"file.zip": b"zip"}
+    assert page.handlers["framenavigated"] == []
+
+
+@pytest.mark.asyncio
+async def test_a_page_that_is_still_loading_is_waited_for(tmp_path, monkeypatch):
+    """Also before the new page arrives, when the old one is complete, and when a script replaces the page."""
+    monkeypatch.setattr(daemon, "LOAD_EVENT_SECONDS", 0.01)
+    page = _Page()
+    page.evaluate = AsyncMock(return_value="complete")
+    state, _ = await _open(page)
+    finish = asyncio.Event()
+
+    async def goto(_url):
+        await finish.wait()
+
+    page.goto = AsyncMock(side_effect=goto)
+    running = asyncio.create_task(_run(state, tmp_path, "goto", ["https://site.example/slow"]))
+    await asyncio.sleep(0.1)
+    page.evaluate.assert_not_awaited()
+
+    page.evaluate.side_effect = itertools.cycle(["interactive", "complete", RuntimeError("context was destroyed")])
+    _arrive(page)
+    await asyncio.sleep(0.1)
+    assert page.evaluate.await_count > 2
+    assert not running.done()
+
+    finish.set()
+    assert (await asyncio.wait_for(running, 2))["success"] is True

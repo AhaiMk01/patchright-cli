@@ -210,7 +210,7 @@ async def test_open_on_a_default_tab_whose_page_is_gone_says_so():
     state, session, (a, b) = await _state("https://a.test", "https://b.test")
     session.current_tab = 1
     b.fire("close")
-    reply = await _run(state, "open")
+    reply = await _run(state, "open", ["https://c.test"])
     assert reply["success"] is False and reply["code"] == "target_closed"
 
 

@@ -127,6 +127,7 @@ These go *after* the command instead:
 open [url]                    # Launch browser (optionally navigate)
 open --profile=work           # Run on a named profile (cookies with an expiry and storage persist; one session at a time)
 open --headless               # Headless mode
+open --no-snapshot            # Do not write a snapshot file; `snapshot` takes one later
 open --background             # Headed, but the window and its new tabs do not take desktop focus
                               # (also opens tabs in the background on an attached session); ignored with a note on launched headless sessions
 attach --cdp=<url>            # Attach to existing Chrome via CDP (fresh, isolated context)
@@ -465,7 +466,7 @@ arguments shows whether the daemon is up and which sessions are open.
 <!-- BEGIN GENERATED: commands (scripts/gen_skill.py from COMMAND_SPECS; do not edit by hand) -->
 ```bash
 # Core
-open [url] [--block-networks] [--headed] [--background] [--webmcp]  # Open browser (starts daemon if needed)
+open [url] [--block-networks] [--headed] [--background] [--no-snapshot] [--webmcp]  # Open browser (starts daemon if needed)
 attach --cdp=<url> [--cdp-headers] [--cdp-timeout] [--block-networks]  # Attach to running Chrome via CDP
 goto <url>                              # Navigate to URL
 click <ref> [button] [--modifiers] [--scroll]  # Click element
