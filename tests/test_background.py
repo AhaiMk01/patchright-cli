@@ -965,27 +965,20 @@ def _stale_attached(state):
 
 
 @pytest.mark.asyncio
-async def test_background_replaces_stale_attached_session(state):
+@pytest.mark.parametrize("command", ["open", "background-open"])
+@pytest.mark.parametrize("args", [[], ["https://a.test"]])
+@pytest.mark.parametrize("tab", [{}, {"tab": "mail"}])
+async def test_no_open_replaces_an_attached_session_whose_browser_ended(state, command, args, tab):
     stale = _stale_attached(state)
 
-    session = await state.get_or_create_session("work", background=True)
+    reply = await daemon.handle_command(
+        state, {"command": command, "args": args, "options": {"session": "work", **tab}}
+    )
 
-    assert session is not stale
-    assert session.background is True
-    assert session.is_attached is False
-    stale.detach.assert_awaited_once()
-    state._launch.assert_awaited_once()
-
-
-@pytest.mark.asyncio
-async def test_background_open_reports_replacing_a_stale_session(state):
-    _stale_attached(state)
-
-    reply = await daemon.handle_command(state, {"command": "background-open", "options": {"session": "work"}})
-
-    assert reply["success"], reply
-    assert "Replaced stale session 'work'" in reply["output"]
-    assert "uses background page creation" not in reply["output"]
+    assert (reply["success"], reply["code"]) == (False, "target_closed"), reply
+    assert "The browser of session 'work' has ended.\nhelp: run `attach --cdp=http://127.0.0.1:9222`" in reply["output"]
+    assert state.sessions == {"work": stale}
+    state._launch.assert_not_awaited()
 
 
 NOTE_LINE = f"Note: {daemon.BACKGROUND_IGNORED_NOTE}"

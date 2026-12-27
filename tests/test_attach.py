@@ -275,10 +275,26 @@ async def test_a_stale_session_on_the_same_host_does_not_block_a_new_name():
     old_browser.is_connected.return_value = False
     state.playwright.chromium.connect_over_cdp = AsyncMock(return_value=_fake_browser([_fake_context([_fake_page()])]))
 
-    session = await _host_session(state, "new")
+    await _host_session(state, "new")
 
-    assert list(state.sessions) == ["new"]
-    assert any("Replaced stale session 'old'" in n for n in session.attach_notices)
+    # It stays, so that an `open` of it still fails instead of launching a browser.
+    assert list(state.sessions) == ["old", "new"]
+    reply = await _run(state, "open", session="old")
+    assert reply["success"] is False and reply["code"] == "target_closed"
+
+
+@pytest.mark.asyncio
+async def test_an_attach_that_fails_keeps_the_stale_session(no_page_info):
+    state, old_browser = _state_with_browser([_fake_context([_fake_page()])])
+    stale = await _host_session(state)
+    old_browser.is_connected.return_value = False
+    state.playwright.chromium.connect_over_cdp = AsyncMock(side_effect=RuntimeError("connect ECONNREFUSED"))
+
+    response = await _run(state, "attach", session="s", cdp="http://cdp", context="host")
+
+    assert response["success"] is False and "ECONNREFUSED" in response["output"]
+    assert state.sessions == {"s": stale}
+    old_browser.close.assert_not_awaited()
 
 
 # -- reattaching an open Session -------------------------------------------------

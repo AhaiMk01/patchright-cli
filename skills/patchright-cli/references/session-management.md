@@ -90,8 +90,9 @@ With `--context=host`:
   succeeds and says so; `open --no-downloads` cannot refuse it there.
 - `open <url>` never replaces one of the Host's tabs. When the default tab is on
   one, it loads the URL in a new tab.
-- If the Host restarts Chrome, re-run the same `attach`: the stale session is
-  replaced automatically and the output says so.
+- If the Host closes or restarts Chrome, commands on the session fail, `open`
+  included. Re-run the same `attach` to replace the session; the output says so.
+  For a browser of patchright-cli's own under that name, run `detach` first.
 
 ## Session commands
 
@@ -167,8 +168,8 @@ someone else's page.
 If the browser ends (a person closes its window, or Chrome crashes), the next
 `open`, in any form, starts the session again with that command's options and
 says so; the old tabs are gone. A session whose browser still runs stays open
-even with no page. An attached session is replaced the same way, but to reach the
-same browser again, run `attach`.
+even with no page. An attached session is not replaced: `open` fails until you
+run the `attach` that its help names. `--json tab-list` has `browser_ended`.
 
 Named tabs are pinned to their own page, so `tab-select` and popups cannot move
 them; `tab-select` addressed to a named tab is refused rather than silently

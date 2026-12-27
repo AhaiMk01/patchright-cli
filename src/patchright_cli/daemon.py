@@ -1382,6 +1382,10 @@ def _is_stale(session: Session) -> bool:
         return True
 
 
+class AttachedBrowserEnded(Exception):
+    """An `open` of an Attached Session whose browser is gone. A launched one would lack the Host's logins (#103)."""
+
+
 # `--background` only means "do not take desktop focus", which a browser with no window already honours.
 BACKGROUND_IGNORED_NOTE = "--background ignored: the browser is headless, so it has no window to take focus."
 NO_DOWNLOADS_IGNORED_NOTE = "--no-downloads ignored: with --context=host, that Chrome saves downloads itself."
@@ -1959,8 +1963,14 @@ class DaemonState:
 
         notices: list[str] = []
         existing = self.sessions.get(name)
+        ended = None
         if existing is not None:
-            if _is_stale(existing):
+            if _is_stale(existing) and cdp_endpoint:
+                # Replaced only once attached: after an attach that fails, an `open` must still find it.
+                ended = existing
+            elif _is_stale(existing):
+                if existing.is_attached:
+                    raise AttachedBrowserEnded(f"The browser of session '{name}' has ended.")
                 await self._drop_stale(name, existing, notices)
             else:
                 if cdp_endpoint:
@@ -2040,7 +2050,6 @@ class DaemonState:
                 if not (other.uses_host_context and other.host_key == host_key):
                     continue
                 if _is_stale(other):
-                    await self._drop_stale(other_name, other, notices)
                     continue
                 raise ValueError(
                     f"Session '{other_name}' already uses this Host Context ({other.cdp_endpoint}). "
@@ -2135,6 +2144,8 @@ class DaemonState:
                 self._release_profile(chosen)
             raise
         self.sessions[name] = session
+        if ended is not None:
+            await self._drop_stale(name, ended, notices)
         return session
 
     def opens_headless(self, name: str, headless: bool | None) -> bool:
@@ -2216,7 +2227,8 @@ class DaemonState:
 
     async def _drop_stale(self, name: str, session: Session, notices: list[str]) -> None:
         """Forget a Session whose browser is gone and free its Profile, so it can be replaced."""
-        self.sessions.pop(name, None)
+        if self.sessions.get(name) is session:
+            del self.sessions[name]
         # Before any await: whoever claims the Profile next must not lose it to this release.
         if session.profile is not None:
             self._release_profile(session.profile)
@@ -2877,7 +2889,7 @@ UNKNOWN_COMMAND = "unknown_command"
 def _error_reply(cmd: str, args: list, options: dict, exc: Exception, *extra: str) -> dict:
     message, helps = _error_message(cmd, args, options, exc)
     reply = {"success": False, "output": "\n".join([f"Error: {message}", *extra, *helps])}
-    if is_target_closed(exc):
+    if is_target_closed(exc) or isinstance(exc, AttachedBrowserEnded):
         reply["code"] = TARGET_CLOSED
     return reply
 
@@ -3784,12 +3796,11 @@ async def cmd_tab_list(session: Session, page, args: list, options: dict, cwd: s
             t = ""
         lines.append(f"  [{i}]{marker}{label} {p.url} — {t}")
         data.append({"index": i, "title": t, "url": p.url, "active": active})
+    ended = _is_stale(session)
     if not data:
-        step = (
-            f"`{_restart_step(session)}` starts the browser again" if _is_stale(session) else "`open <url>` opens one"
-        )
+        step = f"`{_restart_step(session)}` starts the browser again" if ended else "`open <url>` opens one"
         lines.append(f"  0 tabs in this session ({step})")
-    return {"success": True, "output": "\n".join(lines), "data": data}
+    return {"success": True, "output": "\n".join(lines), "data": data, "browser_ended": ended}
 
 
 @register("tab-new")

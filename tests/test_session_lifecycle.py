@@ -317,6 +317,7 @@ async def test_tab_list_of_a_session_with_no_page_names_a_command_that_opens_one
     reply = await _run(state, "tab-list")
 
     assert "(`open <url>` opens one)" in reply["output"], reply
+    assert reply["browser_ended"] is False
 
 
 @pytest.mark.asyncio
@@ -329,6 +330,7 @@ async def test_tab_list_of_an_ended_session_names_the_step_that_starts_it_again(
     reply = await _run(state, "tab-list")
 
     assert f"(`{step}` starts the browser again)" in reply["output"], reply
+    assert reply["data"] == [] and reply["browser_ended"] is True
 
 
 # -- tabs that are still opening ----------------------------------------------
