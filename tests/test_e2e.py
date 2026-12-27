@@ -523,6 +523,12 @@ def error_site():
         "/links": f"<title>links</title><a href='{dead}'>same</a> <a href='/moved'>redirected</a> "
         f"<a href='{dead}' target='_blank'>blank</a> <a href='{dead}' target='inner'>framed</a>"
         "<iframe name='inner'></iframe>",
+        "/buttons": f"<title>buttons</title><form action='{dead}'><button>form</button></form>"
+        f"<button onclick=\"location.href = '{dead}'\">script</button>"
+        f"<button onclick=\"window.open('{dead}')\">window</button>"
+        f"<button onclick=\"document.querySelector('iframe').src = '{dead}'\">framed</button>"
+        "<button onclick=\"location.href = '/ok'\">fine</button><iframe></iframe>"
+        "<button onclick=\"window.open('/slow')\">slow window</button>",
     }
     visits = []
 
@@ -532,6 +538,8 @@ def error_site():
 
         def do_GET(self) -> None:
             body = pages.get(self.path, f"<title>{self.path[1:]}</title>")
+            if self.path == "/slow":
+                time.sleep(1.5)
             if self.path == "/once":
                 visits.append(self.path)
                 body = leaves if len(visits) > 1 else body
@@ -626,6 +634,70 @@ class TestErrorPage:
         assert click("blank", tab="named") == new_tab
         assert _cmd(daemon, "title", options={**session, "tab": "named"})["output"] == "links"
         assert click("blank") == new_tab
+
+    def test_a_click_on_a_button_or_form_to_a_dead_address_fails_too(self, daemon, error_site, session):
+        site, dead = error_site
+        failed = f"Error: net::ERR_CONNECTION_REFUSED at {dead}"
+
+        def click(name, **options):
+            # With its own limit, because the one of a click stays with the page.
+            arrived = _cmd(daemon, "goto", [f"{site}/buttons"], {**session, "timeout-navigation": 30_000})
+            assert arrived["success"] is True, arrived
+            found = _cmd(daemon, "find", options={**session, "role": "button", "name": name, "exact": True})
+            return _outcome(_cmd(daemon, "click", [found["data"][0]["ref"]], {**session, **options}))
+
+        assert _cmd(daemon, "open", [f"{site}/one"], session)["success"] is True
+        succeeded, output = click("form")
+        assert not succeeded and output in (failed, f"{failed}?"), output
+        assert click("script") == (False, failed)
+        # That limit is for a window, and cuts no wait for the error page short.
+        for _ in range(5):
+            assert click("form", **{"timeout-navigation": 1})[0] is False
+        assert click("framed")[0] is True
+        succeeded, output = click("fine")
+        assert succeeded and "- Page Title: ok" in output, output
+        assert click("window") == (False, f"{failed}\nhelp: the click opened a new tab; run `tab-list`")
+
+    def test_a_click_is_not_blamed_for_a_failure_that_is_not_its_own(self, daemon, error_site, session):
+        site, dead = error_site
+        named = {**session, "tab": "named"}
+        assert _cmd(daemon, "open", [f"{site}/buttons"], named)["success"] is True
+        refs = {
+            name: _cmd(daemon, "find", options={**named, "role": "button", "name": name, "exact": True})["data"][0][
+                "ref"
+            ]
+            for name in ("slow window", "form")
+        }
+        with ThreadPoolExecutor(1) as other:
+            waiting = other.submit(_cmd, daemon, "click", [refs["slow window"]], named)
+            time.sleep(0.7)
+            assert _cmd(daemon, "click", [refs["form"]], named)["success"] is False
+            assert waiting.result()["success"] is True, waiting.result()
+
+        # A click that leads the error page to a failure of its own is another matter.
+        assert _cmd(daemon, "goto", [f"{site}/js"], session)["success"] is False
+        again = f"""(() => {{
+          const button = document.body.appendChild(document.createElement('button'));
+          button.textContent = 'again';
+          button.onclick = () => {{ location.href = '{dead}?again' }};
+        }})()"""
+        assert _cmd(daemon, "eval", [again], session)["success"] is True
+        found = _cmd(daemon, "find", options={**session, "role": "button", "name": "again", "exact": True})
+        reply = _cmd(daemon, "click", [found["data"][0]["ref"]], session)
+        assert _outcome(reply) == (False, f"Error: net::ERR_CONNECTION_REFUSED at {dead}?again")
+
+        # Chrome tries the error page's address again after a second, here while the click waits for its button.
+        assert _cmd(daemon, "goto", [f"{site}/js"], session)["success"] is False
+        late = """(() => {
+          const button = document.body.appendChild(document.createElement('button'));
+          button.textContent = 'late';
+          button.disabled = true;
+          setTimeout(() => { button.disabled = false }, 1300);
+        })()"""
+        assert _cmd(daemon, "eval", [late], session)["success"] is True
+        found = _cmd(daemon, "find", options={**session, "role": "button", "name": "late", "exact": True})
+        reply = _cmd(daemon, "click", [found["data"][0]["ref"]], session)
+        assert reply["success"] is True, reply
 
     def test_a_file_saved_on_the_error_page_leaves_the_history_alone(self, daemon, error_site, session):
         site, _ = error_site
@@ -1475,6 +1547,7 @@ FILE_PAGES = {
         <button onclick="window.open('/timer')">window</button>""",
     # Answers after the click on it has given up.
     "/slow": "<title>slow</title><p>x</p><script>setTimeout(() => location.href = '/f.zip', 300)</script>",
+    "/link": "<title>link</title><a href='/f.zip'>file</a>",
 }
 
 
@@ -1633,6 +1706,16 @@ class TestNoDownloads:
             while len(list((tmp_path / "host-downloads").glob("*.zip"))) < 2 and time.monotonic() < deadline:
                 time.sleep(0.1)
             assert len(list((tmp_path / "host-downloads").glob("*.zip"))) == 2
+
+            assert run("goto", f"{files_site}/link")["success"] is True
+            ref = run("find", role="link", name="file")["data"][0]["ref"]
+            reply = run("click", ref, modifiers="ControlOrMeta")
+            assert reply["success"] is True, reply
+            assert "- It closed without a page" in reply["output"]
+            assert "Look in the browser's download folder" in reply["output"]
+            while len(list((tmp_path / "host-downloads").glob("*.zip"))) < 3 and time.monotonic() < deadline + 5:
+                time.sleep(0.1)
+            assert len(list((tmp_path / "host-downloads").glob("*.zip"))) == 3
         finally:
             run("detach")
 
@@ -1647,6 +1730,8 @@ LINKS_PAGE = """<title>links</title>
 <a href="/blank" target="_blank">blank</a><br>
 <a href="/plain">plain</a><br>
 <a href="/file" target="_blank">file</a><br>
+<a href="/slow-file">slow file</a><br>
+<a href="/closes">closes</a><br>
 <a href="/quick" target="_blank">quick</a><br>
 <a href="/blank" target="report">report</a><br>
 <a href="/plain" onclick="event.preventDefault(); window.open('/blank')">opener</a><br>
@@ -1696,7 +1781,7 @@ def links_site(_links_requests):
     class Handler(SimpleHTTPRequestHandler):
         def do_GET(self):
             _links_requests.append(self.path)
-            if self.path in ("/slow", "/blank", "/image"):
+            if self.path in ("/slow", "/blank", "/image", "/slow-file"):
                 time.sleep(1)
             if self.path == "/hang":
                 time.sleep(8)
@@ -1705,12 +1790,14 @@ def links_site(_links_requests):
                 "/frame": '<a href="/slow">framed</a>',
                 "/slow": "<title>slow</title><img src='/image'>",
                 "/file": "a,b",
+                "/slow-file": "a,b",
+                "/closes": "<title>closes</title><script>window.close()</script>",
                 "/popup": """<title>popup</title><script>
                     const xhr = new XMLHttpRequest(); xhr.open('GET', '/popup-data', false); xhr.send()</script>""",
             }.get(self.path, f"<title>{self.path[1:]}</title><p>{self.headers.get('Referer')}</p>")
             self.send_response(204 if self.path == "/204" else 200)
             self.send_header("Content-Type", "text/html")
-            if self.path == "/file":
+            if self.path in ("/file", "/slow-file"):
                 self.send_header("Content-Disposition", "attachment; filename=links.csv")
             self.send_header("Content-Length", str(len(body)))
             self.end_headers()
@@ -2077,6 +2164,22 @@ class TestLinkClicks:
         path = re.search(r"^- Saved to (.+links.*\.csv)$", self.click("file"), re.M)
         assert time.monotonic() - started < 5
         Path(path[1]).unlink()
+
+    @pytest.mark.parametrize("modifier", ["ControlOrMeta", "Shift"])
+    def test_a_page_that_closes_itself_is_not_taken_for_a_file(self, modifier):
+        assert "closed without a page" not in self.click("closes", modifiers=modifier)
+
+    @pytest.mark.parametrize("name", ["file", "slow file"])
+    @pytest.mark.parametrize(("args", "options"), [((), {"modifiers": "ControlOrMeta"}), (("middle",), {})])
+    def test_a_file_in_a_tab_that_closes_at_once_is_explained(self, name, args, options):
+        output = self.click(name, *args, **options)
+        assert "### New tab\n- It closed without a page" in output and "No file was saved; to save it" in output
+        assert "### Downloads" not in output
+        assert self.tabs() == ["/"]
+        # The history has no entry for that tab.
+        self.click("plain")
+        self.run("go-back")
+        assert self.title() == "links"
 
 
 @pytest.mark.e2e

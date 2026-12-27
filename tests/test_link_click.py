@@ -1,6 +1,7 @@
 """How LinkClick reads Chrome's events. tests/test_e2e.py::TestLinkClicks checks the same against a real Chrome."""
 
 import asyncio
+import time
 from unittest.mock import AsyncMock, MagicMock
 
 import pytest
@@ -192,8 +193,27 @@ async def test_a_tab_that_closes_before_its_page_arrives_ends_the_wait(click):
     click.target("links")
     click.emit("Target.targetDestroyed", targetId="links")
     assert await task is None
+    assert click.link.tab_was_file
     assert click.clicks.tabs == {}
     assert not click.clicks.opened_from
+
+
+async def test_a_tab_whose_page_closes_itself_was_no_file(click):
+    task = await start(click, "newTab")
+    click.target("links")
+    click.emit("Target.targetInfoChanged", targetInfo={"targetId": "links", "type": "page", "url": "http://a.test/x"})
+    click.emit("Target.targetDestroyed", targetId="links")
+    assert await task is None
+    assert not click.link.tab_was_file
+
+
+async def test_a_window_that_had_its_address_from_the_start_was_no_file(click):
+    def opens_and_closes():
+        click.target("window", url="http://a.test/x", openerId="opener")
+        click.emit("Target.targetDestroyed", targetId="window")
+
+    assert await click.run(AsyncMock(side_effect=opens_and_closes)) is None
+    assert not click.link.tab_was_file
 
 
 @pytest.mark.parametrize("disposition", ["currentTab", "newTab"])
@@ -291,6 +311,111 @@ async def test_a_plain_click_that_opens_nothing_waits_for_nothing_and_listens_on
     assert first.cdp.send.await_count == sent
     assert list(first.cdp.handlers) == ["close"]  # no click listens any more
     first.cdp.detach.assert_not_awaited()
+
+
+ERROR_PAGE = "chrome-error://chromewebdata/"
+
+
+class Failing(Plain):
+    """A plain click during which requests fail. `heard` holds what it listens to on the page."""
+
+    def __init__(self, page_url="http://a.test/"):
+        super().__init__()
+        self.heard = {}
+        self.page.on = self.heard.__setitem__
+        self.page.url = page_url
+
+    def fails(self, frame=None, reason="net::ERR_FAILED", navigation=True):
+        request = MagicMock(frame=frame or self.page.main_frame, failure=reason, url="http://dead.test/")
+        request.is_navigation_request.return_value = navigation
+        self.heard["requestfailed"](request)
+
+    def moves(self, url, frame=None):
+        frame = frame or self.page.main_frame
+        frame.url = url
+        self.heard["framenavigated"](frame)
+
+    async def press(self, *windows, timeout=5, **failure):
+        def press():
+            self.fails(**failure)
+            for window in windows:
+                self.window(window)
+
+        task = asyncio.create_task(self.run(AsyncMock(side_effect=press), timeout))
+        await self.settle()
+        return task
+
+
+@pytest.fixture
+def no_hurry(monkeypatch):
+    """A wait for the error page that ends only because something came."""
+    monkeypatch.setattr(link_click, "ERROR_PAGE_SECONDS", 3600)
+
+
+# The limit for a window does not cut the wait short.
+@pytest.mark.parametrize("timeout", [5, 0.001])
+async def test_a_plain_click_fails_once_the_error_page_is_there(no_hurry, timeout):
+    click = Failing()
+    task = await click.press(timeout=timeout)
+    click.fails(MagicMock())
+    click.moves(ERROR_PAGE, MagicMock())
+    await asyncio.sleep(0.02)
+    assert not task.done()
+    click.moves(ERROR_PAGE)
+    with pytest.raises(RuntimeError, match="^net::ERR_FAILED at http://dead.test/$"):
+        await asyncio.wait_for(task, 1)
+
+
+@pytest.mark.parametrize("ends", ["another page", "the page closes"])
+async def test_a_plain_click_whose_error_page_was_overtaken_succeeds(no_hurry, ends):
+    click = Failing()
+    task = await click.press()
+    click.moves("http://a.test/ok") if ends == "another page" else click.heard["close"](click.page)
+    assert await asyncio.wait_for(task, 1) is None
+
+
+@pytest.mark.parametrize(
+    "failure", [{"reason": "net::ERR_ABORTED"}, {"navigation": False}, {"frame": MagicMock()}], ids=str
+)
+async def test_a_plain_click_waits_for_no_error_page_that_will_not_come(no_hurry, failure):
+    assert await asyncio.wait_for(await Failing().press(**failure), 1) is None
+
+
+async def test_a_plain_click_on_the_error_page_that_fails_again_fails(no_hurry):
+    click = Failing(page_url=ERROR_PAGE)
+    task = await click.press()
+    click.moves(ERROR_PAGE)
+    with pytest.raises(RuntimeError, match="ERR_FAILED"):
+        await asyncio.wait_for(task, 1)
+
+
+async def test_a_failure_long_before_the_click_ends_costs_no_wait(monkeypatch):
+    """Chrome tried the error page's address again while the click waited for its button."""
+    monkeypatch.setattr(link_click, "ERROR_PAGE_SECONDS", 0.2)
+    click = Failing(page_url=ERROR_PAGE)
+
+    async def press_late():
+        click.fails()
+        await asyncio.sleep(0.25)
+
+    started = time.monotonic()
+    assert await click.run(press_late) is None
+    assert time.monotonic() - started < 0.4
+
+
+async def test_a_plain_click_that_waits_for_its_window_is_not_blamed_for_what_the_page_does_then():
+    click = Failing()
+    task = await click.press("window", navigation=False)
+    click.fails()
+    click.moves(ERROR_PAGE)
+    page = MagicMock(wait_for_load_state=AsyncMock())
+    click.link.tab_ready(page)
+    assert await asyncio.wait_for(task, 1) is page
+
+
+async def test_a_plain_click_gives_up_on_an_error_page_that_does_not_come(monkeypatch):
+    monkeypatch.setattr(link_click, "ERROR_PAGE_SECONDS", 0.01)
+    assert await asyncio.wait_for(await Failing().press(), 1) is None
 
 
 async def test_a_plain_click_waits_for_its_window_and_claims_no_ownership():

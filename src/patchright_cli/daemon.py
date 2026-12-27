@@ -2908,6 +2908,21 @@ def _new_tab_lines(session: Session, opener, opened) -> list[str]:
     return lines
 
 
+def _file_tab_lines(session: Session, page) -> list[str]:
+    """For a tab that a modifier key or the middle button opened, and that closed without ever having a page.
+
+    Chrome does that when the link is a file, and Patchright reports no download then.
+    """
+    line = "- It closed without a page, as it does when the link is a file."
+    if session.uses_host_context:
+        line += " Look in the browser's download folder"
+    elif page in session._no_download_pages:
+        line += " No file was saved"
+    else:
+        line += " No file was saved; to save it, click with the left button and no `--modifiers`"
+    return ["### New tab", line]
+
+
 @register("click")
 async def cmd_click(session: Session, page, args: list, options: dict, cwd: str | None, state: DaemonState) -> dict:
     scroll = _scroll_option(options)
@@ -2916,27 +2931,27 @@ async def cmd_click(session: Session, page, args: list, options: dict, cwd: str 
     modifiers = [m.strip() for m in (options.get("modifiers") or "").split(",") if m.strip()]
     click = functools.partial(elem.click, button=button, modifiers=modifiers or None, scroll=scroll)
 
-    opened = None
-    unloaded = []
+    link = opened = None
+    unlisted = []
     # As in Playwright, 0 is no limit.
     timeout = float(options.get("timeout-navigation", 30_000)) / 1000 or None
     href = await elem.evaluate(_LINK_HREF_JS)
-    if href is None or button == "right":
-        watch = PlainClick(page, session.link_clicks)
-        try:
-            # A window may never arrive (a 204), and the click itself is done: do not wait long for it.
-            opened = await watch.run(None, click, min(timeout or POPUP_WAIT_SECONDS, POPUP_WAIT_SECONDS))
-        except TimeoutError:
-            unloaded = ["### New tab", "- A new window has not loaded yet; run `tab-list`"]
-    else:
-        if _url_scheme(href) != "javascript":
-            await session.check_navigation(href, _web_only(options))
-        frame = await (await elem.element_handle()).owner_frame()
-        named = session.active_tab.name != DEFAULT_TAB
-        new_tab = bool(modifiers) or button == "middle"
-        link = LinkClick(page, session.link_clicks, named=named, new_tab=new_tab)
-        # The context, because the link may open a tab.
-        with _error_page_watch(page.context) as check_error_page:
+    # The context, because the click may open a tab.
+    with _error_page_watch(page.context) as check_error_page:
+        if href is None or button == "right":
+            watch = PlainClick(page, session.link_clicks)
+            try:
+                # A window may never arrive (a 204), and the click itself is done: do not wait long for it.
+                opened = await watch.run(None, click, min(timeout or POPUP_WAIT_SECONDS, POPUP_WAIT_SECONDS))
+            except TimeoutError:
+                unlisted = ["### New tab", "- A new window has not loaded yet; run `tab-list`"]
+        else:
+            if _url_scheme(href) != "javascript":
+                await session.check_navigation(href, _web_only(options))
+            frame = await (await elem.element_handle()).owner_frame()
+            named = session.active_tab.name != DEFAULT_TAB
+            new_tab = bool(modifiers) or button == "middle"
+            link = LinkClick(page, session.link_clicks, named=named, new_tab=new_tab)
             try:
                 # Playwright's own wait ignores the navigation timeout and never ends when the server sends no page.
                 opened = await link.run(frame, functools.partial(click, no_wait_after=True), timeout)
@@ -2946,14 +2961,18 @@ async def cmd_click(session: Session, page, args: list, options: dict, cwd: str 
                     "help: run `snapshot` to see where the page is, or raise --timeout-navigation=<ms>"
                 ) from None
             check_error_page(page)
-            if opened is not None:
-                try:
-                    check_error_page(opened)
-                except RuntimeError as exc:
-                    raise RuntimeError(f"{exc}\nhelp: the click opened a new tab; run `tab-list`") from None
-        session.push_history((opened if link.followed else page).url)
+            if new_tab and (link.tab_was_file if opened is None else opened.is_closed() and not opened.url):
+                opened = None
+                unlisted = _file_tab_lines(session, page)
+        if opened is not None:
+            try:
+                check_error_page(opened)
+            except RuntimeError as exc:
+                raise RuntimeError(f"{exc}\nhelp: the click opened a new tab; run `tab-list`") from None
+    if link is not None:
+        session.push_history((opened if opened is not None and link.followed else page).url)
     reply = await _page_info(session, cwd)
-    new_tab = unloaded if opened is None else _new_tab_lines(session, page, opened)
+    new_tab = unlisted if opened is None else _new_tab_lines(session, page, opened)
     if new_tab:
         reply["output"] = "\n".join([reply["output"], *new_tab])
     return reply
