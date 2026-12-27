@@ -1834,11 +1834,12 @@ async def test_an_input_is_not_blamed_for_a_load_of_its_page(mock_state, command
     session.tabs["default"].history = ["https://a.test/0", "https://a.test/", "https://a.test/2"]
     session.tabs["default"].history_index = 1
     mock_state.sessions = {"default": session}
-    pressing = asyncio.Event()
+    started, loaded = asyncio.Event(), asyncio.Event()
     press = Interaction(page, session.interactions, named=False)
 
     async def press_until_loaded():
-        await press.run(page.main_frame, pressing.wait, 5)
+        started.set()
+        await loaded.wait()
 
     async def load(*_, **__):
         request = MagicMock(frame=page.main_frame, redirected_from=None)
@@ -1846,14 +1847,14 @@ async def test_an_input_is_not_blamed_for_a_load_of_its_page(mock_state, command
 
     page.goto = page.reload = load
     with patch("patchright_cli.interaction.TURN_SECONDS", 0.01):
-        pressed = asyncio.create_task(press_until_loaded())
-        await asyncio.sleep(0.01)
+        pressed = asyncio.create_task(press.run(page.main_frame, press_until_loaded, 5))
+        await started.wait()
         assert not press.overtaken
         args = ["https://a.test/3"] if command == "goto" else []
         reply = await handle_command(mock_state, {"command": command, "args": args})
     assert reply["success"] is True, reply
     assert press.overtaken
-    pressing.set()
+    loaded.set()
     await pressed
 
 
