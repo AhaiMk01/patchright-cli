@@ -193,6 +193,7 @@ async def test_a_tab_that_closes_before_its_page_arrives_ends_the_wait(click):
     click.emit("Target.targetDestroyed", targetId="links")
     assert await task is None
     assert click.clicks.tabs == {}
+    assert not click.clicks.opened_from
 
 
 @pytest.mark.parametrize("disposition", ["currentTab", "newTab"])

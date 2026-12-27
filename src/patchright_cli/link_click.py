@@ -76,10 +76,13 @@ class LinkClicks:
         return None, None
 
     async def forget_closed(self, cdp) -> None:
-        """Drop the late tabs that closed before their page arrived. Nothing reports those."""
-        if late := set(self.late):
+        """Drop what is kept for tabs that closed before their page arrived, after their click stopped listening."""
+        if kept := self.late | set(self.opened_from):
             targets = (await cdp.send("Target.getTargets"))["targetInfos"]
-            self.late -= late - {target["targetId"] for target in targets}
+            gone = kept - {target["targetId"] for target in targets}
+            self.late -= gone
+            for target_id in gone:
+                self.opened_from.pop(target_id, None)
 
 
 class LinkClick:
@@ -290,6 +293,7 @@ class LinkClick:
     def _on_target_destroyed(self, event: dict) -> None:
         if event["targetId"] in self._tabs_opening:
             self._clicks.tabs.pop(event["targetId"], None)
+            self._clicks.opened_from.pop(event["targetId"], None)
             self._tabs_opening.discard(event["targetId"])
             self._changed.set()
 

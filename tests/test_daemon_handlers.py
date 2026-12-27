@@ -1689,6 +1689,8 @@ async def test_a_late_link_tab_that_closed_costs_only_the_next_new_page_a_look()
     page, _ = _console_page()
     session = Session("default", page.context, [page])
     session.link_clicks.late = {"closed", "still loading"}
+    # A default tab's click that gave up leaves its tab here only.
+    session.link_clicks.opened_from["closed too"] = page
 
     def new_page(target_id):
         popup, cdp = _console_page()
@@ -1702,6 +1704,7 @@ async def test_a_late_link_tab_that_closed_costs_only_the_next_new_page_a_look()
     still_loading = [{"targetId": "still loading"}]
     await session._on_new_page(new_page("other"))
     assert session.link_clicks.late == {"still loading"}
+    assert not session.link_clicks.opened_from
 
     still_loading = []
     late = new_page("still loading")

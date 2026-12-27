@@ -178,9 +178,10 @@ does nothing there and `output` has a `Note:` line saying so: first in a
 successful reply, after the error in a failed one. Downloads that a page starts
 itself are not listed there either.
 
-Known limit: a popup opened from inside an iframe, on a page that closes before
+Known limits: a popup opened from inside an iframe, on a page that closes before
 the popup has arrived, does not inherit `no-downloads`, and its downloads are
-saved.
+saved. A Ctrl+click straight to a file neither saves nor lists it, with or
+without the option.
 
 ### Other fields by command
 
