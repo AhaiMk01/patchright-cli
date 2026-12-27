@@ -614,6 +614,20 @@ async def test_a_page_that_answered_but_still_loads_is_no_error(click):
     assert await click.run(AsyncMock(side_effect=leave), 0.01) is None
 
 
+async def test_the_page_of_an_earlier_navigation_is_no_answer(click):
+    """The page set off twice at once, and the first page came just before Chrome gave it up."""
+
+    def leave():
+        click.goes("currentTab")
+        click.starts(loader="first")
+        click.goes("currentTab")
+        click.starts(loader="second")
+        click.arrives(loader="first")
+
+    with pytest.raises(TimeoutError):
+        await click.run(AsyncMock(side_effect=leave), 0.01)
+
+
 async def test_another_frames_page_is_no_answer(click):
     def leave():
         click.goes("currentTab")
@@ -720,7 +734,10 @@ class Goes:
         return request
 
     def fails(self, request, reason="net::ERR_FAILED"):
+        """Patchright first says that the document will not come, with the address that the frame still has."""
         request.failure = reason
+        if request.is_navigation_request():
+            self._moves(request.frame, {"url": request.frame.page.url, "newDocument": {}, "error": reason})
         self.clicks.trips.on_failed(request)
 
     def answers(self, request, status=200, **headers):
@@ -1031,6 +1048,37 @@ async def test_a_frame_that_does_not_answer_hides_no_window_when_the_time_is_sho
     assert click.link.windows == [window]
 
 
+@pytest.mark.parametrize("ends", ["the error page", "nothing more"])
+async def test_a_window_whose_answer_breaks_off_is_waited_for_until_its_error_page(beside, monkeypatch, ends):
+    window = beside.window_there
+    monkeypatch.setattr(interaction, "ERROR_PAGE_SECONDS", 3600 if ends == "the error page" else 0.05)
+    task, request = await sends(beside, window)
+    beside.goes_to.answers(request)
+    beside.goes_to.fails(request, "net::ERR_CONTENT_DECODING_FAILED")
+    await beside.settle()
+    assert not task.done()
+    if ends == "the error page":
+        beside.goes_to.arrives(window.main_frame, ERROR_PAGE)
+    assert await asyncio.wait_for(task, 1) is None
+    assert beside.link.windows == ([window] if ends == "the error page" else [])
+
+
+async def test_a_plain_click_whose_answer_breaks_off_fails_with_its_error_page(no_hurry):
+    click = Failing()
+
+    def breaks_off():
+        request = click.goes_to.asks(click.page.main_frame)
+        click.goes_to.answers(request)
+        click.goes_to.fails(request, "net::ERR_CONTENT_DECODING_FAILED")
+
+    task = asyncio.create_task(click.run(AsyncMock(side_effect=breaks_off)))
+    await click.settle()
+    assert not task.done()
+    click.moves(ERROR_PAGE)
+    with pytest.raises(RuntimeError, match="ERR_CONTENT_DECODING_FAILED"):
+        await asyncio.wait_for(task, 1)
+
+
 async def test_chromes_own_retry_of_a_windows_error_page_is_not_the_clicks(beside, monkeypatch):
     monkeypatch.setattr(interaction, "ERROR_PAGE_SECONDS", 0.01)
     beside.window_there.url = ERROR_PAGE
@@ -1040,11 +1088,13 @@ async def test_chromes_own_retry_of_a_windows_error_page_is_not_the_clicks(besid
     assert beside.link.windows == []
 
 
-@pytest.mark.parametrize("ends", ["it turned into a file", "it closed"])
+@pytest.mark.parametrize("ends", ["it turned into a file", "it closed", "204"])
 async def test_a_window_that_gets_no_page_holds_up_no_click(beside, ends):
     task, request = await sends(beside, beside.window_there)
     if ends == "it closed":
         beside.clicks.trips.drop(beside.window_there)
+    elif ends == "204":  # Patchright says no more about it
+        beside.goes_to.answers(request, 204)
     else:
         beside.goes_to.answers(request)
         beside.goes_to.fails(request, "net::ERR_ABORTED")
@@ -1263,7 +1313,14 @@ def test_a_redirect_without_an_address_is_the_answer():
     assert clicks.trips.of(window.main_frame) is None
 
 
-@pytest.mark.parametrize("event", [{"url": "http://a.test/#x"}, {"url": "http://a.test/two", "newDocument": {}}])
+@pytest.mark.parametrize(
+    "event",
+    [
+        {"url": "http://a.test/#x"},
+        {"url": "http://a.test/two", "newDocument": {}},
+        {"url": "http://a.test/", "newDocument": {}, "error": "net::ERR_ABORTED"},
+    ],
+)
 def test_patchright_passes_on_whether_another_document_came(event):
     """Not in its public API, so an upgrade can change it, and every wait for a window would then time out."""
     frame, heard = SimpleNamespace(_event_emitter=EventEmitter(), _page=None), []
@@ -1285,8 +1342,10 @@ def test_a_frame_that_is_gone_is_not_kept():
     trip = trips.begin(request)
     trips.drop_frame(frame)
     assert trip.over.is_set()
-    gone = weakref.ref(frame)
-    del frame, request, trip
+    gone, over = weakref.ref(frame), weakref.ref(trip)
+    del trip
+    assert over() is None  # at once, with no cycle left for the garbage collector
+    del frame, request
     gc.collect()
     assert gone() is None
 

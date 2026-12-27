@@ -135,15 +135,18 @@ class FrameLoads:
         if frame_id in self.going:
             self.going[frame_id].started = True
 
-    def on_navigated(self, frame: dict, *, main: bool) -> None:
+    def on_navigated(self, frame: dict, *, main: bool) -> bool:
+        """Returns False for the page of an earlier navigation, when its frame has set off again since."""
         load = self.going.get(frame["id"])
-        if load is not None and load.loader_id in (None, frame["loaderId"]):
+        expected = load is None or load.loader_id in (None, frame["loaderId"])
+        if load is not None and expected:
             load.loader_id = frame["loaderId"]
             load.shows = End.ERROR_PAGE if frame.get("unreachableUrl") else End.PAGE
         if main:
             # The frames of the page before it are gone, and Chrome may not say so of each.
             for other in self.going.keys() - {frame["id"]}:
                 self.finish(other, End.GONE)
+        return expected
 
     def on_stopped_loading(self, frame_id: str) -> None:
         load = self.going.get(frame_id)
@@ -240,6 +243,8 @@ class Trips:
     def on_response(self, response) -> None:
         if (trip := self._with(response.request)) is not None and not is_redirect(response):
             trip.answered = True
+            if response.status == 204:  # Chrome stays on the page, and Playwright does not call the request failed
+                self._finish(trip, End.NO_PAGE)
 
     def on_failed(self, request) -> None:
         if (trip := self._with(request)) is None:
@@ -254,8 +259,9 @@ class Trips:
 
     def _on_navigated(self, trip: Trip, event: dict) -> None:
         # The frame has another address, and `newDocument` says that another document came with it. Until the answer is
-        # there, that is the one before this trip's.
-        if trip.answered and "newDocument" in event:
+        # there, that is the one before this trip's. With `error` it is the document that will not come, and `on_failed`
+        # hears of that next.
+        if trip.answered and "newDocument" in event and "error" not in event:
             self._finish(trip, End.ERROR_PAGE if event["url"].startswith(ERROR_PAGE) else End.PAGE)
 
     def drop(self, page) -> None:
@@ -275,6 +281,7 @@ class Trips:
         if self._going.get(trip.frame) is trip:
             del self._going[trip.frame]
             _addresses(trip.frame).remove_listener("navigated", trip.heard)
+            trip.heard = None  # it refers to the trip
         trip.finish(end)
 
 
@@ -846,11 +853,11 @@ class Interaction:
             return
         frame = event["frame"]
         main = frame["id"] == self._page_target
-        self._answered.add(frame["id"])
-        if main:
-            self._arrived = True
-            self.unreachable = frame.get("unreachableUrl")
-        self._loads.on_navigated(frame, main=main)
+        if self._loads.on_navigated(frame, main=main):
+            self._answered.add(frame["id"])
+            if main:
+                self._arrived = True
+                self.unreachable = frame.get("unreachableUrl")
         self._changed.set()
 
     def _on_stopped(self, event: dict) -> None:

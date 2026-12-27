@@ -2640,6 +2640,22 @@ class TestLinkClicks:
         text = "document.querySelector('[name=other]').contentDocument.title"
         assert json.loads(self.run("eval", text)["output"]) == "plain"
 
+    @pytest.mark.parametrize("path", ["204", "file"])
+    def test_an_open_window_that_gets_no_page_holds_up_no_click(self, path):
+        """The click waited until its time was up for a server that sends no page (204)."""
+        window = (
+            f"<button onclick=\"window.open('/other', 'win')\">opens</button><a href='/{path}' target=win>no page</a>"
+        )
+        self.run("open", self.site, tab="named")
+        self.run("eval", f"document.body.insertAdjacentHTML('beforeend', {json.dumps(window)}), 0", tab="named")
+        self.button("opens", tab="named")
+        started = time.monotonic()
+        output = self.click("no page", tab="named")
+        assert time.monotonic() - started < 5
+        assert f"{self.site}/other" in [tab["url"] for tab in self.run("tab-list")["data"]]
+        for saved in re.findall(r"^- Saved to (.+)$", output, re.M):
+            Path(saved).unlink()
+
     @pytest.mark.parametrize("name", ["report", "opener"])
     def test_the_reply_names_a_tab_opened_by_name_or_by_a_script(self, name):
         output = self.click(name)
