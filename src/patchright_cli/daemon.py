@@ -5453,16 +5453,17 @@ async def _run_command(state: DaemonState, msg: dict) -> dict:
                 # Before Chrome starts for a URL it may not go to.
                 await _check_navigation(_requested_guard(options.get("block-networks"), web_only), url)
             existed = True
+            loaded = None  # the default tab's page that loaded the URL; by now a popup of it may be current
 
             async def first_load(new: Session, page) -> None:
-                nonlocal existed
+                nonlocal existed, loaded
                 existed = False
                 if named_tab:
                     # The URL goes to a page of its own. Nobody asked for the default tab, so it
                     # must not keep the session alive once the named tabs are all closed.
                     new.default_in_use = False
                 elif url:
-                    await _load_url(new, page, url, options)
+                    loaded = await _open_in_default_tab(new, url, options)
 
             session = await state.get_or_create_session(
                 session_name,
@@ -5510,8 +5511,10 @@ async def _run_command(state: DaemonState, msg: dict) -> dict:
                 session.default_in_use = True
                 session._ensure_default_tab()
                 session.activate_tab(tab_name)
-                # A tab-select can move the tab while the URL loads, so keep hold of the page that has it.
-                page = await _open_in_default_tab(session, url, options) if existed and url else session.page
+                # A tab-select or a popup can move the tab while the URL loads, so keep hold of the page that has it.
+                if existed and url:
+                    loaded = await _open_in_default_tab(session, url, options)
+                page = loaded or session.page
             if session.page is None and session.pages and not url:
                 # Without a URL, `open` asks for a running session, and this is one.
                 running = f"Session '{session_name}' is open. Its default tab has no page.\n{_GET_A_PAGE}"

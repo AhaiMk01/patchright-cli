@@ -117,3 +117,49 @@ async def test_a_command_that_works_elsewhere_leaves_the_current_pages_timeouts(
     assert reply["success"] is True, reply
     page.set_default_navigation_timeout.assert_not_called()
     page.set_default_timeout.assert_not_called()
+
+
+# -- the history of a first `open` --------------------------------------------
+
+
+@pytest.fixture
+def launching(monkeypatch):
+    """A daemon with no session yet, and the Chromes it launches, in order."""
+    launched: list[_Context] = []
+    state = DaemonState()
+    state.playwright = MagicMock(devices={})
+
+    async def launch(*_args, **_options):
+        launched.append(_Context())
+        return launched[-1]
+
+    monkeypatch.setattr(state, "_launch", AsyncMock(side_effect=launch))
+    return state, launched
+
+
+@pytest.mark.asyncio
+async def test_the_first_open_records_the_page_that_loaded_the_url_not_its_popup(launching):
+    state, _ = launching
+    popup = _Page("https://popup.example/")
+
+    async def launch(*_args, **_options):
+        context = _Context()
+        page = context.pages[0]
+        popup.opener.return_value = page
+
+        async def goto(url, **_options):
+            page.url = url
+            context.fire("page", popup)
+            await asyncio.sleep(0.01)
+
+        page.goto.side_effect = goto
+        return context
+
+    state._launch.side_effect = launch
+
+    opened = await _run(state, "open", URL)
+    assert "https://popup.example/" in opened["output"]
+    await _run(state, "goto", "https://next.example/")
+    back = await _run(state, "go-back")
+
+    assert f"Page URL: {URL}" in back["output"], back
