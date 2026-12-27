@@ -5009,9 +5009,15 @@ async def cmd_codegen_stop(
 ) -> dict:
     if session._codegen is None:
         return {"success": True, "output": "No codegen recording in progress (no-op)"}
-    lines = ["#!/usr/bin/env bash", "set -e", ""] + session._codegen
-    script = "\n".join(lines) + "\n"
-    session._codegen = None
+    commands, session._codegen = session._codegen, None
+    header = [
+        "#!/usr/bin/env bash",
+        "set -e",
+        # Else Git Bash hands patchright-cli C:/Program Files/Git/path for an argument like /path.
+        "export MSYS_NO_PATHCONV=1 MSYS2_ARG_CONV_EXCL='*'",
+        "",
+    ]
+    script = "\n".join(header + commands) + "\n"
 
     base = Path(cwd) if cwd else Path.cwd()
     snap_dir = base / ".patchright-cli"
@@ -5019,7 +5025,7 @@ async def cmd_codegen_stop(
         Path(filepath).parent.mkdir(parents=True, exist_ok=True)
         # bash reads a CR as part of the word before it, so no CRLF on Windows.
         Path(filepath).write_text(script, encoding="utf-8", newline="\n")
-    return {"success": True, "output": f"Saved {len(lines) - 3} command(s) to {filepath}"}
+    return {"success": True, "output": f"Saved {len(commands)} command(s) to {filepath}"}
 
 
 # -- WebMCP ------------------------------------------------------------------

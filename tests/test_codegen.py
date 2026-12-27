@@ -1,5 +1,6 @@
 """A `codegen` script replays what was typed: bash hands patchright-cli the same words again."""
 
+import os
 import shlex
 import shutil
 import subprocess
@@ -14,8 +15,14 @@ from patchright_cli.daemon import _CODEGEN_RECORDABLE, DaemonState, Session, _re
 
 PAGE_URL = "https://example.com/?a=1&b='$HOME'"
 
-# Stands in for patchright-cli: each call prints its argument count, then the arguments.
-STUB = 'patchright-cli() { printf "%s\\0" "$#" "$@"; }\n'
+# Stands in for patchright-cli: each call prints its argument count, then the arguments. A native program like the real
+# one, because Git Bash rewrites what it hands to those, not what it hands to a shell function.
+RECEIVER = r"""
+import sys
+words = [str(len(sys.argv) - 1), *sys.argv[1:]]
+sys.stdout.buffer.write("".join(word + chr(0) for word in words).encode("utf-8"))
+"""
+STUB = 'patchright-cli() { "$PYTHON" receiver.py "$@"; }\n'
 
 TYPED = [
     ["open", "https://example.com/?a=1&b=2"],
@@ -31,6 +38,10 @@ TYPED = [
     ["mousewheel", "0", "-100"],
     ["click", "e5", "--modifiers=Alt,Shift", "--timeout-action=5000"],
     ["open", "--viewport-size=800x600", "--geolocation=37.77,-122.42", "--user-agent=Mozilla/5.0 (X11)", "--mobile"],
+    # Git Bash takes these for POSIX paths.
+    ["type", "/example/path"],
+    ["route", "**/x", "--body=/example/path"],
+    ["snapshot", "--filename=/example/path"],
 ]
 
 
@@ -60,8 +71,15 @@ def _sent(monkeypatch, argv):
 
 def _replayed(script: Path) -> list[list[str]]:
     """The argument lists bash calls patchright-cli with when it runs `script`."""
+    (script.parent / "receiver.py").write_text(RECEIVER, encoding="utf-8")
+    # Only the script itself may turn path conversion off.
+    env = {key: value for key, value in os.environ.items() if not key.startswith("MSYS")}
     run = subprocess.run(
-        [_bash(), "-c", STUB + '. "./$1"', "bash", script.name], cwd=script.parent, capture_output=True, timeout=60
+        [_bash(), "-c", STUB + '. "./$1"', "bash", script.name],
+        cwd=script.parent,
+        env={**env, "PYTHON": sys.executable},
+        capture_output=True,
+        timeout=60,
     )
     assert run.returncode == 0, run.stderr
     words = run.stdout.decode("utf-8").split("\0")[:-1]
