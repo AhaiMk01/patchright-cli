@@ -139,6 +139,8 @@ What counts as in use:
   not in use. `tab-list` shows it, and the close reply mentions it separately
   ("1 tab(s) still in use ..., plus 1 unused page(s)"); closing the last named
   tab then closes the session.
+- A tab that another command is still opening is in use too. Commands that open
+  the same new name at once share one tab, as they would an open one.
 
 `tab-close <index>` refuses another caller's named tab, because indexes shift
 when anyone opens or closes a tab. Close a named tab by name. When `tab-close`

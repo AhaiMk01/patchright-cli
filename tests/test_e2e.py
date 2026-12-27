@@ -1645,3 +1645,104 @@ class TestBrowserEndedE2E:
             assert "its browser had ended" in again["output"] and "Test Fixture" in again["output"]
         finally:
             await state.shutdown()
+
+
+@pytest.fixture
+def popup_site():
+    """`/opener` opens a popup the first time it loads, and its own load waits for a slow image."""
+    served = []
+
+    class Site(SimpleHTTPRequestHandler):
+        def log_message(self, *_args) -> None:
+            pass
+
+        def do_GET(self) -> None:
+            body = f"<title>{self.path}</title>"
+            if self.path == "/opener" and self.path not in served:
+                body += "<script>window.open('/popup')</script><img src=/slow.png>"
+            if self.path == "/slow.png":
+                time.sleep(2)
+            elif self.path == "/slow":
+                time.sleep(0.5)
+            served.append(self.path)
+            self.send_response(200)
+            self.send_header("Content-Type", "text/html")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body.encode())
+
+    with ThreadingHTTPServer(("127.0.0.1", 0), Site) as server:
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+        yield f"http://127.0.0.1:{server.server_port}"
+        server.shutdown()
+
+
+@pytest.mark.e2e
+class TestSessionLifecycleE2E:
+    """Sessions and tabs that go away or arrive while `open` runs."""
+
+    @pytest.fixture
+    def session(self, daemon):
+        options = {"session": "lifecycle-e2e", "profile": f"lifecycle-e2e-{daemon}"}
+        yield options
+        _cmd(daemon, "close", options=options)
+
+    def test_two_opens_of_one_new_tab_make_one_page(self, daemon, popup_site, session):
+        assert _cmd(daemon, "open", [], session)["success"] is True
+        with ThreadPoolExecutor(2) as pool:
+            sent = [pool.submit(_cmd, daemon, "open", [], {**session, "tab": "same"}) for _ in range(2)]
+            replies = [reply.result() for reply in sent]
+
+        assert [reply["success"] for reply in replies] == [True, True], replies
+        assert len(_cmd(daemon, "tab-list", options=session)["data"]) == 2
+
+    def test_closing_a_tab_while_another_opens_keeps_the_session(self, daemon, popup_site, session):
+        for attempt in range(5):
+            assert _cmd(daemon, "open", [], {**session, "tab": "a"})["success"] is True
+            with ThreadPoolExecutor(2) as pool:
+                opening = pool.submit(_cmd, daemon, "open", [f"{popup_site}/b"], {**session, "tab": "b"})
+                time.sleep(0.005 * attempt)
+                closed = _cmd(daemon, "close", options={**session, "tab": "a"})
+                opened = opening.result()
+
+            assert opened["success"] is True, (closed, opened)
+            assert _cmd(daemon, "title", options={**session, "tab": "b"})["output"] == "/b", closed
+            _cmd(daemon, "close", options=session)
+
+    def test_every_open_gets_a_reply_when_the_session_closes_under_it(self, daemon, popup_site, session):
+        """`new_page` could stay unanswered, and the daemon then could not stop."""
+        for attempt in range(6):
+            assert _cmd(daemon, "open", [], {**session, "tab": "a"})["success"] is True
+            with ThreadPoolExecutor(2) as pool:
+                opening = pool.submit(_cmd, daemon, "open", [], {**session, "tab": "b"})
+                time.sleep(0.01 * (attempt % 3))
+                assert _cmd(daemon, "close", options=session)["success"] is True
+                # _cmd gives up after 30 s, which fails the test.
+                opening.result()
+            _cmd(daemon, "close", options=session)
+
+    def test_the_first_open_records_the_page_it_loaded_not_its_popup(self, daemon, popup_site, tmp_path):
+        profile = tmp_path / "popups"
+        (profile / "Default").mkdir(parents=True)
+        allowed = {"profile": {"default_content_setting_values": {"popups": 1}}}
+        (profile / "Default" / "Preferences").write_text(json.dumps(allowed))
+        session = {"session": "popup-e2e", "profile": str(profile)}
+        try:
+            opened = _cmd(daemon, "open", [f"{popup_site}/opener"], session)
+            assert "- Page Title: /popup" in opened["output"], opened
+            assert _cmd(daemon, "goto", [f"{popup_site}/next"], session)["success"] is True
+
+            back = _cmd(daemon, "go-back", options=session)
+
+            assert "- Page Title: /opener" in back["output"], back
+        finally:
+            _cmd(daemon, "close", options=session)
+
+    def test_tab_new_keeps_its_timeout_off_the_page_before(self, daemon, popup_site, session):
+        assert _cmd(daemon, "open", [], session)["success"] is True
+        assert _cmd(daemon, "tab-new", [], {**session, "timeout-navigation": "50"})["success"] is True
+        assert _cmd(daemon, "tab-select", ["0"], session)["success"] is True
+
+        reply = _cmd(daemon, "goto", [f"{popup_site}/slow"], session)
+
+        assert reply["success"] is True, reply
