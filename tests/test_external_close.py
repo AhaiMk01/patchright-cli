@@ -1,6 +1,8 @@
 """Issues #44 and #79: what happens to the session's tabs when a page closes."""
 
 import asyncio
+import gc
+import weakref
 from unittest.mock import AsyncMock, MagicMock
 
 import pytest
@@ -1174,11 +1176,9 @@ def _closes(page):
     page.fire("close")
 
 
-@pytest.mark.asyncio
-@pytest.mark.parametrize("last", ["the page", "its target"])
-async def test_a_click_on_a_link_to_a_file_leaves_the_default_tab_on_the_page_with_the_link(last):
-    """Issue #111: Chrome closes a file's tab after the session has moved the default tab there."""
-    state, session, (mine,) = await _state("https://mine.test")
+async def _click_a_file(state, session, last="its target", **options):
+    """Click a link to a file, whose tab Chrome closes only after the session has moved the default tab there."""
+    mine = session.page
     mine.context, mine.main_frame = session.context, MagicMock()
     link = use_refs(session, raw=mine.aria_snapshot.return_value)
     chrome = use_link(mine, link, "https://mine.test/file")
@@ -1192,8 +1192,10 @@ async def test_a_click_on_a_link_to_a_file_leaves_the_default_tab_on_the_page_wi
     session.context.new_cdp_session = new_cdp_session
 
     async def click(**_):
+        # Only a tab from a modifier key has no opener.
+        opener = {} if options else {"openerId": "opener"}
         chrome.emit("Page.frameRequestedNavigation", frameId="opener", disposition="newTab")
-        chrome.emit("Target.targetCreated", targetInfo={"targetId": "F1", "type": "page", "url": ""})
+        chrome.emit("Target.targetCreated", targetInfo={"targetId": "F1", "type": "page", "url": "", **opener})
         await _popup_page(session, file)
         assert session.page is file
         closing = [lambda: _closes(file), lambda: chrome.emit("Target.targetDestroyed", targetId="F1")]
@@ -1201,10 +1203,33 @@ async def test_a_click_on_a_link_to_a_file_leaves_the_default_tab_on_the_page_wi
             close()
 
     link.click = click
-    clicked = await _run(state, "click", ["e1"], modifiers="ControlOrMeta")
+    return await _run(state, "click", ["e1"], **options)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("last", ["the page", "its target"])
+async def test_a_click_on_a_link_to_a_file_leaves_the_default_tab_on_the_page_with_the_link(last):
+    """Issue #111."""
+    state, session, _ = await _state("https://mine.test")
+    clicked = await _click_a_file(state, session, last, modifiers="ControlOrMeta")
     assert "### New tab\n- It closed without a page" in clicked["output"]
     assert "Page URL: https://mine.test" in clicked["output"]
     assert (await _run(state, "title"))["output"] == "https://mine.test"
+
+
+@pytest.mark.asyncio
+async def test_go_back_passes_over_a_files_tab():
+    state, session, (mine,) = await _state("https://mine.test")
+
+    async def goto(url, **_):
+        mine.url = url
+
+    mine.goto = goto
+    for url in ("https://first.test", "https://mine.test"):
+        assert (await _run(state, "goto", [url]))["success"] is True
+    assert (await _click_a_file(state, session))["success"] is True
+    assert (await _run(state, "go-back"))["success"] is True
+    assert mine.url == "https://first.test"
 
 
 @pytest.mark.asyncio
@@ -1238,3 +1263,33 @@ async def test_a_files_tab_gives_the_default_tab_no_page_that_is_closed_or_a_nam
         assert (await _run(state, "adopt", ["0"], tab="work"))["success"] is True
     _closes(file)
     assert (await _run(state, "title"))["code"] == "target_closed"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("url", ["", "https://popup.test"])
+async def test_a_chain_of_tabs_keeps_no_closed_page_alive(url):
+    _, session, (mine, _) = await _state("https://mine.test", "https://other.test")
+    chain = [mine]
+    for _ in range(9):
+        chain.append(await _popup(session, chain[-1], url))
+        _closes(chain[-2])
+    assert session.page is chain[-1]
+    closed = [weakref.ref(page) for page in chain[:-1]]
+    del mine, chain
+    gc.collect()
+    assert [ref() for ref in closed] == [None] * 9
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("url", "code"), [("", None), ("https://middle.test", "target_closed")])
+async def test_the_default_tab_goes_back_past_a_closed_tab_only_if_that_had_no_address(url, code):
+    state, session, (_, mine) = await _state("https://other.test", "https://mine.test")
+    session.select_page(mine)
+    middle = await _popup(session, mine, "")
+    last = await _popup(session, middle, "")
+    middle.url = url
+    _closes(middle)
+    _closes(last)
+    title = await _run(state, "title")
+    assert title.get("code") == code
+    assert code or title["output"] == "https://mine.test"
