@@ -219,7 +219,7 @@ class TestE2E:
         ref = _find_ref(_read_snapshot(daemon), "button")
 
         shown = _cmd(daemon, "highlight", args=[ref], options={"style": "outline: 3px dashed blue"})
-        assert shown == {"success": True, "output": f"Highlighted {ref}."}
+        assert (shown["success"], shown["output"]) == (True, f"Highlighted {ref}.")
         # Playwright draws the overlay inside its own glass-pane element.
         glass = _cmd(daemon, "eval", args=["document.querySelectorAll('x-pw-glass').length"])
         assert glass["output"] == "1"
@@ -370,6 +370,90 @@ def passkey_site(tmp_path_factory):
     server.shutdown()
 
 
+@pytest.fixture
+def file_on_load():
+    """`/` goes to a file while it loads, `/late` answers after 2 s, and `/image` waits 2 s for its image."""
+
+    class Site(SimpleHTTPRequestHandler):
+        def log_message(self, *_args) -> None:
+            pass
+
+        def do_GET(self) -> None:
+            file = self.path == "/file.zip"
+            body = {
+                "/": b"<title>page</title><p>hi</p><script>location.href = '/file.zip'</script>",
+                "/late": b"<title>late</title>",
+                "/image": b"<title>image</title><img src=/slow.png>",
+            }.get(self.path, b"zip")
+            if self.path in ("/late", "/slow.png"):
+                time.sleep(2)
+            self.send_response(200)
+            self.send_header("Content-Type", "application/zip" if file else "text/html")
+            if file:
+                self.send_header("Content-Disposition", "attachment; filename=file.zip")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+    with ThreadingHTTPServer(("127.0.0.1", 0), Site) as server:
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+        yield f"http://127.0.0.1:{server.server_port}/"
+        server.shutdown()
+
+
+@pytest.mark.e2e
+class TestFileOnLoad:
+    @pytest.mark.parametrize("action", ["open", "goto", "reload"])
+    def test_the_page_has_loaded_and_the_file_is_saved(self, daemon, file_on_load, action):
+        """Chrome never reports `load` for such a page, and the command waited for that (#85)."""
+        opened = _cmd(daemon, "open", ["about:blank"], {"tab": "file-on-load"})
+        assert opened["success"] is True, opened
+        try:
+            resp = opened
+            for step in ["goto", "reload"] if action == "reload" else [action]:
+                args = [] if step == "reload" else [file_on_load]
+                resp = _cmd(daemon, step, args, {"tab": "file-on-load", "timeout-navigation": "5000"})
+                assert resp["success"] is True, resp
+            assert "- Page Title: page" in resp["output"]
+            saved = re.search(r"- Saved to (.+file.*\.zip)", resp["output"])
+            assert saved, resp["output"]
+            assert Path(saved[1]).read_bytes() == b"zip"
+            Path(saved[1]).unlink()
+        finally:
+            _cmd(daemon, "close", options={"tab": "file-on-load"})
+
+    def test_a_held_goto_does_not_take_the_page_before_for_its_own(self, daemon, file_on_load):
+        session = {"session": "debugger-load-e2e"}
+        opened = _cmd(daemon, "open", [f"{file_on_load}image"], {**session, "profile": f"debugger-load-e2e-{daemon}"})
+        assert opened["success"] is True, opened
+        try:
+            change = "() => { setInterval(() => history.pushState(0, '', '/x' + Math.random()), 50) }"
+            assert _cmd(daemon, "eval", [change], session)["success"] is True
+            _cmd(daemon, "debugger-pause", options=session)
+            held = _cmd(daemon, "goto", [f"{file_on_load}late"], session)
+            assert held.get("paused") is True, held
+            time.sleep(1.5)
+            resumed = _cmd(daemon, "debugger-resume", options=session)
+            assert "- Page Title: late" in resumed["output"], resumed
+        finally:
+            _cmd(daemon, "close", options=session)
+
+    def test_a_step_does_not_stop_inside_a_navigation(self, daemon, file_on_load):
+        session = {"session": "debugger-load-e2e"}
+        opened = _cmd(daemon, "open", [FIXTURE_URL], {**session, "profile": f"debugger-load-e2e-{daemon}"})
+        assert opened["success"] is True, opened
+        try:
+            _cmd(daemon, "debugger-pause", options=session)
+            held = _cmd(daemon, "goto", [f"{file_on_load}image"], session)
+            assert held.get("paused") is True, held
+            stepped = _cmd(daemon, "debugger-step", options=session)
+            assert not stepped.get("paused"), stepped
+            assert "- Page Title: image" in stepped["output"]
+            assert _cmd(daemon, "debugger-status", options=session)["data"]["state"] == "armed"
+        finally:
+            _cmd(daemon, "close", options=session)
+
+
 @pytest.mark.e2e
 class TestNativeStorageAndDrop:
     def test_drop_files_and_data(self, daemon, tmp_path):
@@ -427,7 +511,7 @@ class TestNativeStorageAndDrop:
 
         _cmd(daemon, "localstorage-clear", options=tab)
         resp = _cmd(daemon, "state-load", args=[str(state_file)], options=tab)
-        assert resp == {"success": True, "output": f"State loaded from {state_file}"}
+        assert (resp["success"], resp["output"]) == (True, f"State loaded from {state_file}")
         assert _cmd(daemon, "localstorage-get", args=["tok"], options=tab)["output"] == '"abc"'
         _cmd(daemon, "goto", args=[f"{other}/page.html"], options=tab)
         assert _cmd(daemon, "localstorage-get", args=["other"], options=tab)["output"] == '"o"'

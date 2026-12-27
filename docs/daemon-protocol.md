@@ -15,7 +15,8 @@ For example, on a Unix installation with home directory `/home/alice`:
 
 `version` is the installed package version. `protocol` describes that installed
 version's wire contract, not a handshake with a running daemon. After upgrading,
-restart any older daemon before using the new contract.
+restart any older daemon before using the new contract. Every reply names the
+version of the daemon that sent it in `daemon_version`.
 
 `--port=N` and `--port N`, before or after the command, select the port and its
 token path. The default port is 9321. There is currently no port or token-path
@@ -71,6 +72,9 @@ to `default`. Command-specific arguments and options follow CLI help.
 Every reply carries an explicit boolean `success` and a string `output`, on
 both success and failure. `success: false` indicates authentication, command,
 or daemon errors. `output` contains the result or a human-readable error.
+`daemon_version` is the package version the running daemon started with, on
+success and failure alike. It differs from the `version` of `daemon-info` after
+an upgrade, until the daemon restarts. Daemons before 0.16.2 do not send it.
 Additional fields, such as `snapshot_path`, are command-specific. Clients must
 ignore unknown fields.
 
@@ -84,15 +88,17 @@ rather than on `output`, whose wording can change in any release:
 | `session_not_open` | The requested session is absent. |
 | `tab_not_open` | The requested named tab is absent from the session, including one whose page closed or crashed outside the daemon. `open --tab <name>` opens it again. |
 | `target_closed` | The page, context or browser closed under the command. Also the default tab's page closed or crashed outside the daemon (a person, the page, the Host, or a renderer crash), or `tab-close` closed it and no other tab is the default caller's to take: the default tab does not move to another page on its own, so pick one with `tab-select <index>` or open one with `tab-new`. An `open` or `attach` that fails while starting a new session never carries it. A command whose own action closes its page (a popup's "Done" button) succeeds and says the page closed. |
+| `auth_rejected` | The request had no `token`, or not the daemon's. Read the token file again before retrying. |
+| `unknown_command` | The daemon has no such command, whether or not the session is open. After an upgrade, a daemon that was started before it answers this for a new command. |
 | `no_page` | The session is open but has no pages left, whether they were closed with `tab-close`, closed outside the daemon, or crashed. The session stays open; `tab-new` opens a page. |
 
-A page closed or crashed outside the daemon leaves the session as soon as Chrome reports it: `tab-list` stops listing it. A crashed page cannot be reloaded, since Patchright fails every later call on it, so the session closes it (in a Host Context, only a page the session opened). While the default tab has no page, `tab-close <index>` still works; `tab-close` without an index is refused rather than closing a neighbour. When `tab-close` closes the default tab's page, the default tab moves to the nearest page that is not a named tab, was not opened by one, and is not the Host's.
+A page closed or crashed outside the daemon leaves the session as soon as Chrome reports it: `tab-list` stops listing it. A crashed page cannot be reloaded, since Patchright fails every later call on it, so the session closes it (in a Host Context, only a page the session opened). While the default tab has no page, `open` without a URL succeeds and says so, without opening one, and `tab-close <index>` still works; `tab-close` without an index is refused rather than closing a neighbour. When `tab-close` closes the default tab's page, the default tab moves to the nearest page that is not a named tab, was not opened by one, and is not the Host's.
 
 Other failures carry no `code`; more codes can be added later, so treat an
 unknown one like a missing one. Successful replies, including the no-ops below,
 never carry `code`. Daemons before 0.11.1 send no codes under the same
-`protocol`, so a client that may meet one keeps the output fragments below as
-its fallback.
+`protocol`, and those before 0.16.2 no `auth_rejected` or `unknown_command`, so
+a client that may meet one keeps the output fragments below as its fallback.
 
 Clients can also detect these states in failed replies by matching these output
 fragments. Surrounding context and recovery advice can vary. The fragments in

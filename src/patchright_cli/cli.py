@@ -738,6 +738,7 @@ COMMAND_SPECS: dict[str, dict] = {
             "background": "Open a headed browser and its new tabs without taking desktop focus "
             "(also opens tabs in the background on an attached session); "
             "ignored with a note on a launched headless session (default: off)",
+            "no-snapshot": "Do not take a snapshot or write its file (default: off)",
             "webmcp": "Launch Chrome with WebMCP on, for webmcp-list/webmcp-call; exposes "
             "document.modelContext, which stock Chrome lacks (default: off)",
         },

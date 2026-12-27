@@ -1,4 +1,5 @@
 import asyncio
+import itertools
 from pathlib import Path
 from unittest.mock import AsyncMock, MagicMock
 
@@ -198,3 +199,124 @@ async def test_goto_a_download_the_host_keeps_fails_instead_of_looking_done(tmp_
     reply = await _run(state, tmp_path, "goto", ["https://site.example/f.csv"])
     assert reply["success"] is False
     assert "download is starting" in reply["output"].lower()
+
+
+def _fire(page, event, value) -> None:
+    for handler in list(page.handlers.get(event, [])):
+        handler(value)
+
+
+def _answer(page, status=200) -> None:
+    _fire(page, "response", MagicMock(frame=page.main_frame, status=status))
+
+
+def _change_address(page) -> None:
+    _fire(page, "framenavigated", page.main_frame)
+
+
+@pytest.fixture
+def loading(monkeypatch):
+    """A page whose document is complete at once, and whose `goto` and `reload` run `loading.steps` and never end."""
+    monkeypatch.setattr(daemon, "LOAD_EVENT_SECONDS", 0.01)
+    page = _Page()
+    page.main_frame = MagicMock()
+    page.evaluate = AsyncMock(return_value="complete")
+    page.steps = lambda: None
+    page.finish = asyncio.Event()
+
+    async def navigate(*_args):
+        page.steps()
+        await page.finish.wait()
+
+    page.goto = page.reload = AsyncMock(side_effect=navigate)
+    return page
+
+
+def _arrive(page) -> None:
+    _answer(page)
+    _change_address(page)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("command", ["goto", "reload"])
+async def test_a_page_that_goes_to_a_file_as_it_loads_has_loaded(tmp_path, loading, command):
+    """Chrome never reports `load` for it, and the command waited for that until it timed out."""
+    state, _ = await _open(loading)
+    before = len(asyncio.all_tasks()), {event: len(handlers) for event, handlers in loading.handlers.items()}
+
+    def steps():
+        _arrive(loading)
+        loading.download("file.zip", b"zip")
+
+    loading.steps = steps
+    args = ["https://site.example/"] if command == "goto" else []
+    reply = await asyncio.wait_for(_run(state, tmp_path, command, args), 2)
+    await asyncio.sleep(0)
+
+    assert reply["success"] is True
+    assert _saved(tmp_path) == {"file.zip": b"zip"}
+    after = len(asyncio.all_tasks()), {event: len(handlers) for event, handlers in loading.handlers.items() if handlers}
+    assert after == before
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "steps",
+    [
+        [_change_address],
+        [lambda page: _answer(page, 302), _change_address],
+        [lambda page: _fire(page, "response", MagicMock(status=200)), _change_address],
+    ],
+    ids=["no-answer", "redirect", "answer-for-an-iframe"],
+)
+async def test_the_page_before_the_navigation_does_not_count_as_loaded(tmp_path, loading, steps):
+    """It is complete, and it can change its own address while the new page is on its way."""
+    state, _ = await _open(loading)
+    loading.steps = lambda: [step(loading) for step in steps]
+
+    running = asyncio.create_task(_run(state, tmp_path, "goto", ["https://site.example/slow"]))
+    await asyncio.sleep(0.1)
+    loading.evaluate.assert_not_awaited()
+    assert not running.done()
+
+    loading.finish.set()
+    assert (await asyncio.wait_for(running, 2))["success"] is True
+
+
+@pytest.mark.asyncio
+async def test_a_page_that_is_still_loading_is_waited_for(tmp_path, loading):
+    """Also when a script replaces the page meanwhile."""
+    state, _ = await _open(loading)
+    loading.steps = lambda: _arrive(loading)
+    loading.evaluate.side_effect = itertools.cycle(["interactive", "complete", RuntimeError("context was destroyed")])
+
+    running = asyncio.create_task(_run(state, tmp_path, "goto", ["https://site.example/slow"]))
+    await asyncio.sleep(0.2)
+    assert loading.evaluate.await_count > 2
+    assert not running.done()
+
+    loading.finish.set()
+    assert (await asyncio.wait_for(running, 2))["success"] is True
+
+
+@pytest.mark.asyncio
+async def test_a_debugger_is_not_met_by_the_check(loading):
+    debugging = True
+    loading.steps = lambda: _arrive(loading)
+
+    waiting = asyncio.create_task(daemon._load(loading, loading.reload, lambda: debugging))
+    await asyncio.sleep(0.05)
+    # What arrived while the debugger held the navigation was not this navigation.
+    debugging = False
+    await asyncio.sleep(0.05)
+    assert not waiting.done()
+    loading.evaluate.assert_not_awaited()
+
+    _arrive(loading)
+    debugging = True
+    await asyncio.sleep(0.05)
+    assert not waiting.done()
+    loading.evaluate.assert_not_awaited()
+
+    debugging = False
+    await asyncio.wait_for(waiting, 2)
