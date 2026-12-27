@@ -298,6 +298,31 @@ async def test_an_attach_whose_chrome_closes_meanwhile_does_not_name_the_old_end
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("command", ["close", "close-all"])
+async def test_a_close_during_a_reattach_leaves_the_new_session_alone(no_page_info, command):
+    """It neither waits for the attach nor ends what the attach brings."""
+    state, old_browser = _state_with_browser([])
+    await state.get_or_create_session("s", cdp_endpoint="http://cdp")
+    old_browser.is_connected.return_value = False
+    connecting, answered = asyncio.Event(), asyncio.Event()
+
+    async def connect(*_args, **_kwargs):
+        connecting.set()
+        await answered.wait()
+        return _fake_browser([_fake_context([_fake_page()])])
+
+    state.playwright.chromium.connect_over_cdp = connect
+    attach = asyncio.ensure_future(_run(state, "attach", session="s", cdp="http://cdp", context="host"))
+    await asyncio.wait_for(connecting.wait(), 5)
+
+    closed = await asyncio.wait_for(_run(state, command, session="s"), 5)
+    answered.set()
+
+    assert closed["success"] is True and (await attach)["success"] is True
+    assert state.sessions["s"].uses_host_context is True
+
+
+@pytest.mark.asyncio
 async def test_an_attach_that_fails_keeps_the_stale_session(no_page_info):
     state, old_browser = _state_with_browser([_fake_context([_fake_page()])])
     stale = await _host_session(state)

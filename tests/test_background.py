@@ -1004,6 +1004,27 @@ async def test_an_open_during_which_the_attached_browser_ends_fails(state, monke
     assert "help: run `attach --cdp=http://127.0.0.1:9222`" in reply["output"]
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize("used_ends", [False, True])
+async def test_an_open_goes_by_the_session_it_used_not_by_who_has_the_name_now(state, monkeypatch, used_ends):
+    used = _stale_attached(state)
+    used.browser.is_connected.return_value = True
+    used.is_attached = used_ends
+
+    async def replaced_meanwhile(*_args, **_kwargs):
+        used.browser.is_connected.return_value = not used_ends
+        now = _stale_attached(state)
+        now.browser.is_connected.return_value = used_ends
+        return {"success": True, "output": "### Page"}
+
+    monkeypatch.setattr(daemon, "_page_info", replaced_meanwhile)
+
+    reply = await daemon.handle_command(state, {"command": "open", "options": {"session": "work"}})
+
+    assert reply["success"] is not used_ends, reply
+    assert reply.get("code") == ("target_closed" if used_ends else None)
+
+
 NOTE_LINE = f"Note: {daemon.BACKGROUND_IGNORED_NOTE}"
 
 
