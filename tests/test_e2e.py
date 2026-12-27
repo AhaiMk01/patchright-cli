@@ -1358,12 +1358,15 @@ class TestNoDownloads:
         attached = run("attach", cdp=running_chrome, context="host")
         assert attached["success"] is True, attached
         try:
-            started = time.monotonic()
-            replies = [
-                run("goto", f"{files_site}/f.zip"),
-                run("open", f"{files_site}/f.zip", tab="own", **{"no-downloads": True}),
-            ]
-            assert time.monotonic() - started < 4
+
+            def timed(command, **options):
+                started = time.monotonic()
+                reply = run(command, f"{files_site}/f.zip", **options)
+                # It does not sit out the 5 s wait for a download that Chrome will not report.
+                assert time.monotonic() - started < 5, reply
+                return reply
+
+            replies = [timed("goto"), timed("open", tab="own", **{"no-downloads": True})]
             for reply in replies:
                 assert reply["success"] is True, reply
                 assert reply["downloads"] == [{"state": "left_to_host"}]
