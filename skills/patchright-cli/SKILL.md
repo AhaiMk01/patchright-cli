@@ -222,9 +222,9 @@ drop <ref> --path=./file.png  # Drop file onto element (HTML5 drop from outside)
 drop <ref> --data="text/plain=hello"  # Drop arbitrary MIME data
 ```
 
-On a link, `click` waits until the page it leads to has loaded, and fails when no page answers within `--timeout-navigation`. A page that answered but still loads by then is no failure. The same goes for a key press that leads to another page, such as Enter in a form (`press Enter`, `--submit`). To follow a link without a click, for example when something covers it, read its URL from the snapshot and run `goto <url>`.
+On a link, `click` waits until the page it leads to has loaded, and fails when no page answers within `--timeout-navigation`. A page that answered but still loads by then is no failure. The same goes for a key press that leads to another page or opens a tab, such as Enter in a form (`press Enter`, `--submit`). An error page inside an iframe is no failure either. To follow a link without a click, for example when something covers it, read its URL from the snapshot and run `goto <url>`.
 
-If a click opens a new tab (a link with `target="_blank"` or `--modifiers=ControlOrMeta`, a form with `target="_blank"`, or a script that calls `window.open`, from a link or a button), the reply names the tab under `### New tab`. The default tab moves to it, and `tab-select <index>` goes back. A tab opened with `--tab` stays on its page; `--tab=<new-name> adopt <index>` gives the new tab a name to work in it, as the click loaded it. A click that is not on a link waits at most 5 seconds (less with a smaller `--timeout-navigation`) for the new tab's page. If no page has arrived by then, the reply says the window has not loaded yet; a page that has arrived but still loads is named like any other, with no note. The click succeeds either way. The reply does not name a window that was already open and that the click reuses, or a tab that a script opens after the click returned. `dblclick` names none. With `attach --context=host`, a window that one of the user's own pages opens (`window.open`, a link or a form), and any tab from `--modifiers` or a middle click, stays the user's: the default tab does not move to it.
+If a click opens a new tab (a link with `target="_blank"` or `--modifiers=ControlOrMeta`, a form with `target="_blank"`, or a script that calls `window.open`, from a link or a button), or a key press does (Enter in such a form or on such a link), the reply names the tab under `### New tab`. The default tab moves to it, and `tab-select <index>` goes back. A tab opened with `--tab` stays on its page; `--tab=<new-name> adopt <index>` gives the new tab a name to work in it, as the click loaded it. A click that is not on a link waits at most 5 seconds (less with a smaller `--timeout-navigation`) for the new tab's page. If no page has arrived by then, the reply says the window has not loaded yet; a page that has arrived but still loads is named like any other, with no note. The click succeeds either way. The reply does not name a window that was already open and that the click reuses, or a tab that a script opens after the click returned. `dblclick` names none. With `attach --context=host`, a window that one of the user's own pages opens (`window.open`, a link or a form), and any tab from `--modifiers` or a middle click, stays the user's: the default tab does not move to it.
 
 `click`, `hover`, `check` and `drag` scroll the element into view first. `--scroll=none` fails instead when the element is off-screen; use it when the viewport must not move.
 
@@ -511,7 +511,7 @@ url                                     # Print current URL
 title                                   # Print page title
 
 # Keyboard
-press <key>                             # Press key
+press <key>                             # Press key, and wait for the page it leads to
 keydown <key>                           # Key down
 keyup <key>                             # Key up
 

@@ -133,6 +133,8 @@ class LinkClick:
         self.followed = False
         # Whether a tab it opened closed without ever having a page, as one does whose address is a file.
         self.tab_was_file = False
+        # Whether it sent the page itself to another address. If not, a failure there is another command's.
+        self.left_page = False
         self._clicks = clicks
         self._turn = clicks.turn_on(page)
         self._turns = [self._turn, clicks.new_tab_turn] if new_tab else [self._turn]
@@ -279,6 +281,7 @@ class LinkClick:
             # The next page's own frames load as part of it.
             if self._page_target not in self._frames or frame_id == self._page_target:
                 self._frames[frame_id] = False
+                self.left_page = self.left_page or frame_id == self._page_target
         elif disposition in ("newTab", "newWindow"):
             self._tabs_requested += 1
         self._changed.set()

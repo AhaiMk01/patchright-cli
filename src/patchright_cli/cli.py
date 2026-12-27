@@ -820,13 +820,13 @@ COMMAND_SPECS: dict[str, dict] = {
     "fill": {
         "usage": "fill <ref> <value>",
         "summary": "Fill text into element",
-        "flags": {"submit": "Press Enter after filling (default: off)"},
+        "flags": {"submit": "Press Enter after filling, and wait for the page it leads to (default: off)"},
         "examples": ['fill e3 "hello"', 'fill e3 "query" --submit'],
     },
     "type": {
         "usage": "type <text>",
         "summary": "Type text via keyboard",
-        "flags": {"submit": "Press Enter after typing (default: off)"},
+        "flags": {"submit": "Press Enter after typing, and wait for the page it leads to (default: off)"},
         "examples": ['type "hello"', 'type "query" --submit'],
     },
     "hover": {
@@ -951,7 +951,11 @@ COMMAND_SPECS: dict[str, dict] = {
     "url": {"usage": "url", "summary": "Print current URL", "examples": ["url", "url --raw"]},
     "title": {"usage": "title", "summary": "Print page title", "examples": ["title", "title --raw"]},
     # Keyboard
-    "press": {"usage": "press <key>", "summary": "Press key", "examples": ["press Enter", "press Control+a"]},
+    "press": {
+        "usage": "press <key>",
+        "summary": "Press key, and wait for the page it leads to",
+        "examples": ["press Enter", "press Control+a"],
+    },
     "keydown": {"usage": "keydown <key>", "summary": "Key down", "examples": ["keydown Shift"]},
     "keyup": {"usage": "keyup <key>", "summary": "Key up", "examples": ["keyup Shift"]},
     # Mouse

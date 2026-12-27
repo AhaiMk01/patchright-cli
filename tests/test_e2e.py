@@ -534,7 +534,14 @@ def error_site():
         f"<form action='{dead}' target='_blank'><input aria-label='window'></form>"
         f"<input aria-label='script' onkeydown=\"if (event.key == 'Enter') location.href = '{dead}'\">"
         "<form action='/slow'><input aria-label='slow'></form><form action='/file'><input aria-label='file'></form>"
-        "<input aria-label='dialog' onkeydown=\"if (event.key == 'Enter') alert('hi')\"><input aria-label='plain'>",
+        "<input aria-label='dialog' onkeydown=\"if (event.key == 'Enter') alert('hi')\"><input aria-label='plain'>"
+        "<form action='/drop'><input aria-label='drop'></form>"
+        "<iframe></iframe><script>"
+        "document.querySelector('iframe').src = location.origin.replace('127.0.0.1', 'localhost') + '/inner';"
+        "addEventListener('keydown', event => {"
+        " if (event.key == 'o') window.open('/ok?' + document.title);"
+        " if (event.key == 'w') window.open('/slow') })</script>",
+        "/inner": "<title>inner</title><form action='/slow'><input aria-label='inner'></form>",
     }
     visits = []
 
@@ -547,6 +554,10 @@ def error_site():
             body = pages.get(self.path, f"<title>{self.path[1:]}</title>")
             if self.path == "/slow":
                 time.sleep(1.5)
+            if self.path == "/drop":
+                time.sleep(1.5)
+                self.close_connection = True
+                return
             if self.path == "/once":
                 visits.append(self.path)
                 body = leaves if len(visits) > 1 else body
@@ -700,6 +711,39 @@ class TestErrorPage:
             False,
             f"{failed}?\nhelp: the key press opened a new tab; run `tab-list`",
         )
+
+    def test_a_key_press_is_not_blamed_for_the_failure_of_another_one(self, daemon, error_site, session):
+        site, dead = error_site
+        named = {**session, "tab": "named"}
+
+        def send(name):
+            found = _cmd(daemon, "find", options={**named, "role": "textbox", "name": name, "exact": True})
+            return _cmd(daemon, "fill", [found["data"][0]["ref"], "x"], {**named, "submit": True})
+
+        assert _cmd(daemon, "open", [f"{site}/keys"], named)["success"] is True
+        with ThreadPoolExecutor(1) as other:
+            opens = other.submit(_cmd, daemon, "press", ["w"], named)
+            time.sleep(0.5)
+            assert _outcome(send("form")) == (False, f"Error: net::ERR_CONNECTION_REFUSED at {dead}?")
+            assert opens.result()["success"] is True, opens.result()
+
+            # While the page waits for the next one, a key still goes to it, and not to the next one.
+            assert _cmd(daemon, "goto", [f"{site}/keys"], named)["success"] is True
+            leaves = other.submit(send, "drop")
+            time.sleep(1)
+            reply = _cmd(daemon, "press", ["o"], named)
+            assert reply["success"] is True, reply
+            assert _outcome(leaves.result()) == (False, f"Error: net::ERR_EMPTY_RESPONSE at {site}/drop?")
+        assert f"{site}/ok?keys" in [tab["url"] for tab in _cmd(daemon, "tab-list", options=named)["data"]]
+
+    def test_the_navigation_timeout_covers_a_form_in_a_frame_of_another_site(self, daemon, error_site, session):
+        site, _ = error_site
+        opened = _cmd(daemon, "open", [f"{site}/keys"], session)
+        assert opened["success"] is True, opened
+        snapshot = Path(_cmd(daemon, "snapshot", options=session)["snapshot_path"]).read_text(encoding="utf-8")
+        ref = re.search(r'textbox "inner".*?\[ref=(\w+)\]', snapshot)[1]
+        reply = _cmd(daemon, "fill", [ref, "x"], {**session, "submit": True, "timeout-navigation": 300})
+        assert reply["success"] is False and "did not answer within 0.3s" in reply["output"], reply
 
     def test_a_click_is_not_blamed_for_a_failure_that_is_not_its_own(self, daemon, error_site, session):
         site, dead = error_site
@@ -1975,6 +2019,14 @@ class TestLinkClicks:
         assert "tab-select 0" in output
         assert self.title() == name
         assert self.tabs() == ["/", f"/{name}"]
+
+    def test_a_tab_from_a_key_press_with_a_modifier_becomes_the_default_callers_tab(self):
+        self.run("open", self.site, tab="inbox")
+        assert self.run("eval", "[...document.links].find(a => a.textContent == 'plain').focus()")["success"] is True
+        reply = self.run("press", "ControlOrMeta+Enter")
+        assert re.search(rf"^- \[\d\] {self.site}/plain$", reply["output"], re.M), reply
+        assert self.title() == "plain"
+        assert self.title(tab="inbox") == "links"
 
     def test_a_new_tab_leaves_a_named_tab_and_the_default_tab_where_they_are(self):
         self.run("eval", "document.title = 'mine'")
