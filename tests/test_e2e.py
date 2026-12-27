@@ -9,6 +9,7 @@ import shutil
 import socket
 import struct
 import subprocess
+import sys
 import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
@@ -20,7 +21,7 @@ import pytest
 
 from patchright_cli.cli import ensure_daemon_running
 from patchright_cli.daemon import DaemonState, handle_command
-from patchright_cli.protocol import read_daemon_token
+from patchright_cli.protocol import daemon_dir, read_daemon_token
 
 FIXTURE_URL = "file://" + os.path.join(os.path.dirname(__file__), "fixture.html")
 WEBMCP_FIXTURE_URL = (Path(__file__).parent / "webmcp_fixture.html").resolve().as_uri()
@@ -1746,3 +1747,30 @@ class TestSessionLifecycleE2E:
         reply = _cmd(daemon, "goto", [f"{popup_site}/slow"], session)
 
         assert reply["success"] is True, reply
+
+    def test_kill_all_stops_the_daemon_while_a_session_is_still_starting(self, tmp_path):
+        """A daemon of its own: this stops it."""
+        with socket.socket() as free:
+            free.bind(("127.0.0.1", 0))
+            port = free.getsockname()[1]
+        options = {"session": "starting", "profile": str(tmp_path / "profile"), "timeout-navigation": "0"}
+        pid_file = daemon_dir() / f"daemon-{port}.pid"
+        ensure_daemon_running(port=port, headless=True)
+        try:
+            # The kernel takes the connection; nothing ever answers it.
+            with socket.create_server(("127.0.0.1", 0)) as silent, ThreadPoolExecutor(1) as pool:
+                silent.settimeout(30)
+                url = f"http://127.0.0.1:{silent.getsockname()[1]}/"
+                opening = pool.submit(_cmd, port, "open", [url], options)
+                with silent.accept()[0]:
+                    assert _cmd(port, "kill-all")["success"] is True
+                    reply = opening.result()
+            deadline = time.monotonic() + 15
+            while pid_file.exists() and time.monotonic() < deadline:
+                time.sleep(0.2)
+
+            assert reply["success"] is False and "daemon is stopping" in reply["output"], reply
+            assert not pid_file.exists(), "the daemon is still up"
+        finally:
+            if pid_file.exists():
+                subprocess.run([sys.executable, "-m", "patchright_cli", f"--port={port}", "kill-all", "--force"])
