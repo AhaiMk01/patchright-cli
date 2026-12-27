@@ -2920,18 +2920,19 @@ def _new_tab_lines(session: Session, opener, opened) -> list[str]:
     return lines
 
 
-def _closed_tab_lines(session: Session) -> list[str]:
-    """For a tab that a modifier key or the middle button opened and that closed before it had a page.
+def _file_tab_lines(session: Session, page) -> list[str]:
+    """For a tab that a modifier key or the middle button opened, and that closed without ever having a page.
 
     Chrome does that when the link is a file, and Patchright reports no download then.
     """
+    line = "- It closed without a page, as it does when the link is a file."
     if session.uses_host_context:
-        return ["### New tab", "- It closed at once. If the link is a file, look in the browser's download folder"]
-    return [
-        "### New tab",
-        "- It closed at once and nothing was saved. If the link is a file, click it with the left button and no "
-        "`--modifiers` to save it",
-    ]
+        line += " Look in the browser's download folder"
+    elif page in session._no_download_pages:
+        line += " No file was saved"
+    else:
+        line += " No file was saved; to save it, click with the left button and no `--modifiers`"
+    return ["### New tab", line]
 
 
 @register("click")
@@ -2971,10 +2972,10 @@ async def cmd_click(session: Session, page, args: list, options: dict, cwd: str 
                     f"clicked {args[0]}, but {href} sent no page within {timeout:g}s\n"
                     "help: run `snapshot` to see where the page is, or raise --timeout-navigation=<ms>"
                 ) from None
-            if new_tab and (link.tab_closed or (opened is not None and opened.is_closed())):
+            check_error_page(page)
+            if new_tab and (link.tab_was_file if opened is None else opened.is_closed() and not opened.url):
                 opened = None
-                unlisted = _closed_tab_lines(session)
-        check_error_page(page)
+                unlisted = _file_tab_lines(session, page)
         if opened is not None:
             try:
                 check_error_page(opened)

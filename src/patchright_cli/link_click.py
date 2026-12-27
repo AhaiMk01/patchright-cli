@@ -131,8 +131,8 @@ class LinkClick:
         # The page of the tab it opened, and whether the default tab moved to it.
         self.tab = None
         self.followed = False
-        # Whether a tab it opened closed before its page arrived, as one does that turns out to be a file.
-        self.tab_closed = False
+        # Whether a tab it opened closed without ever having a page, as one does whose address is a file.
+        self.tab_was_file = False
         self._clicks = clicks
         self._turn = clicks.turn_on(page)
         self._turns = [self._turn, clicks.new_tab_turn] if new_tab else [self._turn]
@@ -150,6 +150,7 @@ class LinkClick:
         self._swapped = []
         self._tabs_requested = 0
         self._tabs_opening: set[str] = set()
+        self._tabs_with_page: set[str] = set()
         self._cdp: list = []
 
     async def run(self, frame, click, timeout: float | None):
@@ -254,6 +255,7 @@ class LinkClick:
         # This reports the open tabs first, so listen only afterwards.
         await page_cdp.send("Target.setDiscoverTargets", {"discover": True})
         page_cdp.on("Target.targetCreated", self._on_target_created)
+        page_cdp.on("Target.targetInfoChanged", self._on_target_changed)
         page_cdp.on("Target.targetDestroyed", self._on_target_destroyed)
         return clicked
 
@@ -331,12 +333,17 @@ class LinkClick:
         self._tabs_opening.add(target["targetId"])
         self._changed.set()
 
+    def _on_target_changed(self, event: dict) -> None:
+        # A file's tab never gets an address, and a page's has one before it can close itself.
+        if event["targetInfo"]["url"]:
+            self._tabs_with_page.add(event["targetInfo"]["targetId"])
+
     def _on_target_destroyed(self, event: dict) -> None:
         if event["targetId"] in self._tabs_opening:
             self._clicks.tabs.pop(event["targetId"], None)
             self._clicks.opened_from.pop(event["targetId"], None)
             self._tabs_opening.discard(event["targetId"])
-            self.tab_closed = self.tab is None
+            self.tab_was_file = self.tab_was_file or event["targetId"] not in self._tabs_with_page
             self._changed.set()
 
     def _on_download(self, _download) -> None:
@@ -355,20 +362,33 @@ class PlainClick(LinkClick):
     """One click that follows no link. It waits only for a window opened during it, such as with `window.open`.
 
     Navigations are left to Playwright's own wait, and whose tab the window is stays with its opener. That wait ends
-    when a navigation fails, just before Chrome shows its error page, so the click waits for that page itself.
+    when a navigation fails, just before Chrome shows its error page, so the click waits for that page itself. `run`
+    raises when it comes. What the page does while the click waits for its window is no longer the click's.
     """
 
     def __init__(self, page, clicks: LinkClicks) -> None:
         super().__init__(page, clicks, named=None)
         self._listening: list = []
-        self._failing = False
+        self._failed = None  # the page's navigation that failed, until another page than the error page arrives
+        self._on_error_page = False
 
     async def run(self, frame, click, timeout: float | None):
+        async def click_and_check() -> None:
+            await click()
+            await self._check_error_page()
+
         self.page.on("requestfailed", self._on_failed)
         try:
-            return await super().run(frame, click, timeout)
+            return await super().run(frame, click_and_check, timeout)
         finally:
             self.page.remove_listener("requestfailed", self._on_failed)
+
+    async def _check_error_page(self) -> None:
+        with contextlib.suppress(TimeoutError):
+            async with asyncio.timeout(ERROR_PAGE_SECONDS):
+                await self._until(lambda: self._failed is None or self._on_error_page)
+        if self._on_error_page:
+            raise RuntimeError(f"{self._failed.failure} at {self._failed.url}")
 
     async def _watch(self, _frame):
         # Without a watch the click still goes ahead, and only its window is not listed.
@@ -384,23 +404,30 @@ class PlainClick(LinkClick):
     async def _settle(self, _clicked) -> None:
         # Chrome reports a window before it finishes the click that opened it. A later one is not this click's.
         self._settled = True
-        with contextlib.suppress(TimeoutError):
-            async with asyncio.timeout(ERROR_PAGE_SECONDS):
-                await self._until(lambda: not self._failing)
 
     def _on_failed(self, request) -> None:
-        # ERR_ABORTED: another navigation took its place, or it turned into a file. The page stays then.
-        if request.is_navigation_request() and request.failure != "net::ERR_ABORTED":
+        # ERR_ABORTED: another navigation took its place, or it turned into a file. The page stays then, and so does
+        # an error page whose address Chrome tries again by itself.
+        if (
+            self._started
+            and request.is_navigation_request()
+            and request.failure != "net::ERR_ABORTED"
+            and not self.page.url.startswith("chrome-error:")
+        ):
             with contextlib.suppress(Exception):  # a request may not know its frame yet
-                self._failing = self._failing or request.frame == self.page.main_frame
+                if request.frame == self.page.main_frame:
+                    self._failed = request
 
     def _on_moved(self, frame) -> None:
-        if frame == self.page.main_frame:
-            self._failing = False
+        if frame == self.page.main_frame and self._failed is not None:
+            self._on_error_page = frame.url.startswith("chrome-error:")
+            if not self._on_error_page:
+                self._failed = None
             self._changed.set()
 
     def _on_gone(self, page) -> None:
-        self._failing = False
+        self._failed = None
+        self._on_error_page = False
         super()._on_gone(page)
 
     def _owns_events(self) -> bool:
