@@ -242,6 +242,8 @@ class Session:
         # known whether the Host or this Session opened it. They wait here, out
         # of every command's reach, until _claim_requests.
         self._unclaimed_requests: list[dict] = []
+        # By frame, the navigation that no server has answered yet.
+        self._unanswered: weakref.WeakKeyDictionary[object, object] = weakref.WeakKeyDictionary()
         self._known_pages: weakref.WeakSet = weakref.WeakSet()
         self.unreported_downloads: list = []
         # Pages of `open --no-downloads` and their popups.
@@ -309,6 +311,9 @@ class Session:
         # So are requests: a new page's first ones come before its page event.
         self.context.on("request", self._on_request)
         self.context.on("response", self._on_response)
+        self.context.on("request", self._on_navigating)
+        self.context.on("response", lambda response: self._on_answered(response.request))
+        self.context.on("requestfailed", self._on_answered)
         for page in self.pages:
             self._watch_page(page)
             self._known_pages.add(page)
@@ -671,6 +676,19 @@ class Session:
             }
         log.append(entry)
         del log[:-MAX_LOG_ENTRIES]
+
+    def _on_navigating(self, request) -> None:
+        with contextlib.suppress(Exception):  # a new tab's request may not know its frame yet
+            if request.is_navigation_request():
+                self._unanswered[request.frame] = request
+
+    def _on_answered(self, request) -> None:
+        for frame in [frame for frame, waiting in self._unanswered.items() if waiting is request]:
+            del self._unanswered[frame]
+
+    def is_leaving(self, frame) -> bool:
+        """Whether `frame` waits for its next page to answer. Chrome may run no script in it until then."""
+        return frame in self._unanswered
 
     def _on_response(self, resp):
         try:
@@ -2964,6 +2982,49 @@ def _file_tab_lines(session: Session, page) -> list[str]:
     return ["### New tab", line]
 
 
+def _navigation_seconds(options: dict) -> float | None:
+    # As in Playwright, 0 is no limit.
+    return float(options.get("timeout-navigation", 30_000)) / 1000 or None
+
+
+async def _follow(session: Session, page, frame, act, options: dict, check_error_page, *, new_tab: bool, silent: str):
+    """Do `act` in `frame`, a click on a link or key presses, and wait for the page it leads to, if any.
+
+    Returns the LinkClick, the tab it opened, and the lines that explain a tab that is already gone. `silent` says
+    in the error that no page answered.
+    """
+    link = LinkClick(page, session.link_clicks, named=session.active_tab.name != DEFAULT_TAB, new_tab=new_tab)
+    timeout = _navigation_seconds(options)
+    try:
+        opened = await link.run(frame, act, timeout)
+    except TimeoutError:
+        raise ValueError(
+            f"{silent} within {timeout:g}s\n"
+            "help: run `snapshot` to see where the page is, or raise --timeout-navigation=<ms>"
+        ) from None
+    if link.page_moved and not link.overtaken:
+        check_error_page(page)
+    if new_tab and (link.tab_was_file if opened is None else opened.is_closed() and not opened.url):
+        return link, None, _file_tab_lines(session, page)
+    return link, opened, []
+
+
+def _check_new_tab(check_error_page, opened, action: str) -> None:
+    if opened is not None:
+        try:
+            check_error_page(opened)
+        except RuntimeError as exc:
+            raise RuntimeError(f"{exc}\nhelp: the {action} opened a new tab; run `tab-list`") from None
+
+
+async def _page_and_tab(session: Session, page, opened, unlisted: list[str], cwd: str | None) -> dict:
+    reply = await _page_info(session, cwd)
+    new_tab = unlisted if opened is None else _new_tab_lines(session, page, opened)
+    if new_tab:
+        reply["output"] = "\n".join([reply["output"], *new_tab])
+    return reply
+
+
 @register("click")
 async def cmd_click(session: Session, page, args: list, options: dict, cwd: str | None, state: DaemonState) -> dict:
     scroll = _scroll_option(options)
@@ -2974,13 +3035,12 @@ async def cmd_click(session: Session, page, args: list, options: dict, cwd: str 
 
     link = opened = None
     unlisted = []
-    # As in Playwright, 0 is no limit.
-    timeout = float(options.get("timeout-navigation", 30_000)) / 1000 or None
     href = await elem.evaluate(_LINK_HREF_JS)
     # The context, because the click may open a tab.
     with _error_page_watch(page.context) as check_error_page:
         if href is None or button == "right":
             watch = PlainClick(page, session.link_clicks)
+            timeout = _navigation_seconds(options)
             try:
                 # A window may never arrive (a 204), and the click itself is done: do not wait long for it.
                 opened = await watch.run(None, click, min(timeout or POPUP_WAIT_SECONDS, POPUP_WAIT_SECONDS))
@@ -2990,33 +3050,21 @@ async def cmd_click(session: Session, page, args: list, options: dict, cwd: str 
             if _url_scheme(href) != "javascript":
                 await session.check_navigation(href, _web_only(options))
             frame = await (await elem.element_handle()).owner_frame()
-            named = session.active_tab.name != DEFAULT_TAB
-            new_tab = bool(modifiers) or button == "middle"
-            link = LinkClick(page, session.link_clicks, named=named, new_tab=new_tab)
-            try:
+            link, opened, unlisted = await _follow(
+                session,
+                page,
+                frame,
                 # Playwright's own wait ignores the navigation timeout and never ends when the server sends no page.
-                opened = await link.run(frame, functools.partial(click, no_wait_after=True), timeout)
-            except TimeoutError:
-                raise ValueError(
-                    f"clicked {args[0]}, but {href} sent no page within {timeout:g}s\n"
-                    "help: run `snapshot` to see where the page is, or raise --timeout-navigation=<ms>"
-                ) from None
-            check_error_page(page)
-            if new_tab and (link.tab_was_file if opened is None else opened.is_closed() and not opened.url):
-                opened = None
-                unlisted = _file_tab_lines(session, page)
-        if opened is not None:
-            try:
-                check_error_page(opened)
-            except RuntimeError as exc:
-                raise RuntimeError(f"{exc}\nhelp: the click opened a new tab; run `tab-list`") from None
+                functools.partial(click, no_wait_after=True),
+                options,
+                check_error_page,
+                new_tab=bool(modifiers) or button == "middle",
+                silent=f"clicked {args[0]}, but {href} sent no page",
+            )
+        _check_new_tab(check_error_page, opened, "click")
     if link is not None:
         session.push_history((opened if opened is not None and link.followed else page).url)
-    reply = await _page_info(session, cwd)
-    new_tab = unlisted if opened is None else _new_tab_lines(session, page, opened)
-    if new_tab:
-        reply["output"] = "\n".join([reply["output"], *new_tab])
-    return reply
+    return await _page_and_tab(session, page, opened, unlisted, cwd)
 
 
 @register("dblclick")
@@ -3028,22 +3076,70 @@ async def cmd_dblclick(session: Session, page, args: list, options: dict, cwd: s
     return await _page_info(session, cwd)
 
 
+_FOCUSED_JS = """() => {
+  let el = document.activeElement;
+  while (el && el.shadowRoot && el.shadowRoot.activeElement) el = el.shadowRoot.activeElement;
+  return el;
+}"""
+
+
+async def _focused_frame(session: Session, page):
+    """The frame that gets the keys. It stops at one that is leaving, which cannot say what has the focus."""
+    frame = page.main_frame
+    with contextlib.suppress(Exception):  # it left meanwhile
+        while frame.child_frames and not session.is_leaving(frame):
+            focused = (await frame.evaluate_handle(_FOCUSED_JS)).as_element()
+            inner = await focused.content_frame() if focused else None
+            if inner is None:
+                break
+            frame = inner
+    return frame
+
+
+async def _press_keys(session: Session, page, press, options: dict, cwd: str | None, *, new_tab: bool = False) -> dict:
+    """Run `press` and wait for the page it leads to, if any: Enter sends a form, and any key can run a script.
+
+    Playwright waits for that after a click, but not after a key press. `new_tab`: a modifier key is held, so
+    Enter on a link opens a tab.
+    """
+    frame = await _focused_frame(session, page)
+    if session.is_leaving(frame):
+        # Setting up the wait would hold the keys back until the next page is there, and they are not meant for that.
+        async with session.link_clicks.unwatched(page):
+            await press()
+        return await _page_info(session, cwd)
+    with _error_page_watch(page.context) as check_error_page:
+        _, opened, unlisted = await _follow(
+            session,
+            page,
+            frame,
+            press,
+            options,
+            check_error_page,
+            new_tab=new_tab,
+            silent="pressed the keys, but the page they lead to did not answer",
+        )
+        _check_new_tab(check_error_page, opened, "key press")
+    return await _page_and_tab(session, page, opened, unlisted, cwd)
+
+
 @register("fill")
 async def cmd_fill(session: Session, page, args: list, options: dict, cwd: str | None, state: DaemonState) -> dict:
     elem = await _resolve_ref(session, page, args[0])
     await elem.fill(args[1])
     if options.get("submit"):
-        await page.keyboard.press("Enter")
+        return await _press_keys(session, page, functools.partial(page.keyboard.press, "Enter"), options, cwd)
     return await _page_info(session, cwd)
 
 
 @register("type")
 async def cmd_type(session: Session, page, args: list, options: dict, cwd: str | None, state: DaemonState) -> dict:
-    text = args[0] if args else ""
-    await page.keyboard.type(text)
-    if options.get("submit"):
-        await page.keyboard.press("Enter")
-    return await _page_info(session, cwd)
+    async def press() -> None:
+        await page.keyboard.type(args[0] if args else "")
+        if options.get("submit"):
+            await page.keyboard.press("Enter")
+
+    return await _press_keys(session, page, press, options, cwd)
 
 
 @register("hover")
@@ -3760,8 +3856,9 @@ async def cmd_screenshot(
 
 @register("press")
 async def cmd_press(session: Session, page, args: list, options: dict, cwd: str | None, state: DaemonState) -> dict:
-    await page.keyboard.press(args[0])
-    return await _page_info(session, cwd)
+    return await _press_keys(
+        session, page, functools.partial(page.keyboard.press, args[0]), options, cwd, new_tab="+" in args[0][1:]
+    )
 
 
 @register("keydown")

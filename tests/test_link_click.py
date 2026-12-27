@@ -89,6 +89,44 @@ async def test_staying_on_a_page_that_asks_ends_the_wait(click):
     assert await task is None
 
 
+@pytest.mark.parametrize("other", [None, "a click", "keys nothing waits after"])
+async def test_a_click_knows_whether_another_one_sent_the_page_elsewhere(other):
+    clicks, page = LinkClicks(), MagicMock()
+    first = Click(clicks, page)
+    task = await start(first, "newTab")
+    leaves = {"frameId": "opener", "disposition": "currentTab"}
+    if other == "a click":
+        second = Click(clicks, page)
+        await second.run(AsyncMock(side_effect=lambda: first.emit("Page.frameRequestedNavigation", **leaves)))
+    elif other:
+        async with clicks.unwatched(page):
+            first.emit("Page.frameRequestedNavigation", **leaves)
+    else:
+        # Also without any event: Chrome does not announce a step in the history.
+        assert first.link.overtaken is False
+        first.emit("Page.frameRequestedNavigation", **leaves)
+    assert first.link.overtaken is bool(other)
+    task.cancel()
+
+
+@pytest.mark.parametrize("arrived", [True, False])
+async def test_a_page_that_goes_on_by_itself_stays_the_clicks_that_led_there(arrived):
+    clicks, page = LinkClicks(), MagicMock()
+    first = Click(clicks, page)
+    leaves = {"frameId": "opener", "disposition": "currentTab"}
+    leave = AsyncMock(side_effect=lambda: first.emit("Page.frameRequestedNavigation", **leaves))
+    task = asyncio.create_task(first.run(leave))
+    await first.settle()
+    async with clicks.unwatched(page):
+        pass  # keys that lead nowhere
+    if arrived:
+        first.emit("Page.frameNavigated", frame={"id": "opener"})
+    # Before that, it is the old page that goes elsewhere, because of those keys.
+    first.emit("Page.frameRequestedNavigation", **leaves)
+    assert first.link.overtaken is not arrived
+    task.cancel()
+
+
 async def test_a_tab_someone_else_opens_is_not_the_links(click):
     task = await start(click, "newTab")
     click.target("daemons", url="about:blank")

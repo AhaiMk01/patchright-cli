@@ -25,11 +25,11 @@ class _Turn:
     """Lets clicks through one at a time. `owner` stays the last one let through until it ends."""
 
     def __init__(self) -> None:
-        self.owner: LinkClick | None = None
+        self.owner: object | None = None
         self._free = asyncio.Event()
         self._free.set()
 
-    async def take(self, click: LinkClick, deadline: float) -> None:
+    async def take(self, click: object, deadline: float) -> None:
         """Take the turn once it is free, or at `deadline` (event loop time) whoever has it."""
         with contextlib.suppress(TimeoutError):
             async with asyncio.timeout_at(deadline):
@@ -42,7 +42,7 @@ class _Turn:
         if self.owner is click:
             self._free.set()
 
-    def leave(self, click: LinkClick) -> None:
+    def leave(self, click: object) -> None:
         if self.owner is click:
             self._free.set()
             self.owner = None
@@ -97,6 +97,16 @@ class LinkClicks:
     def turn_on(self, page) -> _Turn:
         return self._pages.setdefault(page, _Turn())
 
+    @contextlib.asynccontextmanager
+    async def unwatched(self, page):
+        """For keys that nothing waits after: what they start is not taken for an earlier click's."""
+        turn, this = self.turn_on(page), object()
+        await turn.take(this, asyncio.get_running_loop().time() + TURN_SECONDS)
+        try:
+            yield
+        finally:
+            turn.leave(this)
+
     @property
     def expects_tabs(self) -> bool:
         return bool(self.tabs or self.late or self.opened_from)
@@ -122,7 +132,7 @@ class LinkClicks:
 
 
 class LinkClick:
-    """One click on a link in `page`."""
+    """One click on a link in `page`, or a key press there, which may lead to another page as well."""
 
     def __init__(self, page, clicks: LinkClicks, *, named: bool | None, new_tab: bool = False) -> None:
         self.page = page
@@ -133,6 +143,13 @@ class LinkClick:
         self.followed = False
         # Whether a tab it opened closed without ever having a page, as one does whose address is a file.
         self.tab_was_file = False
+        # Whether another click or key press sent the page somewhere meanwhile. A failure there is not this one's.
+        self.overtaken = False
+        # Whether another page, or the error page, has come in this one's place. Chrome also tries an error page's
+        # address again by itself, and then none does.
+        self.page_moved = False
+        # Whether a page has arrived since the page last set off. What starts then can be that page's own script.
+        self._arrived = False
         self._clicks = clicks
         self._turn = clicks.turn_on(page)
         self._turns = [self._turn, clicks.new_tab_turn] if new_tab else [self._turn]
@@ -154,7 +171,7 @@ class LinkClick:
         self._cdp: list = []
 
     async def run(self, frame, click, timeout: float | None):
-        """Do `click` on a link in `frame` and return the page of the tab it opened, if any.
+        """Do `click` on a link in `frame`, or press keys, and return the page of the tab it opened, if any.
 
         Raises TimeoutError when nothing answered within `timeout` seconds. A page that answered but still
         loads by then is no failure.
@@ -273,6 +290,13 @@ class LinkClick:
 
     def _on_requested(self, event: dict) -> None:
         frame_id, disposition = event["frameId"], event["disposition"]
+        if frame_id == self._page_target and disposition == "currentTab" and self._started:
+            if self._owns_events():
+                self.overtaken = False
+            elif self._turn.owner is not None or not self._arrived:
+                self.overtaken = True
+            # Else the others have ended, and the page that arrived goes on by itself: it stays whose it was.
+            self._arrived = False
         if frame_id not in self._frames and (self._settled or not self._owns_events()):
             return
         if disposition == "currentTab":
@@ -289,6 +313,8 @@ class LinkClick:
 
     def _on_navigated(self, event: dict) -> None:
         self._answered.add(event["frame"]["id"])
+        if event["frame"]["id"] == self._page_target and self._started:
+            self._arrived = True
 
     def _on_stopped(self, event: dict) -> None:
         if self._frames.get(event["frameId"]):
@@ -313,6 +339,7 @@ class LinkClick:
 
     def _on_moved(self, frame) -> None:
         self._moved = frame
+        self.page_moved = self.page_moved or frame == self.page.main_frame
 
     def _on_target_created(self, event: dict) -> None:
         target = event["targetInfo"]

@@ -152,7 +152,7 @@ TOOL_SPECS = {
         "params": [
             ("ref", "string", True, None, "Snapshot element reference."),
             ("value", "string", True, None, "Value to fill."),
-            ("submit", "boolean", False, False, "Press Enter after filling."),
+            ("submit", "boolean", False, False, "Press Enter after filling, and wait for the page it leads to."),
             ("session", "string", False, "default", "Named Patchright browser session."),
         ],
     },
@@ -160,7 +160,7 @@ TOOL_SPECS = {
         "description": "CLI command: type Type text through the keyboard.",
         "params": [
             ("text", "string", True, None, "Text to type."),
-            ("submit", "boolean", False, False, "Press Enter afterward."),
+            ("submit", "boolean", False, False, "Press Enter afterward, and wait for the page it leads to."),
             ("session", "string", False, "default", "Named Patchright browser session."),
         ],
     },
@@ -414,7 +414,7 @@ TOOL_SPECS = {
         "params": [("session", "string", False, "default", "Named Patchright browser session.")],
     },
     "patchright_press": {
-        "description": "CLI command: press Press a keyboard key.",
+        "description": "CLI command: press Press a keyboard key, and wait for the page it leads to.",
         "params": [
             ("key", "string", True, None, "Playwright key name or character."),
             ("session", "string", False, "default", "Named Patchright browser session."),
