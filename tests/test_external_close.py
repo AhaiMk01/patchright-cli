@@ -6,6 +6,7 @@ from unittest.mock import AsyncMock, MagicMock
 import pytest
 
 from patchright_cli.daemon import DaemonState, Session, handle_command
+from tests.ref_helpers import use_link, use_refs
 
 
 class _Page:
@@ -1166,3 +1167,74 @@ async def test_closed_openers_stay_bounded_when_chrome_names_them_late(monkeypat
     for _ in range(5):
         await asyncio.sleep(0)
     assert len(session._pages_by_frame) == 2
+
+
+def _closes(page):
+    page.is_closed = lambda: True
+    page.fire("close")
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("last", ["the page", "its target"])
+async def test_a_click_on_a_link_to_a_file_leaves_the_default_tab_on_the_page_with_the_link(last):
+    """Issue #111: Chrome closes a file's tab after the session has moved the default tab there."""
+    state, session, (mine,) = await _state("https://mine.test")
+    mine.context, mine.main_frame = session.context, MagicMock()
+    link = use_refs(session, raw=mine.aria_snapshot.return_value)
+    chrome = use_link(mine, link, "https://mine.test/file")
+    file = _Page("")
+    file.wait_for_load_state = AsyncMock()
+
+    async def new_cdp_session(page):
+        target = {"targetInfo": {"targetId": "F1"}}
+        return MagicMock(send=AsyncMock(return_value=target), detach=AsyncMock()) if page is file else chrome
+
+    session.context.new_cdp_session = new_cdp_session
+
+    async def click(**_):
+        chrome.emit("Page.frameRequestedNavigation", frameId="opener", disposition="newTab")
+        chrome.emit("Target.targetCreated", targetInfo={"targetId": "F1", "type": "page", "url": ""})
+        await _popup_page(session, file)
+        assert session.page is file
+        closing = [lambda: _closes(file), lambda: chrome.emit("Target.targetDestroyed", targetId="F1")]
+        for close in closing if last == "its target" else reversed(closing):
+            close()
+
+    link.click = click
+    clicked = await _run(state, "click", ["e1"], modifiers="ControlOrMeta")
+    assert "### New tab\n- It closed without a page" in clicked["output"]
+    assert "Page URL: https://mine.test" in clicked["output"]
+    assert (await _run(state, "title"))["output"] == "https://mine.test"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("first", [0, 1])
+async def test_windows_that_close_without_an_address_give_the_default_tab_back(first):
+    state, session, (_, mine) = await _state("https://other.test", "https://mine.test")
+    session.select_page(mine)
+    files = [await _popup(session, mine, "") for _ in range(2)]
+    _closes(files[first])
+    _closes(files[1 - first])
+    assert (await _run(state, "title"))["output"] == "https://mine.test"
+
+
+@pytest.mark.asyncio
+async def test_a_popup_that_closes_after_it_had_an_address_leaves_the_default_tab_without_a_page():
+    state, session, (mine,) = await _state("https://mine.test")
+    popup = await _popup(session, mine, "")
+    popup.url = "https://popup.test"
+    _closes(popup)
+    assert (await _run(state, "title"))["code"] == "target_closed"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("gone", ["closed", "adopted"])
+async def test_a_files_tab_gives_the_default_tab_no_page_that_is_closed_or_a_named_tabs(gone):
+    state, session, (mine, _) = await _state("https://mine.test", "https://other.test")
+    file = await _popup(session, mine, "")
+    if gone == "closed":
+        _closes(mine)
+    else:
+        assert (await _run(state, "adopt", ["0"], tab="work"))["success"] is True
+    _closes(file)
+    assert (await _run(state, "title"))["code"] == "target_closed"
