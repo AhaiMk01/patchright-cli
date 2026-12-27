@@ -2208,6 +2208,8 @@ LINKS_PAGE = """<title>links</title>
 <a href="/slow-file">slow file</a><br>
 <a href="/closes">closes</a><br>
 <a href="/moved">moved</a><br>
+<a href="/renames">renames</a><br>
+<a href="/to-renames">to renames</a><br>
 <a href="/quick" target="_blank">quick</a><br>
 <a href="/blank" target="report">report</a><br>
 <a href="/plain" onclick="event.preventDefault(); window.open('/blank')">opener</a><br>
@@ -2277,14 +2279,15 @@ def links_site(_links_requests):
                 "/file": "a,b",
                 "/slow-file": "a,b",
                 "/closes": "<title>closes</title><script>window.close()</script>",
+                "/renames": "<title>renames</title><script>history.replaceState(0, '', '/renamed')</script>",
                 "/leads-to-hang": "<title>leads</title><script>location.href = '/hang'</script>",
                 "/popup": """<title>popup</title><script>
                     const xhr = new XMLHttpRequest(); xhr.open('GET', '/popup-data', false); xhr.send()</script>""",
             }.get(self.path, f"<title>{self.path[1:]}</title><p>{self.headers.get('Referer')}</p>")
-            self.send_response({"/204": 204, "/moved": 302}.get(self.path, 200))
+            self.send_response({"/204": 204, "/moved": 302, "/to-renames": 302}.get(self.path, 200))
             self.send_header("Content-Type", "text/html")
-            if self.path == "/moved":
-                self.send_header("Location", "/plain")
+            if self.path in ("/moved", "/to-renames"):
+                self.send_header("Location", "/plain" if self.path == "/moved" else "/renames")
             if self.path in ("/file", "/slow-file"):
                 self.send_header("Content-Disposition", "attachment; filename=links.csv")
             self.send_header("Content-Length", str(len(body)))
@@ -2798,17 +2801,24 @@ class TestNewTabsInAHostContext:
         self.click_slow_while_the_person_clicks("slow")
         assert self.left_after_detach() == ["/", "/slow", "/slow"]
 
-    def test_the_persons_tab_is_not_taken_for_one_that_chrome_blocked(self):
-        """The click then waits for a tab that never comes, and theirs is the next one that Chrome reports."""
+    @pytest.mark.parametrize(
+        ("blocked", "theirs", "address"), [("closes", "plain", "/plain"), ("renames", "to renames", "/renamed")]
+    )
+    def test_the_persons_tab_is_not_taken_for_one_that_chrome_blocked(self, blocked, theirs, address):
+        """The click waits for a tab that never comes, and theirs is the next one that Chrome reports.
+
+        In the second case it even is on the page that the click asked for, by a redirect.
+        """
         asks_for_two = """(() => { [...document.links].find(a => a.textContent == 'slow').onclick = event => {
-          const [slow, other] = [event.target, [...document.links].find(a => a.textContent == 'closes')];
+          const [slow, other] = [event.target, [...document.links].find(a => a.textContent == 'BLOCKED')];
           if (event.isTrusted) for (const link of [slow, other])
             link.dispatchEvent(new MouseEvent('click', {bubbles: true, cancelable: true, ctrlKey: true, metaKey: true}));
           if (event.isTrusted) event.preventDefault();
         }})()"""
-        self.click_slow_while_the_person_clicks("plain", before=asks_for_two)
-        assert "/closes" not in self.requests
-        assert "/plain" in self.left_after_detach()
+        reply = self.click_slow_while_the_person_clicks(theirs, before=asks_for_two.replace("BLOCKED", blocked))
+        assert self.requests.count(f"/{blocked}") == (theirs == "to renames")
+        assert f"{self.site}/slow" in reply["output"], reply
+        assert self.left_after_detach() == ["/", address]
 
 
 @pytest.mark.e2e

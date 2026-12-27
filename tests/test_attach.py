@@ -714,7 +714,7 @@ ASKED = f"{SITE}/asked"
 
 
 class HostChrome:
-    """A Host Context in which a tab of ours has a link to ASKED.
+    """A Host Context in which a tab of ours has a link to ASKED, and so has each that `add_tab` opens.
 
     Chrome reports a tab from a Ctrl+click the same way whoever clicked: with no opener, and with no address yet.
     """
@@ -722,66 +722,80 @@ class HostChrome:
     def __init__(self, monkeypatch):
         self.host_page = _fake_page()
         self.context = _fake_context([self.host_page])
-        self.link = MagicMock()
-        self.histories: dict[object, tuple[str, str]] = {}
+        # By page: ours with their link and what they hear of Chrome, and the new ones with what tells of them.
+        self.links: dict[object, MagicMock] = {}
+        self.chromes: dict[object, FakeCdp] = {}
+        self.new_tabs: dict[object, FakeCdp] = {}
         self.arrived: dict[str, object] = {}
         self.open: list[dict] = []
-        monkeypatch.setattr(daemon, "_resolve_ref", AsyncMock(return_value=self.link))
+        monkeypatch.setattr(daemon, "_resolve_ref", AsyncMock(side_effect=lambda _, page, ref: self.links[page]))
 
     async def attach(self, tab):
         self.state, _ = _state_with_browser([self.context])
         self.session = await _host_session(self.state)
-        self.tab = {"tab": tab} if tab else {}
-        self.page = (await self.session.open_tab(tab)).page if tab else await _tab_new(self.state, self.session)
-        self.page.context, self.page.frames = self.context, []
-        self.chrome = use_link(self.page, self.link, ASKED)
-        self.context.new_cdp_session = AsyncMock(side_effect=self._cdp_of)
+        self.tab = tab
+        await self.add_tab(tab)
         return self
 
-    async def _cdp_of(self, page):
-        return self.chrome if page is self.page else self.histories[page]
+    async def add_tab(self, tab):
+        page = (await self.session.open_tab(tab)).page if tab else await _tab_new(self.state, self.session)
+        page.context, page.frames = self.context, []
+        self.links[page] = MagicMock()
+        self.chromes[page] = use_link(page, self.links[page], ASKED)
+        self.context.new_cdp_session = AsyncMock(side_effect=lambda page: {**self.chromes, **self.new_tabs}[page])
+
+    def page_of(self, tab):
+        return self.session.tabs[tab].page if tab else next(iter(self.links))
 
     async def run(self, command, *args, **options):
         return await _run(self.state, command, list(args), session="s", **options)
 
     async def click(self, *events, **options):
         """Click the link with Ctrl, while Chrome reports `events`."""
+        tab = options.pop("tab", self.tab)
 
         def happen(**_):
             for event, *args in events:
                 getattr(self, event)(*args)
 
-        self.link.click = AsyncMock(side_effect=happen)
-        return await self.run("click", "e1", **{**self.tab, "modifiers": "Control", **options})
+        self.links[self.page_of(tab)].click = AsyncMock(side_effect=happen)
+        return await self.run("click", "e1", **{**({"tab": tab} if tab else {}), "modifiers": "Control", **options})
 
-    def asks(self, url=ASKED, disposition="newTab"):
-        self.chrome.emit("Page.frameRequestedNavigation", frameId="opener", disposition=disposition, url=url)
+    def asks(self, url=ASKED, disposition="newTab", tab=None):
+        event = {"frameId": "opener", "disposition": disposition, "url": url}
+        self.chromes[self.page_of(tab or self.tab)].emit("Page.frameRequestedNavigation", **event)
 
-    def opens(self, tab):
-        self.open.append({"targetId": tab, "type": "page", "url": ""})
-        self.chrome.emit("Target.targetCreated", targetInfo=self.open[-1])
+    def _tell_all(self, event, **params):
+        for chrome in self.chromes.values():
+            chrome.emit(event, **params)
+
+    def opens(self, tab, **info):
+        self.open.append({"targetId": tab, "type": "page", "url": "", **info})
+        self._tell_all("Target.targetCreated", targetInfo=self.open[-1])
+
+    def opens_popup(self, tab):
+        self.opens(tab, openerId="opener")
 
     def shows(self, tab, url):
-        self.chrome.emit("Target.targetInfoChanged", targetInfo={"targetId": tab, "type": "page", "url": url})
+        self._tell_all("Target.targetInfoChanged", targetInfo={"targetId": tab, "type": "page", "url": url})
 
     def closes(self, tab):
         self.open = [info for info in self.open if info["targetId"] != tab]
-        self.chrome.emit("Target.targetDestroyed", targetId=tab)
+        self._tell_all("Target.targetDestroyed", targetId=tab)
 
-    def arrives(self, tab, url, asked=None):
+    def arrives(self, tab, url, asked=None, history=None):
         """Its page is there. Chrome's history says that `asked` was asked for, and that `url` came."""
         page = self.arrived[tab] = _fake_page(url)
         page.context, page.wait_for_load_state = self.context, AsyncMock()
-        cdp = self.histories[page] = FakeCdp()
+        cdp = self.new_tabs[page] = FakeCdp()
         info = {"targetId": tab, "url": url}
+        if history is None:
+            history = [{"userTypedURL": url if asked is None else asked, "url": url}]
         cdp.send = AsyncMock(
             side_effect=lambda method: {
                 "Target.getTargetInfo": {"targetInfo": info},
                 "Target.getTargets": {"targetInfos": self.open},
-                "Page.getNavigationHistory": {
-                    "currentIndex": 0,
-                    "entries": [{"userTypedURL": url if asked is None else asked, "url": url}],
-                },
+                "Page.getNavigationHistory": {"currentIndex": 0, "entries": history},
             }[method]
         )
         self.session._on_page(page)
@@ -819,7 +833,7 @@ FINAL = f"{SITE}/final"
 async def test_a_tab_that_our_ctrl_click_opened_is_ours(host_chrome, way, disposition):
     reply = await host_chrome.click(("asks", ASKED, disposition), ("opens", "t"), *way)
     assert reply["success"] is True and "### New tab" in reply["output"], reply
-    assert (host_chrome.session.page is host_chrome.arrived["t"]) is not bool(host_chrome.tab)
+    assert (host_chrome.session.page is host_chrome.arrived["t"]) is (host_chrome.tab is None)
     assert await host_chrome.is_ours("t")
 
 
@@ -829,9 +843,13 @@ async def test_a_tab_that_our_ctrl_click_opened_is_ours(host_chrome, way, dispos
         [("shows", "t", FINAL), ("arrives", "t", FINAL)],
         # The person's link redirects to the address that ours has.
         [("shows", "t", ASKED), ("arrives", "t", ASKED, FINAL)],
+        # So does this one, and then that page gives itself another address.
+        [("shows", "t", ASKED), ("arrives", "t", f"{ASKED}?clean", FINAL)],
+        # Or Chrome does not say what was asked for.
+        [("shows", "t", ASKED), ("arrives", "t", ASKED, None, [])],
         [("arrives", "t", "")],
     ],
-    ids=["another page", "a redirect to the same page", "no address"],
+    ids=["another page", "a redirect", "a redirect to a page that renames itself", "no history", "no address"],
 )
 async def test_a_tab_that_the_person_opened_while_we_clicked_is_the_hosts(host_chrome, way):
     await host_chrome.click(("asks",), ("opens", "t"), *way)
@@ -862,6 +880,93 @@ async def test_the_second_tab_at_once_is_the_hosts_whatever_its_address(host_chr
     both = [("opens", "t"), ("opens", "u"), ("shows", "t", FINAL), ("shows", "u", ASKED)]
     await host_chrome.click(("asks",), *both, ("arrives", "u", ASKED), ("arrives", "t", FINAL))
     assert not await host_chrome.is_ours("u")
+
+
+async def test_a_click_that_asked_for_no_address_proves_nothing(host_chrome):
+    await host_chrome.click(("asks", ""), ("opens", "t"), ("arrives", "t", ""))
+    assert not await host_chrome.is_ours("t")
+
+
+async def test_a_tab_that_took_the_place_of_another_address_still_casts_doubt(host_chrome):
+    """Chrome blocks the second tab that the click asks for, so the click takes its own tab for that one."""
+    both = [event for tab in ("person", "ours") for event in [("shows", tab, ASKED), ("arrives", tab, ASKED)]]
+    await host_chrome.click(("asks",), ("asks", FINAL), ("opens", "person"), ("opens", "ours"), *both)
+    assert not await host_chrome.is_ours("person")
+
+
+async def _settle():
+    for _ in range(30):
+        await asyncio.sleep(0)
+
+
+@pytest.fixture(params=["first", "last"])
+async def two_callers(request, monkeypatch, no_page_info):
+    """Two named tabs, of which `a` hears of every new tab first or last."""
+    names = ["a", "b"] if request.param == "first" else ["b", "a"]
+    chrome = await HostChrome(monkeypatch).attach(names[0])
+    await chrome.add_tab(names[1])
+    return chrome
+
+
+@pytest.mark.parametrize("shown", [True, False])
+async def test_a_tab_that_another_callers_click_took_still_casts_doubt(two_callers, shown):
+    """The person's tab comes first, so `a` takes that one, and `b` the tab of `a`."""
+    a = asyncio.create_task(two_callers.click(("asks", ASKED, "newTab", "a"), ("opens", "person"), tab="a"))
+    await _settle()
+    b = asyncio.create_task(two_callers.click(("asks", FINAL, "newTab", "b"), ("opens", "of a"), tab="b"))
+    await _settle()
+    two_callers.shows("person", ASKED)
+    if shown:
+        two_callers.shows("of a", ASKED)
+    two_callers.arrives("person", ASKED)
+    await _settle()
+    two_callers.arrives("of a", ASKED)
+    await asyncio.wait_for(asyncio.gather(a, b), 5)
+    assert not await two_callers.is_ours("person")
+
+
+@pytest.mark.parametrize("address", [ASKED, FINAL], ids=["the same address", "another address"])
+async def test_two_callers_who_click_at_once_both_get_their_tab(two_callers, address):
+    a = asyncio.create_task(two_callers.click(("asks", ASKED, "newTab", "a"), ("opens", "of a"), tab="a"))
+    await _settle()
+    b = asyncio.create_task(two_callers.click(("asks", address, "newTab", "b"), ("opens", "of b"), tab="b"))
+    await _settle()
+    two_callers.shows("of a", ASKED)
+    two_callers.shows("of b", address)
+    two_callers.arrives("of a", ASKED)
+    two_callers.arrives("of b", address)
+    await asyncio.wait_for(asyncio.gather(a, b), 5)
+    assert (await two_callers.run("detach"))["success"] is True
+    assert [two_callers.arrived[tab].close.await_count for tab in ("of a", "of b")] == [1, 1]
+
+
+async def test_a_click_does_not_take_the_persons_tab_for_its_new_tab(host_chrome):
+    reply = await host_chrome.click(("asks",), ("opens", "t"), ("shows", "t", FINAL), ("arrives", "t", FINAL))
+    assert reply["success"] is True
+    assert FINAL not in reply["output"] and "run `tab-list`" in reply["output"], reply
+
+
+async def test_a_click_waits_on_for_its_own_tab_when_the_persons_came_first(host_chrome):
+    click = asyncio.create_task(
+        host_chrome.click(("asks", FINAL), ("asks",), ("opens", "person"), ("opens", "ours"), ("shows", "ours", ASKED))
+    )
+    await _settle()
+    host_chrome.shows("person", f"{SITE}/theirs")
+    host_chrome.arrives("person", f"{SITE}/theirs")
+    await _settle()
+    host_chrome.arrives("ours", ASKED)
+    reply = await asyncio.wait_for(click, 5)
+    assert ASKED in reply["output"], reply
+    assert await host_chrome.is_ours("ours")
+
+
+async def test_a_popup_that_names_its_opener_needs_no_look_at_its_history(host_chrome):
+    way = [("opens_popup", "t"), ("shows", "t", ASKED), ("arrives", "t", ASKED)]
+    await host_chrome.click(*way)
+    page = host_chrome.arrived["t"]
+    asked = [call.args[0] for call in host_chrome.new_tabs[page].send.await_args_list]
+    assert "Target.getTargetInfo" in asked and "Page.getNavigationHistory" not in asked
+    assert await host_chrome.is_ours("t")
 
 
 async def test_a_tab_that_comes_after_the_click_gave_up_is_still_ours(host_chrome):
