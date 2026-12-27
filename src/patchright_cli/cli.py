@@ -1441,9 +1441,10 @@ COMMAND_SPECS: dict[str, dict] = {
     },
     # Codegen
     "codegen": {
-        "usage": "codegen [file]",
+        "usage": "codegen",
         "summary": "Start recording interactions",
-        "examples": ["codegen", "codegen flow.sh"],
+        "examples": ["codegen"],
+        "extra_args_hint": "help: name the file when you stop: `codegen-stop <file>`",
     },
     "codegen-stop": {
         "usage": "codegen-stop [file]",

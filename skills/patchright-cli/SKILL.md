@@ -635,7 +635,7 @@ profile-delete <name>                   # Delete a named profile
 show [--annotate] [--wait] [--no-open]  # Open session dashboard
 
 # Codegen
-codegen [file]                          # Start recording interactions
+codegen                                 # Start recording interactions
 codegen-stop [file]                     # Stop recording and save script
 
 # Setup

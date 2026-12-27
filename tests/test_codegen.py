@@ -144,3 +144,12 @@ async def test_a_config_file_puts_nothing_in_a_recorded_line_that_the_cli_refuse
 
 def test_every_recorded_command_has_its_flags_listed():
     assert _CODEGEN_RECORDABLE | {"open"} <= cli.COMMAND_SPECS.keys()
+
+
+def test_codegen_takes_no_file_name_and_says_where_it_goes(monkeypatch, capsys):
+    monkeypatch.setattr(sys, "argv", ["patchright-cli", "codegen", "flow.sh"])
+    with pytest.raises(SystemExit) as stopped:
+        cli.main()
+
+    assert stopped.value.code == 2
+    assert "codegen-stop <file>" in capsys.readouterr().out
