@@ -35,6 +35,10 @@ class FakeCdp:
     def on(self, event, handler):
         self.handlers[event] = handler
 
+    def remove_listener(self, event, handler):
+        if self.handlers.get(event) == handler:
+            del self.handlers[event]
+
     def emit(self, event, **params):
         self.handlers[event](params)
 

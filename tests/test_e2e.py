@@ -449,23 +449,49 @@ class TestOpen:
 
 @pytest.fixture
 def file_on_load():
-    """`/` goes to a file while it loads, `/late` answers after 2 s, and `/image` waits 2 s for its image."""
+    """`/` goes to a file while it loads, `/late` answers after 2 s, and `/image` waits 2 s for its image.
+
+    `/bare` and `/bare-204` leave before their body begins, `/svg` has none, and `/stream` sends its body 2 s late.
+    """
 
     class Site(SimpleHTTPRequestHandler):
         def log_message(self, *_args) -> None:
             pass
 
         def do_GET(self) -> None:
+            if self.path == "/204":
+                self.send_response(204)
+                self.end_headers()
+                return
+            if self.path == "/stream":
+                self.send_response(200)
+                self.send_header("Content-Type", "text/html")
+                self.end_headers()
+                self.wfile.write(b"<title>stream</title>" + b" " * 2048)
+                self.wfile.flush()
+                time.sleep(2)
+                self.wfile.write(b"<button>late body</button>")
+                return
             file = self.path == "/file.zip"
+            svg = self.path == "/svg"
             body = {
                 "/": b"<title>page</title><p>hi</p><script>location.href = '/file.zip'</script>",
                 "/late": b"<title>late</title>",
                 "/image": b"<title>image</title><img src=/slow.png>",
+                "/bare": b"<title>page</title><script>location.href = '/file.zip'</script>",
+                "/bare-204": b"<title>page</title><script>location.href = '/204'</script>",
+                "/svg": b"<svg xmlns='http://www.w3.org/2000/svg'/>",
+                "/moved": b"<body><button>go</button><script>onload = () => { const div = "
+                b"document.createElement('div'); document.documentElement.append(div); div.append(document.body) }"
+                b"</script>",
+                "/shadow": b"<body><button>go</button><script>onload = () => { const div = "
+                b"document.createElement('div'); document.documentElement.append(div); "
+                b"div.attachShadow({mode: 'open'}).append(document.body) }</script>",
             }.get(self.path, b"zip")
             if self.path in ("/late", "/slow.png"):
                 time.sleep(2)
             self.send_response(200)
-            self.send_header("Content-Type", "application/zip" if file else "text/html")
+            self.send_header("Content-Type", "application/zip" if file else "image/svg+xml" if svg else "text/html")
             if file:
                 self.send_header("Content-Disposition", "attachment; filename=file.zip")
             self.send_header("Content-Length", str(len(body)))
@@ -476,6 +502,142 @@ def file_on_load():
         threading.Thread(target=server.serve_forever, daemon=True).start()
         yield f"http://127.0.0.1:{server.server_port}/"
         server.shutdown()
+
+
+def _outcome(reply: dict) -> tuple[bool, str]:
+    return reply["success"], reply["output"]
+
+
+@pytest.fixture
+def error_site():
+    """Yields a site and an address nothing listens on. `/js` goes there as it loads, and so does `/once` after
+    its first visit."""
+    with socket.socket() as free:
+        free.bind(("127.0.0.1", 0))
+        dead = f"http://127.0.0.1:{free.getsockname()[1]}/"
+    leaves = f"<title>js</title><p>hi</p><script>location.href = '{dead}'</script>"
+    pages = {
+        "/js": leaves,
+        "/iframe": f"<title>iframe</title><iframe src='{dead}'></iframe>",
+        "/cancel": f"<title>cancel</title><script>location.href = '{dead}'; location.href = '/ok'</script>",
+        "/links": f"<title>links</title><a href='{dead}'>same</a> <a href='/moved'>redirected</a> "
+        f"<a href='{dead}' target='_blank'>blank</a> <a href='{dead}' target='inner'>framed</a>"
+        "<iframe name='inner'></iframe>",
+    }
+    visits = []
+
+    class Site(SimpleHTTPRequestHandler):
+        def log_message(self, *_args) -> None:
+            pass
+
+        def do_GET(self) -> None:
+            body = pages.get(self.path, f"<title>{self.path[1:]}</title>")
+            if self.path == "/once":
+                visits.append(self.path)
+                body = leaves if len(visits) > 1 else body
+            if self.path == "/moved":
+                self.send_response(302)
+                self.send_header("Location", dead)
+                self.end_headers()
+                return
+            self.send_response(200)
+            self.send_header("Content-Type", "text/html")
+            if self.path == "/file":
+                self.send_header("Content-Disposition", "attachment; filename=error-site.csv")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body.encode())
+
+    with ThreadingHTTPServer(("127.0.0.1", 0), Site) as server:
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+        yield f"http://127.0.0.1:{server.server_port}", dead
+        server.shutdown()
+
+
+@pytest.mark.e2e
+class TestErrorPage:
+    """A page arrives and its script goes to an address that fails: the command said it worked (#90)."""
+
+    @pytest.fixture
+    def session(self, daemon):
+        options = {"session": "error-e2e", "profile": f"error-e2e-{daemon}"}
+        yield options
+        _cmd(daemon, "close", options=options)
+
+    def test_every_navigation_fails_with_the_address_and_the_reason(self, daemon, error_site, session):
+        site, dead = error_site
+        failed = (False, f"Error: net::ERR_CONNECTION_REFUSED at {dead}")
+
+        assert _outcome(_cmd(daemon, "open", [f"{site}/js"], session)) == failed
+        assert "error-e2e" not in _cmd(daemon, "list")["output"]
+
+        for page in ("/once", "/two"):
+            assert _cmd(daemon, "open", [site + page], session)["success"] is True
+        assert _outcome(_cmd(daemon, "go-back", options=session)) == failed
+        assert _cmd(daemon, "goto", [f"{site}/three"], session)["success"] is True
+        assert _outcome(_cmd(daemon, "goto", [f"{site}/js"], session)) == failed
+        # The error page is not in the history: back is the page before the last one that loaded.
+        assert "- Page Title: two" not in _cmd(daemon, "go-forward", options=session).get("output", "")
+        assert _outcome(_cmd(daemon, "open", [f"{site}/js"], session)) == failed
+        assert _outcome(_cmd(daemon, "open", [f"{site}/js"], {**session, "tab": "named"})) == failed
+        assert _outcome(_cmd(daemon, "tab-new", [f"{site}/js"], session)) == failed
+
+    def test_reload_and_go_forward_fail_too(self, daemon, error_site, session):
+        site, dead = error_site
+        failed = (False, f"Error: net::ERR_CONNECTION_REFUSED at {dead}")
+        assert _cmd(daemon, "open", [f"{site}/one"], session)["success"] is True
+        assert _cmd(daemon, "goto", [f"{site}/once"], session)["success"] is True
+        assert _outcome(_cmd(daemon, "reload", options=session)) == failed
+        assert _cmd(daemon, "goto", [f"{site}/one"], session)["success"] is True
+        assert _outcome(_cmd(daemon, "go-back", options=session)) == failed
+        assert _cmd(daemon, "goto", [f"{site}/two"], session)["success"] is True
+        assert _cmd(daemon, "go-back", options=session)["success"] is True
+        assert _outcome(_cmd(daemon, "go-back", options=session)) == failed
+
+    def test_what_still_succeeds(self, daemon, error_site, session):
+        site, _ = error_site
+        assert _cmd(daemon, "open", [f"{site}/iframe"], session)["success"] is True
+        reply = _cmd(daemon, "goto", [f"{site}/cancel"], session)
+        assert reply["success"] is True and "- Page Title: ok" in reply["output"], reply
+        assert _cmd(daemon, "goto", [f"{site}/js"], session)["success"] is False
+        reply = _cmd(daemon, "goto", [f"{site}/fine"], session)
+        assert reply["success"] is True and "- Page Title: fine" in reply["output"], reply
+
+    def test_a_click_on_a_link_to_a_dead_address_fails_too(self, daemon, error_site, session):
+        site, dead = error_site
+        failed = f"Error: net::ERR_CONNECTION_REFUSED at {dead}"
+
+        def click(name, **tab):
+            options = {**session, **tab}
+            found = _cmd(daemon, "find", options={**options, "role": "link", "name": name, "exact": True})
+            return _outcome(_cmd(daemon, "click", [found["data"][0]["ref"]], options))
+
+        assert _cmd(daemon, "open", [f"{site}/one"], session)["success"] is True
+        for name in ("same", "redirected"):
+            assert _cmd(daemon, "goto", [f"{site}/links"], session)["success"] is True
+            assert click(name) == (False, failed)
+            # The error page is not in the history: back is the page before the links.
+            assert "- Page Title: one" in _cmd(daemon, "go-back", options=session)["output"]
+
+        assert _cmd(daemon, "goto", [f"{site}/links"], session)["success"] is True
+        assert click("framed")[0] is True
+        new_tab = (False, f"{failed}\nhelp: the click opened a new tab; run `tab-list`")
+        assert _cmd(daemon, "open", [f"{site}/links"], {**session, "tab": "named"})["success"] is True
+        assert click("blank", tab="named") == new_tab
+        assert _cmd(daemon, "title", options={**session, "tab": "named"})["output"] == "links"
+        assert click("blank") == new_tab
+
+    def test_a_file_saved_on_the_error_page_leaves_the_history_alone(self, daemon, error_site, session):
+        site, _ = error_site
+        assert _cmd(daemon, "open", [f"{site}/one"], session)["success"] is True
+        assert _cmd(daemon, "goto", [f"{site}/two"], session)["success"] is True
+        assert _cmd(daemon, "goto", [f"{site}/js"], session)["success"] is False
+        saved = _cmd(daemon, "goto", [f"{site}/file"], session)
+        assert saved["success"] is True, saved
+        Path(re.search(r"- Saved to (.+\.csv)", saved["output"])[1]).unlink()
+        assert "- Page Title: one" in _cmd(daemon, "go-back", options=session)["output"]
+        assert "- Page Title: two" in _cmd(daemon, "go-forward", options=session)["output"]
+        assert _cmd(daemon, "go-forward", options=session)["success"] is False
 
 
 @pytest.mark.e2e
@@ -498,6 +660,47 @@ class TestFileOnLoad:
             Path(saved[1]).unlink()
         finally:
             _cmd(daemon, "close", options={"tab": "file-on-load"})
+
+    @pytest.mark.parametrize("page", ["bare", "bare-204", "svg"])
+    def test_a_page_without_a_body_is_not_waited_for(self, daemon, file_on_load, page):
+        """The snapshot after it waited 30 s for one."""
+        tab = {"tab": "no-body"}
+        assert _cmd(daemon, "open", ["about:blank"], tab)["success"] is True
+        try:
+            started = time.monotonic()
+            reply = _cmd(daemon, "goto", [file_on_load + page], tab)
+            assert reply["success"] is True and time.monotonic() - started < 10, reply
+            if page == "bare":
+                saved = re.search(r"- Saved to (.+file.*\.zip)", reply["output"])
+                assert saved, reply["output"]
+                Path(saved[1]).unlink()
+        finally:
+            _cmd(daemon, "close", options=tab)
+
+    @pytest.mark.parametrize("page", ["moved", "shadow"])
+    def test_a_body_moved_under_another_element_is_still_read(self, daemon, file_on_load, page):
+        """`document.body` is null there, while the snapshot's own `body` selector still finds it."""
+        tab = {"tab": "moved-body"}
+        assert _cmd(daemon, "open", ["about:blank"], tab)["success"] is True
+        try:
+            reply = _cmd(daemon, "goto", [file_on_load + page], tab)
+            assert 'button "go"' in Path(reply["snapshot_path"]).read_text(encoding="utf-8"), reply
+        finally:
+            _cmd(daemon, "close", options=tab)
+
+    def test_a_body_that_is_still_coming_is_waited_for(self, daemon, file_on_load):
+        tab = {"tab": "stream"}
+        assert _cmd(daemon, "open", ["about:blank"], tab)["success"] is True
+        try:
+            leave = f"setTimeout(() => location.href = '{file_on_load}stream')"
+            assert _cmd(daemon, "eval", [leave], tab)["success"] is True
+            time.sleep(0.5)
+            loading = _cmd(daemon, "eval", ["[document.title, !!document.body]"], tab)
+            assert json.loads(loading["output"]) == ["stream", False]
+            reply = _cmd(daemon, "snapshot", options=tab)
+            assert "late body" in Path(reply["snapshot_path"]).read_text(encoding="utf-8")
+        finally:
+            _cmd(daemon, "close", options=tab)
 
     def test_a_held_goto_does_not_take_the_page_before_for_its_own(self, daemon, file_on_load):
         session = {"session": "debugger-load-e2e"}
@@ -1642,12 +1845,51 @@ class TestLinkClicks:
             self.wait_for_tabs(self.press_button(name, **tab) + 1)
             assert self.title() == title
 
-    def press_button(self, name, **tab):
+    def button(self, name, **options):
+        tab = {"tab": options["tab"]} if "tab" in options else {}
+        ref = self.run("find", role="button", name=name, exact=True, **tab)["data"][0]["ref"]
+        reply = self.run("click", ref, **options)
+        assert reply["success"] is True, reply
+        return reply["output"]
+
+    def press_button(self, name, **options):
         """Click a button that opens a window. Returns how many tabs there were before."""
         before = len(self.tabs())
-        ref = self.run("find", role="button", name=name, exact=True, **tab)["data"][0]["ref"]
-        assert self.run("click", ref, **tab)["success"] is True
+        self.button(name, **options)
         return before
+
+    @pytest.mark.parametrize(("name", "path"), [("window", "popup"), ("detached", "popup"), ("lazy", "blank")])
+    def test_the_reply_names_a_window_that_a_button_opens(self, name, path):
+        """Only a link's new tab was listed (#86)."""
+        output = self.button(name)
+        assert f"### New tab\n- [1] {self.site}/{path}\n- You are now on it; run `tab-select 0`" in output
+        assert self.title() == path
+
+    def test_a_named_tabs_button_lists_its_window_and_stays(self):
+        self.run("open", self.site, tab="inbox")
+        output = self.button("window", tab="inbox")
+        assert (
+            f"- [2] {self.site}/popup\n- This tab stays on its page; run `goto <url>` to open that address here"
+            in output
+        )
+        assert [self.title(), self.title(tab="inbox")] == ["links", "links"]
+        assert self.run("adopt", "2", tab="report")["success"] is True
+        assert self.title(tab="report") == "popup"
+        self.run("close", tab="report")
+
+    def test_a_button_still_lists_its_window_after_the_page_moved_to_another_site(self):
+        self.run("goto", self.site.replace("127.0.0.1", "localhost"))
+        assert "### New tab" in self.button("window")
+        self.run("tab-select", "0")
+        self.run("goto", self.site)
+        assert f"- [2] {self.site}/popup" in self.button("window")
+
+    def test_a_button_does_not_wait_long_for_a_window_that_never_arrives(self):
+        self.run("eval", "document.querySelector('button').onclick = () => window.open('/204')")
+        started = time.monotonic()
+        output = self.button("push")
+        assert "- A new window has not loaded yet; run `tab-list`" in output
+        assert 4 < time.monotonic() - started < 9
 
     def wait_for_tabs(self, count):
         deadline = time.monotonic() + 5
@@ -1657,7 +1899,8 @@ class TestLinkClicks:
 
     def test_a_window_that_loads_after_its_named_tab_closed_does_not_move_the_default_tab(self, links_requests):
         self.run("open", self.site, tab="inbox")
-        self.press_button("lazy", tab="inbox")
+        # The click gives up before the window has answered.
+        self.press_button("lazy", tab="inbox", **{"timeout-navigation": 200})
         assert links_requests.wait_for("/blank")
         assert self.run("close", tab="inbox")["success"] is True
         assert self.tabs() == ["/"]  # the window has not answered yet
@@ -1675,7 +1918,7 @@ class TestLinkClicks:
     def test_a_window_that_loads_after_the_default_page_closed_is_the_default_callers(self, links_requests):
         self.run("open", self.site, tab="inbox")
         self.run("tab-new", self.site)
-        self.press_button("lazy")
+        self.press_button("lazy", **{"timeout-navigation": 200})
         assert links_requests.wait_for("/blank")
         assert self.run("tab-close")["success"] is True
         self.wait_for_tabs(3)

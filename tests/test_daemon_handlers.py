@@ -25,6 +25,8 @@ def mock_state():
 def mock_session():
     session = MagicMock(spec=Session)
     session.link_clicks = LinkClicks()
+    # No click here opens a window.
+    session.link_clicks.discovery = AsyncMock(return_value=(MagicMock(), "opener"))
     session.take_downloads = MagicMock(return_value=[])
     session.name = "default"
     session.browser_ended = False

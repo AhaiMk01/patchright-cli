@@ -1,4 +1,4 @@
-"""Click a link and wait for what the click started.
+"""Click and wait for what the click started: a link's next page, or a window that the click opened.
 
 Chrome says over CDP what a click does before any server answers: `frameRequestedNavigation` when a frame or
 a new tab goes somewhere, `targetCreated` when a tab opens, and nothing when the page cancelled the click.
@@ -57,6 +57,39 @@ class LinkClicks:
         self.late: set[str] = set()
         # Also by target id, the page whose click opened the tab, kept after the click gave up.
         self.opened_from: weakref.WeakValueDictionary[str, object] = weakref.WeakValueDictionary()
+        # The task that sets up each page's discovery session. It stays once it has succeeded.
+        self._discovering: weakref.WeakKeyDictionary[object, asyncio.Task] = weakref.WeakKeyDictionary()
+
+    async def discovery(self, page) -> tuple:
+        """A CDP session that reports the tabs that open, and the target id of `page`.
+
+        It is made once and stays as long as the page, so that a click that opens nothing costs nothing.
+        """
+        setting_up = self._discovering.get(page)
+        if setting_up is None:
+            setting_up = self._discovering[page] = asyncio.create_task(self._discover(page))
+        # Shielded: other clicks may wait for the same one.
+        return await asyncio.shield(setting_up)
+
+    async def _discover(self, page) -> tuple:
+        this = asyncio.current_task()
+
+        def forget(*_) -> None:
+            if self._discovering.get(page) is this:
+                del self._discovering[page]
+
+        cdp = None
+        try:
+            cdp = await page.context.new_cdp_session(page)
+            cdp.on("close", forget)
+            opener = await target_id(cdp)
+            await cdp.send("Target.setDiscoverTargets", {"discover": True})
+        except BaseException:
+            forget()
+            if cdp is not None:
+                detach_soon(cdp)
+            raise
+        return cdp, opener
 
     def turn_on(self, page) -> _Turn:
         return self._pages.setdefault(page, _Turn())
@@ -88,9 +121,9 @@ class LinkClicks:
 class LinkClick:
     """One click on a link in `page`."""
 
-    def __init__(self, page, clicks: LinkClicks, *, named: bool, new_tab: bool = False) -> None:
+    def __init__(self, page, clicks: LinkClicks, *, named: bool | None, new_tab: bool = False) -> None:
         self.page = page
-        # Whether a named tab clicked. The default tab does not follow such a click.
+        # Whether a named tab clicked. The default tab does not follow such a click. None leaves that to the opener.
         self.named = named
         # The page of the tab it opened, and whether the default tab moved to it.
         self.tab = None
@@ -159,7 +192,10 @@ class LinkClick:
             for target_id in self._tabs_opening:
                 if self._clicks.tabs.pop(target_id, None) is not None and self.named:
                     self._clicks.late.add(target_id)
-            detach_soon(*self._cdp)
+            self._unwatch()
+
+    def _unwatch(self) -> None:
+        detach_soon(*self._cdp)
 
     def tab_ready(self, page) -> None:
         """The Session has taken in `page`, a tab this click opened."""
@@ -307,6 +343,39 @@ class LinkClick:
         self._frames.clear()
         self._tabs_requested = 0
         self._changed.set()
+
+
+class PlainClick(LinkClick):
+    """One click that follows no link. It waits only for a window opened during it, such as with `window.open`.
+
+    Navigations are left to Playwright's own wait, and whose tab the window is stays with its opener.
+    """
+
+    def __init__(self, page, clicks: LinkClicks) -> None:
+        super().__init__(page, clicks, named=None)
+        self._listening: list = []
+
+    async def _watch(self, _frame):
+        # Without a watch the click still goes ahead, and only its window is not listed.
+        with contextlib.suppress(Exception):
+            cdp, self._page_target = await self._clicks.discovery(self.page)
+            for event, handler in (
+                ("Target.targetCreated", self._on_target_created),
+                ("Target.targetDestroyed", self._on_target_destroyed),
+            ):
+                cdp.on(event, handler)
+                self._listening.append((cdp, event, handler))
+
+    async def _settle(self, _clicked) -> None:
+        # Chrome reports a window before it finishes the click that opened it. A later one is not this click's.
+        self._settled = True
+
+    def _owns_events(self) -> bool:
+        return not self._settled and super()._owns_events()
+
+    def _unwatch(self) -> None:
+        for cdp, event, handler in self._listening:
+            cdp.remove_listener(event, handler)
 
 
 def detach_soon(*sessions) -> None:

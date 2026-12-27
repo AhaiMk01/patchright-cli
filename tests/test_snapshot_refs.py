@@ -8,6 +8,7 @@ import pytest
 
 from patchright_cli import daemon
 from patchright_cli.daemon import DaemonState, Session, Tab, handle_command
+from patchright_cli.link_click import LinkClicks
 
 RAW = '- generic [active] [ref=e1]:\n  - button "Go" [ref=e2]\n  - combobox "Color" [ref=e3]:\n    - option "Red"\n'
 
@@ -24,6 +25,8 @@ def state():
 @pytest.fixture
 def session(state):
     session = MagicMock(spec=Session)
+    session.link_clicks = LinkClicks()
+    session.link_clicks.discovery = AsyncMock(return_value=(MagicMock(), "opener"))
     session.take_downloads = MagicMock(return_value=[])
     session.name = "default"
     session.pages = []
