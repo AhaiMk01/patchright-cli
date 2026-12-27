@@ -27,6 +27,9 @@ class _Page:
     def remove_listener(self, event, handler):
         self._handlers.get(event, []).remove(handler)
 
+    def listens_to(self, event) -> bool:
+        return bool(self._handlers.get(event))
+
     def is_closed(self) -> bool:
         return False
 
@@ -981,7 +984,8 @@ async def test_a_command_stays_on_its_page_until_tab_new_has_loaded_its_url(fail
 
 
 @pytest.mark.asyncio
-async def test_detach_closes_our_popup_that_has_only_just_arrived():
+@pytest.mark.parametrize("ticks", [0, 1], ids=["at once", "later"])
+async def test_detach_closes_our_popup_that_has_only_just_arrived(ticks):
     ours, popup = _Page("https://ours.test"), _Page("https://popup.test")
     session = Session("default", MagicMock(), [ours], attached(host=True), own_pages=[ours])
     await session.setup_listeners()
@@ -994,11 +998,10 @@ async def test_detach_closes_our_popup_that_has_only_just_arrived():
 
     session.context.new_cdp_session = new_cdp_session
     _page_event_handler(session)(popup)
-    await asyncio.sleep(0)
-    detaching = asyncio.ensure_future(session.detach())
-    await asyncio.sleep(0)
-    answer.set()
-    await detaching
+    for _ in range(ticks):
+        await asyncio.sleep(0)
+    asyncio.get_running_loop().call_later(0.01, answer.set)
+    await session.detach()
     popup.close.assert_awaited_once()
 
 
@@ -1223,6 +1226,14 @@ async def test_the_default_tab_goes_to_a_new_tab_whose_page_comes_late():
     late.title.return_value = "late"
     late.fire("framenavigated")
     assert (await _run(state, "title"))["output"] == "late"
+    assert not late.listens_to("framenavigated")
+
+
+@pytest.mark.asyncio
+async def test_a_new_tab_that_has_its_address_is_not_listened_to_for_one():
+    _, session, (mine,) = await _state("https://mine.test")
+    popup = await _popup(session, mine, "https://popup.test")
+    assert session.page is popup and not popup.listens_to("framenavigated")
 
 
 @pytest.mark.asyncio

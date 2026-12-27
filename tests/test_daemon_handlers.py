@@ -1606,6 +1606,31 @@ async def test_console_does_not_reuse_capture_after_the_page_closed(mock_state):
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("when", ["while it starts", "afterwards"])
+async def test_a_crash_ends_the_console_capture_of_its_page(when):
+    """Also when the page then cannot be closed, so that Chrome never reports it closed."""
+    page, cdp = _console_page()
+    page.close = AsyncMock(side_effect=RuntimeError("Page.close: Target crashed"))
+    session = Session("default", page.context, [page])
+    await session.setup_listeners()
+
+    async def crash(*_):
+        for call in page.on.call_args_list:
+            if call.args[0] == "crash":
+                call.args[1](page)
+
+    if when == "while it starts":
+        cdp.send.side_effect = crash
+    assert await session.start_console_capture() is (when == "afterwards")
+    if when == "afterwards":
+        await crash()
+
+    assert session._console_sessions == {}
+    cdp.on.call_args.args[1]({"type": "log", "args": [{"value": "late"}]})
+    assert session.console_messages == []
+
+
+@pytest.mark.asyncio
 async def test_console_reports_capture_failure_and_retries_next_call(mock_state):
     page, cdp = _console_page()
     page.context.new_cdp_session = AsyncMock(side_effect=RuntimeError("Target page has been closed"))
@@ -1768,9 +1793,13 @@ async def test_console_detaches_failed_cdp_and_ignores_replayed_messages():
 async def test_console_page_closing_during_enable_is_detached_and_not_retained():
     page, cdp = _console_page()
     session = Session("default", page.context, [page])
+    await session.setup_listeners()
 
     async def enable(_):
         page.is_closed.return_value = True
+        for call in page.on.call_args_list:
+            if call.args[0] == "close":
+                call.args[1](page)
 
     cdp.send.side_effect = enable
     assert not await session.start_console_capture()

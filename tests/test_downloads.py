@@ -345,7 +345,8 @@ async def test_a_download_from_before_no_downloads_is_still_saved(tmp_path, monk
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("flag", [True, False], ids=["no-downloads", "plain"])
-async def test_a_popup_takes_downloads_as_its_opener_does(tmp_path, flag):
+@pytest.mark.parametrize("ticks", [0, 1], ids=["at once", "later"])
+async def test_a_popup_takes_downloads_as_its_opener_does(tmp_path, flag, ticks):
     """Also a download that starts before the daemon knows which page opened the popup."""
     page, popup = _site(), _site("https://site.example/popup")
     state, _, arrive = await _browser(page)
@@ -358,7 +359,8 @@ async def test_a_popup_takes_downloads_as_its_opener_does(tmp_path, flag):
 
     popup.opener = opener
     arrive(popup)
-    await asyncio.sleep(0)
+    for _ in range(ticks):
+        await asyncio.sleep(0)
     item = popup.download("f.zip", b"zip")
     known.set()
     reply = await _run(state, tmp_path, "snapshot")

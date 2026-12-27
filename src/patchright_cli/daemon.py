@@ -341,12 +341,23 @@ class Session:
         page.on("crash", lambda *_: self._on_crash(page))
         page.on("download", self._on_download)
 
-    def _check_address(self, page) -> None:
+    def _follow_once_addressed(self, page) -> None:
+        """Send the default tab to `page` when that has an address. All but a file's tab have one by now."""
         if page.url:
             self.registry.follow(page)
+            return
+
+        def on_navigated(*_):
+            if page.url:
+                page.remove_listener("framenavigated", on_navigated)
+                self.registry.follow(page)
+
+        page.on("framenavigated", on_navigated)
 
     def _on_crash(self, page) -> None:
         self.registry.lost(page)
+        # Chrome reports it closed only if closing it works.
+        self._console_sessions.pop(id(page), None)
         if not self.registry.is_host(page):
             asyncio.ensure_future(self._close_quietly(page))
 
@@ -360,10 +371,11 @@ class Session:
         if page.is_closed():
             self.registry.lost(page)
         else:
+            # Before the task starts: a download or a `detach` can come first.
+            self._placing[page] = asyncio.Event()
             asyncio.ensure_future(self._on_new_page(page))
 
     async def _on_new_page(self, page):
-        self._placing[page] = asyncio.Event()
         link = None
         try:
             opener, link, named = await self._origin_of(page)
@@ -421,9 +433,7 @@ class Session:
             await placing.wait()
         self._inherit_refusal(page, opener)
         if self.registry.place(page, opener, named):
-            # All but a file's tab have an address by now. Should a page still load there, the default tab goes along.
-            page.on("framenavigated", lambda *_: self._check_address(page))
-            self._check_address(page)
+            self._follow_once_addressed(page)
         self._placed(page)
         self._claim_requests(page)
         if not self.registry.is_open(page):
@@ -499,7 +509,7 @@ class Session:
                         if include_startup:
                             self._console_sessions[id(page)] = cdp
                         await cdp.send("Runtime.enable")
-                        if page.is_closed():
+                        if not self.registry.is_open(page):
                             return False
                         self._console_sessions[id(page)] = cdp
                         active = True
@@ -3750,13 +3760,12 @@ async def cmd_mousewheel(
 
 @register("tab-list")
 async def cmd_tab_list(session: Session, page, args: list, options: dict, cwd: str | None, state: DaemonState) -> dict:
-    owners = {id(tab.page): name for name, tab in session.tabs.items() if tab.page is not None}
     lines = ["### Tabs"]
     data = []
     for i, p in enumerate(session.pages):
         active = p is session.page
         marker = " *" if active else ""
-        owner = owners.get(id(p))
+        owner = session.registry.name_of(p)
         label = f" ({owner})" if owner else ""
         try:
             t = await p.title()

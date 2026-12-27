@@ -7,6 +7,7 @@ from unittest.mock import AsyncMock, MagicMock, patch
 import pytest
 
 from patchright_cli.daemon import DaemonState, Launched, Session, handle_command
+from patchright_cli.tabs import TabRegistry
 from tests.ref_helpers import use_refs
 
 
@@ -556,7 +557,8 @@ async def test_tab_list_data(mock_state, mock_session):
     other.url = "https://b.test/"
     other.title = AsyncMock(return_value="B")
     mock_session.pages = [mock_session.page, other]
-    mock_session.tabs = {"default": MagicMock(page=None)}
+    mock_session.registry = TabRegistry(mock_session.pages)
+    mock_session.registry.adopt(other, "inbox")
     mock_state.sessions = {"default": mock_session}
     response = await _run(mock_state, "tab-list")
     assert response["data"] == [
@@ -564,6 +566,7 @@ async def test_tab_list_data(mock_state, mock_session):
         {"index": 1, "title": "B", "url": "https://b.test/", "active": False},
     ]
     assert response["output"].startswith("### Tabs\n  [0] * https://example.com/")
+    assert "\n  [1] (inbox) https://b.test/" in response["output"]
 
 
 def _names(response):
