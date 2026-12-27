@@ -417,3 +417,25 @@ async def test_an_open_whose_browser_closes_while_the_tab_opens_still_replies(la
     reply = await asyncio.wait_for(opening, 5)
 
     assert reply["success"] is False and reply["code"] == "target_closed", reply
+
+
+@pytest.mark.asyncio
+async def test_an_open_sent_during_a_close_keeps_its_profile(launching):
+    """The `close` still running released the new session's claim, and another session could take the profile."""
+    state, launched = launching
+    await _run(state, "open")
+    closing = asyncio.Event()
+
+    async def slow_close():
+        await closing.wait()
+
+    launched[0].close.side_effect = slow_close
+    close = asyncio.ensure_future(_run(state, "close"))
+    await _settle()
+    again = asyncio.ensure_future(_run(state, "open"))
+    await _settle()
+    assert len(launched) == 1, "the new Chrome must wait for the old one"
+    closing.set()
+
+    assert (await close)["success"] is True and (await again)["success"] is True
+    assert list(state.profile_owners.values()) == ["default"]

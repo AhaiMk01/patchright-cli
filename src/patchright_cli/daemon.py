@@ -2060,12 +2060,18 @@ class DaemonState:
         notices.append(f"Replaced stale session '{name}': {why}.")
 
     async def close_session(self, name: str) -> bool:
-        session = self.sessions.pop(name, None)
-        if session is None:
+        if name not in self.sessions:
             return False
-        await session.end()
-        if session.profile is not None:
-            self._release_profile(session.profile)
+        # Held until the old Chrome is gone, so an `open` of this name starts after it,
+        # and the release below cannot drop the new Session's claim on the Profile.
+        lock = self._session_locks.setdefault(name, asyncio.Lock())
+        async with lock:
+            session = self.sessions.pop(name, None)
+            if session is None:
+                return False
+            await session.end()
+            if session.profile is not None:
+                self._release_profile(session.profile)
         return True
 
     async def shutdown(self):
