@@ -744,7 +744,7 @@ class PlainClick(Interaction):
         return None
 
     def _on_navigated(self, event: dict) -> None:
-        if not self.settled:
+        if self._owns_events():
             super()._on_navigated(event)
 
     async def _settle(self, clicked) -> None:

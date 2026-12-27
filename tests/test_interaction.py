@@ -967,6 +967,21 @@ async def test_a_load_that_takes_a_plain_clicks_own_page_takes_the_blame(no_hurr
         assert await asyncio.wait_for(task, 1) is None
 
 
+async def test_a_plain_click_is_not_blamed_for_a_blocked_page_that_another_click_led_to(monkeypatch):
+    """Chrome blocks it before any request, so only its event tells of it, and every click on the page hears that."""
+    monkeypatch.setattr(interaction, "TURN_SECONDS", 0.01)
+    clicks, page = Interactions(), MagicMock()
+    first, second = Plain(clicks, page), Plain(clicks, page)
+    uncovered = asyncio.Event()
+    waiting = asyncio.create_task(first.run(uncovered.wait))
+    await first.settle()
+    blocked = {"id": MAIN, "url": ERROR_PAGE, "unreachableUrl": "chrome-extension://a/x.html"}
+    await second.run(AsyncMock(side_effect=lambda: second.emit("Page.frameNavigated", frame=blocked)))
+    uncovered.set()
+    assert await asyncio.wait_for(waiting, 1) is None
+    assert (first.link.unreachable, second.link.unreachable) == (None, "chrome-extension://a/x.html")
+
+
 async def test_a_load_holds_up_the_next_click_only_until_it_sets_off():
     click = Click()
     async with click.clicks.unwatched(click.page):
