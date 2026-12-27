@@ -584,6 +584,8 @@ def error_site():
             body = pages.get(self.path, f"<title>{self.path[1:]}</title>")
             if self.path in ("/slow", "/leads"):
                 time.sleep(1.5)
+            if self.path == "/hang":
+                time.sleep(6)
             if self.path == "/stream":  # its body ends late, so it stays loading
                 self.send_response(200)
                 self.send_header("Content-Type", "text/html")
@@ -886,6 +888,21 @@ class TestErrorPage:
         succeeded, output = _outcome(do(*command))
         assert not succeeded and output.rstrip("?") == f"Error: net::ERR_CONNECTION_REFUSED at {error_site[1]}", output
 
+    @pytest.mark.parametrize(
+        "command", [["click", "link=go"], ["click", "button=go"], ["hover", "button=over"]], ids=str
+    )
+    def test_a_page_that_chrome_blocks_before_any_request_fails_the_input(self, on, command):
+        """An extension that is not there. Chrome shows its error page, and no request fails."""
+        blocked = f"chrome-extension://{'a' * 32}/x.html"
+        run = on("/one")
+        body = (
+            f"<a href='{blocked}'>go</a><button onclick=\"location.href = '{blocked}'\">go</button>"
+            f"<button onmouseover=\"location.href = '{blocked}'\">over</button>"
+        )
+        assert run("eval", f"document.body.innerHTML = {json.dumps(body)}, 0")["success"] is True
+        reply = run(*command)
+        assert reply["success"] is False and "chrome-extension://" in reply["output"], reply
+
     def test_an_input_waits_for_the_page_it_leads_to(self, on):
         reply = on("/inputs")("select", "combobox=fine", "b")
         assert reply["success"] is True and "- Page Title: slow" in reply["output"], reply
@@ -942,6 +959,19 @@ class TestErrorPage:
         assert run("click", "link=slow link", tab="named")["success"] is True
         assert time.monotonic() - started > 1.4
         assert f"{error_site[0]}/slow" in [tab["url"] for tab in run("tab-list")["data"]]
+
+    def test_a_frame_that_never_answers_hides_no_window_that_fails(self, error_site, on):
+        run = on("/windows", tab="named")
+        assert run("click", "button=open", tab="named")["success"] is True
+        ad = "document.body.append(document.createElement('iframe'))"
+        both = "[...document.links].find(a => a.textContent == 'link').onclick = () => { frames[0].location = '/hang' }"
+        assert run("eval", f"{ad}, {both}, 0", tab="named")["success"] is True
+        reply = run("click", "link=link", tab="named", **{"timeout-navigation": 2000})
+        assert _outcome(reply) == (
+            False,
+            f"Error: net::ERR_CONNECTION_REFUSED at {error_site[1]}\n"
+            "help: the click sent another window there; run `tab-list`",
+        )
 
     def test_a_click_is_not_blamed_for_another_callers_window(self, daemon, error_site, session, on):
         run = on("/windows", tab="one")
@@ -2197,6 +2227,15 @@ LINKS_PAGE = """<title>links</title>
 """
 
 
+ADD_AN_AD = """(() => {
+  const ad = document.createElement('iframe'), hover = document.createElement('button');
+  const select = document.createElement('select');
+  hover.textContent = 'ad'; select.ariaLabel = 'ad'; select.innerHTML = '<option>a<option>b';
+  hover.onmouseover = select.onchange = () => { ad.src = '/hang' };
+  document.body.prepend(hover, select, ad);
+})()"""
+
+
 class Requests(list):
     """The paths a test site was asked for."""
 
@@ -2236,6 +2275,7 @@ def links_site(_links_requests):
                 "/file": "a,b",
                 "/slow-file": "a,b",
                 "/closes": "<title>closes</title><script>window.close()</script>",
+                "/leads-to-hang": "<title>leads</title><script>location.href = '/hang'</script>",
                 "/popup": """<title>popup</title><script>
                     const xhr = new XMLHttpRequest(); xhr.open('GET', '/popup-data', false); xhr.send()</script>""",
             }.get(self.path, f"<title>{self.path[1:]}</title><p>{self.headers.get('Referer')}</p>")
@@ -2606,10 +2646,40 @@ class TestLinkClicks:
         assert reply["success"] is False
         assert "--timeout-navigation" in reply["output"]
 
+    @pytest.mark.parametrize("command", ["hover", "select"])
+    def test_an_ad_that_never_answers_fails_no_input(self, links_requests, command):
+        self.run("eval", ADD_AN_AD)
+        role = {"hover": "button", "select": "combobox"}[command]
+        ref = self.run("find", role=role, name="ad", exact=True)["data"][0]["ref"]
+        started = time.monotonic()
+        reply = self.run(command, ref, *(["b"] if command == "select" else []), **{"timeout-navigation": 7500})
+        assert reply["success"] is True, reply
+        assert time.monotonic() - started < 7
+        assert "/hang" in links_requests
+
+    def test_a_link_in_a_frame_that_never_answers_still_fails(self):
+        self.run("eval", "document.querySelector('iframe').contentDocument.querySelector('a').href = '/hang', 0")
+        reply = self.run("click", self.ref_in_snapshot("framed"), **{"timeout-navigation": 6000})
+        assert reply["success"] is False and "sent no page within 6s" in reply["output"], reply
+
+    def test_a_link_in_a_frame_whose_page_goes_on_to_one_that_never_answers_fails(self):
+        link = "document.querySelector('iframe').contentDocument.querySelector('a')"
+        self.run("eval", f"{link}.href = '/leads-to-hang', 0")
+        reply = self.run("click", self.ref_in_snapshot("framed"), **{"timeout-navigation": 2000})
+        assert reply["success"] is False and "sent no page within 2s" in reply["output"], reply
+
     def test_a_refused_click_leaves_no_listener_on_the_page(self):
         self.run("eval", "window.added = 0, window.addEventListener = () => { window.added++ }, 0")
         assert self.try_click("secret", **{"web-only": True})["success"] is False
         assert self.run("eval", "window.added")["output"] == "0"
+
+    def test_a_link_that_saves_a_file_and_leaves_waits_for_the_next_page(self):
+        leaves = "a => { a.download = ''; a.href = '/file'; a.onclick = () => { location.href = '/slow' } }"
+        self.run("eval", f"({leaves})([...document.links].find(a => a.textContent == 'plain')), 0")
+        reply = self.try_click("plain")
+        assert reply["success"] is True and "- Page Title: slow" in reply["output"], reply
+        for path in re.findall(r"^- Saved to (.+)$", reply["output"], re.M):
+            Path(path).unlink()
 
     def test_a_link_to_a_file_in_a_new_tab_saves_it(self):
         started = time.monotonic()

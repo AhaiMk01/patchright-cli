@@ -20,6 +20,10 @@ TURN_SECONDS = 1
 # How long to wait for Chrome's error page once a navigation has failed. It takes some 20 ms.
 ERROR_PAGE_SECONDS = 1
 
+# How long an input waits for the frames that it did not act in, such as an advertisement's. Its script may have sent
+# them elsewhere, or that may be a coincidence.
+OTHER_FRAMES_SECONDS = 5
+
 ERROR_PAGE = "chrome-error:"
 
 _REDIRECTS = frozenset({301, 302, 303, 307, 308})
@@ -327,6 +331,8 @@ class Interaction:
         # Whether another page, or the error page, has come in this one's place. Chrome also tries an error page's
         # address again by itself, and then none does.
         self.page_moved = False
+        # When Chrome's error page has come in its place, the address that it stands for.
+        self.unreachable: str | None = None
         # Whether a page has arrived since the page last set off. What starts then can be that page's own script.
         self._arrived = False
         self._all = every
@@ -347,7 +353,10 @@ class Interaction:
         self._tab_undecided = False
         self._downloading = False
         self._moved = None
-        self._swapped = []
+        # The frame that this acted in.
+        self._acted_in = None
+        # Frames whose next page came in another process, and that may still load.
+        self._swapped: list = []
         self._tabs_requested = 0
         self._tabs_opening: set[str] = set()
         self._tabs_with_page: set[str] = set()
@@ -357,8 +366,8 @@ class Interaction:
         """Do `act`, which clicks or presses keys in `frame`, and return the page of the tab it opened, if any.
 
         Raises TimeoutError when nothing answered within `timeout` seconds. A page that answered but still
-        loads by then is no failure. `looks_again`: `act` checks its element once more after the click, and fails
-        if that has led to another page.
+        loads by then is no failure, and neither is a frame other than `frame` that did not answer.
+        `looks_again`: `act` checks its element once more after the click, and fails if that has led to another page.
         """
         listeners = [
             ("framenavigated", self._on_moved),
@@ -368,6 +377,7 @@ class Interaction:
         ]
         for event, handler in listeners:
             self.page.on(event, handler)
+        self._acted_in = frame
         try:
             clicked = await self._watch(frame)
             deadline = asyncio.get_running_loop().time() + TURN_SECONDS
@@ -387,15 +397,15 @@ class Interaction:
                     await self._settle(clicked)
                     for turn in self._turns:
                         turn.pass_on(self)
-                    await self._until(lambda: not self._frames and not self._tab_expected())
-                    for loading in (*self._swapped, self.tab):
-                        if loading is not None:
-                            with contextlib.suppress(Exception):
-                                await loading.wait_for_load_state()
-                    await self._see_windows_arrive()
+                    await self._see_pages_arrive()
             except TimeoutError:
-                if self._tab_expected() or self._frames.keys() - self._answered or await self._window_unanswered():
+                own = (self._own_ids & self._frames.keys()) - self._answered
+                trip = self._trip_of_iframe()
+                iframe_unanswered = trip is not None and not trip.answered and not trip.over.is_set()
+                if self._tab_expected() or own or iframe_unanswered or await self._window_unanswered():
                     raise
+            # Also when the time was up: a window can have come before that.
+            self.windows = [window for window, trips in (await self._sent()).items() if any(t.arrived for t in trips)]
             return self.tab
         finally:
             self._all.ended(self)
@@ -422,7 +432,58 @@ class Interaction:
 
     def _left(self) -> bool:
         """Whether another page has come in the place of the one, or of the frame, that this acted on."""
-        return not self._answered.isdisjoint((self._page_target, self._root))
+        return not self._answered.isdisjoint(self._own_ids)
+
+    @property
+    def _own_ids(self) -> set[str]:
+        """The page's main frame, and the frame that this acted in if that has a process of its own."""
+        return {self._page_target, self._root}
+
+    def _trip_of_iframe(self) -> Trip | None:
+        """The last trip of the iframe that this acted in, while Chrome still says that some iframe is on its way.
+
+        Its id is not known when it shares its parent's process, so `_frames` cannot tell it from another one.
+        """
+        if not self._frames.keys() - self._own_ids:
+            return None
+        trips = (trip for trip in reversed(self._trips) if trip.frame == self._acted_in and trip.window is None)
+        return next(trips, None)
+
+    def _own_pending(self) -> bool:
+        """Whether the page, the frame that this acted in, or a tab that it opened is on its way."""
+        trip = self._trip_of_iframe()
+        iframe = trip is not None and not trip.over.is_set()
+        return iframe or self._tab_expected() or not self._own_ids.isdisjoint(self._frames)
+
+    async def _see_pages_arrive(self) -> None:
+        """Wait for the pages that this led to, and then for the other frames, but for those only a while."""
+        clock = asyncio.get_running_loop().time
+        until = clock() + OTHER_FRAMES_SECONDS
+        await self._see_own_pages_arrive()
+        while (self._frames or self._swapped) and clock() < until:
+            with contextlib.suppress(TimeoutError):
+                async with asyncio.timeout_at(until):
+                    await self._until(lambda: not self._frames or self._own_pending())
+                    while self._swapped and not self._own_pending():
+                        with contextlib.suppress(Exception):
+                            await self._swapped[0].wait_for_load_state()
+                        self._swapped.pop(0)
+            # A script of the page may have opened a tab meanwhile, and the request of the frame acted in can come late.
+            await self._see_own_pages_arrive()
+
+    async def _see_own_pages_arrive(self) -> None:
+        await self._until(lambda: self._own_ids.isdisjoint(self._frames) and not self._tab_expected())
+        own_iframe = self._acted_in if self._acted_in in self._swapped else None
+        while (trip := self._trip_of_iframe()) is not None:
+            own_iframe = self._acted_in
+            if trip.over.is_set():
+                break
+            await trip.over.wait()
+        for loading in (own_iframe, self.tab):
+            if loading is not None:
+                with contextlib.suppress(Exception):
+                    await loading.wait_for_load_state()
+        await self._see_windows_arrive()
 
     async def _see_windows_arrive(self) -> None:
         """Wait for the windows that already show a page and are on their way to another one.
@@ -442,7 +503,6 @@ class Interaction:
                 # Playwright misses the `load` event of an error page that comes after another one.
                 if not window.url.startswith(ERROR_PAGE):
                     await self._chrome_to_answer(window.wait_for_load_state(), leaving)
-        self.windows = [window for window, trips in (await self._sent()).items() if any(trip.arrived for trip in trips)]
 
     async def _windows(self) -> list:
         """The tab this opened, and the windows it sent elsewhere, unless another command sent them on since."""
@@ -553,6 +613,7 @@ class Interaction:
             "Page.frameNavigated": self._on_navigated,
             "Page.frameStoppedLoading": self._on_stopped,
             "Page.frameDetached": self._on_detached,
+            "Page.downloadWillBegin": self._on_file,
             "Page.javascriptDialogClosed": self._on_dialog_closed,
         }
 
@@ -593,11 +654,24 @@ class Interaction:
         if not self._started:
             return
         self._answered.add(event["frame"]["id"])
-        self._arrived = self._arrived or event["frame"]["id"] == self._page_target
+        if event["frame"]["id"] == self._page_target:
+            self._arrived = True
+            self.unreachable = event["frame"].get("unreachableUrl")
+            # The frames of the page before it are gone, and Chrome may not say so of each.
+            self._frames = {
+                frame_id: started for frame_id, started in self._frames.items() if frame_id == self._page_target
+            }
         self._changed.set()
 
     def _on_stopped(self, event: dict) -> None:
         if self._frames.get(event["frameId"]):
+            self._leave(event["frameId"])
+
+    def _on_file(self, event: dict) -> None:
+        # "Started loading" can come before the request, from another process, and "stopped loading" then says nothing.
+        # Once it has come in order, the frame's "stopped loading" ends the wait: this file may be one that the page
+        # saves while it goes elsewhere.
+        if self._frames.get(event["frameId"]) is False:
             self._leave(event["frameId"])
 
     def _on_detached(self, event: dict) -> None:
@@ -695,9 +769,13 @@ class PlainClick(Interaction):
         # Without a watch the click still goes ahead, and only its window is not listed.
         with contextlib.suppress(Exception):
             cdp, self._page_target = await self._all.watch(self.page)
-            self._listen(cdp, self._target_events)
+            self._listen(cdp, {**self._target_events, "Page.frameNavigated": self._on_navigated})
             return cdp
         return None
+
+    def _on_navigated(self, event: dict) -> None:
+        if self._owns_events():
+            super()._on_navigated(event)
 
     async def _settle(self, clicked) -> None:
         if clicked is not None:

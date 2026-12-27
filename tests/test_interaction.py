@@ -14,7 +14,7 @@ from patchright_cli import daemon, interaction
 from patchright_cli.interaction import Interaction, Interactions, PlainClick
 from tests.ref_helpers import FakeCdp, use_link
 
-MAIN = "main-frame"
+MAIN = "opener"  # the id of the main frame is the one that FakeCdp gives as its target
 
 
 class Click:
@@ -83,6 +83,35 @@ async def test_the_old_pages_end_of_loading_does_not_end_the_wait(click):
     click.emit("Page.frameStartedLoading", frameId=MAIN)
     click.emit("Page.frameStoppedLoading", frameId=MAIN)
     assert await task is None
+
+
+async def test_a_file_ends_the_wait_when_chrome_reported_its_loading_before_its_request(click):
+    """The two events come from different processes. A file brings no page, so no more events follow."""
+
+    def leave():
+        click.emit("Page.frameStartedLoading", frameId=MAIN)
+        click.goes("currentTab")
+        click.emit("Page.frameStoppedLoading", frameId=MAIN)
+
+    task = asyncio.create_task(click.run(AsyncMock(side_effect=leave)))
+    await click.settle()
+    assert not task.done()
+    click.emit("Page.downloadWillBegin", frameId="another frame")
+    await click.settle()
+    assert not task.done()
+    click.emit("Page.downloadWillBegin", frameId=MAIN)
+    assert await asyncio.wait_for(task, 1) is None
+
+
+async def test_a_file_saved_by_a_page_that_leaves_does_not_end_the_wait_for_the_next_one(click):
+    """`<a download>` with a script that goes elsewhere: the file is not where the page goes."""
+    task = await start(click, "currentTab")
+    click.emit("Page.frameStartedLoading", frameId=MAIN)
+    click.emit("Page.downloadWillBegin", frameId=MAIN)
+    await click.settle()
+    assert not task.done()
+    click.emit("Page.frameStoppedLoading", frameId=MAIN)
+    assert await asyncio.wait_for(task, 1) is None
 
 
 async def test_another_frames_loading_does_not_end_the_wait(click):
@@ -278,6 +307,155 @@ async def test_no_answer_in_time_is_an_error(click, disposition):
     with pytest.raises(TimeoutError):
         await click.run(AsyncMock(side_effect=lambda: click.goes(disposition)), 0.01)
     click.page.remove_listener.assert_called()
+
+
+async def test_the_next_page_takes_the_frames_of_the_one_before_with_it(click):
+    """A form sent to a hidden frame, and then the page leaves: Chrome may say no more about that frame."""
+
+    def leave():
+        click.emit("Page.frameRequestedNavigation", frameId="hidden", disposition="currentTab")
+        click.emit("Page.frameStartedLoading", frameId="hidden")
+        click.goes("currentTab")
+
+    task = asyncio.create_task(click.run(AsyncMock(side_effect=leave)))
+    await click.settle()
+    click.emit("Page.frameStartedLoading", frameId=MAIN)
+    click.emit("Page.frameNavigated", frame={"id": MAIN})
+    await click.settle()
+    assert not task.done()  # the page itself still loads
+    click.emit("Page.frameStoppedLoading", frameId=MAIN)
+    assert await asyncio.wait_for(task, 1) is None
+
+
+def an_ad_hangs(click):
+    click.emit("Page.frameRequestedNavigation", frameId="ad", disposition="currentTab")
+    click.emit("Page.frameStartedLoading", frameId="ad")
+
+
+@pytest.mark.parametrize("timeout", [0.01, 5])
+async def test_another_frame_that_does_not_answer_fails_no_input(click, monkeypatch, timeout):
+    monkeypatch.setattr(interaction, "OTHER_FRAMES_SECONDS", 0.05, raising=False)
+    act = AsyncMock(side_effect=lambda: an_ad_hangs(click))
+    assert await asyncio.wait_for(click.run(act, timeout), 1) is None
+
+
+async def test_the_limit_for_other_frames_does_not_cut_the_pages_own_wait_short(click, monkeypatch):
+    monkeypatch.setattr(interaction, "OTHER_FRAMES_SECONDS", 0.01, raising=False)
+
+    def leave():
+        an_ad_hangs(click)
+        click.goes("currentTab")
+
+    task = asyncio.create_task(click.run(AsyncMock(side_effect=leave)))
+    await asyncio.sleep(0.05)
+    assert not task.done()
+    click.emit("Page.frameStartedLoading", frameId=MAIN)
+    click.emit("Page.frameStoppedLoading", frameId=MAIN)
+    assert await asyncio.wait_for(task, 1) is None
+
+
+@pytest.mark.parametrize("answers", [True, False])
+async def test_the_frame_it_acted_in_is_no_other_frame(click, monkeypatch, answers):
+    """One that shares the page's process, for which Chrome gives no id. Its request says which it is."""
+    monkeypatch.setattr(interaction, "OTHER_FRAMES_SECONDS", 0.01, raising=False)
+    goes_to, asked = Goes(click.clicks), []
+    frame = in_an_iframe(click)
+
+    def leave():
+        click.emit("Page.frameRequestedNavigation", frameId="inner", disposition="currentTab")
+        asked.append(goes_to.asks(frame))
+
+    task = asyncio.create_task(click.link.run(frame, AsyncMock(side_effect=leave), 5 if answers else 0.05))
+    if answers:
+        await asyncio.sleep(0.05)
+        assert not task.done()
+        goes_to.answers(asked[0])
+        goes_to.arrives(frame, "http://a.test/next")
+        assert await asyncio.wait_for(task, 1) is None
+        frame.wait_for_load_state.assert_awaited_once()
+    else:
+        with pytest.raises(TimeoutError):
+            await task
+
+
+def in_an_iframe(click):
+    """An iframe of the click's page that shares its process, so that Chrome gives no id for it."""
+    page, attach = click.page, click.page.context.new_cdp_session
+
+    async def only_for_the_page(target):
+        if target is not page:
+            raise RuntimeError("no process of its own")
+        return await attach(target)
+
+    page.context.new_cdp_session = only_for_the_page
+    return MagicMock(page=page, parent_frame=page.main_frame, wait_for_load_state=AsyncMock())
+
+
+async def test_the_frame_it_acted_in_fails_it_when_its_second_page_does_not_answer(click, monkeypatch):
+    monkeypatch.setattr(interaction, "OTHER_FRAMES_SECONDS", 0.01)
+    goes_to, frame = Goes(click.clicks), in_an_iframe(click)
+    leaves = {"frameId": "inner", "disposition": "currentTab"}
+
+    def leave():
+        click.emit("Page.frameRequestedNavigation", **leaves)
+        goes_to.answers(goes_to.asks(frame))
+        goes_to.arrives(frame, "http://a.test/leads")
+        click.emit("Page.frameRequestedNavigation", **leaves)
+        goes_to.asks(frame)
+
+    with pytest.raises(TimeoutError):
+        await click.link.run(frame, AsyncMock(side_effect=leave), 0.05)
+
+
+async def test_a_frame_that_went_with_its_page_fails_nothing_while_the_next_page_loads(click):
+    goes_to, frame = Goes(click.clicks), in_an_iframe(click)
+
+    def leave():
+        click.emit("Page.frameRequestedNavigation", frameId="inner", disposition="currentTab")
+        goes_to.asks(frame)
+        click.goes("currentTab")
+        click.emit("Page.frameStartedLoading", frameId=MAIN)
+        click.emit("Page.frameNavigated", frame={"id": MAIN})
+
+    assert await click.link.run(frame, AsyncMock(side_effect=leave), 0.05) is None
+
+
+async def test_the_frame_it_acted_in_is_waited_for_when_its_request_comes_late(click, monkeypatch):
+    monkeypatch.setattr(interaction, "OTHER_FRAMES_SECONDS", 0.05)
+    goes_to, frame = Goes(click.clicks), in_an_iframe(click)
+    leave = AsyncMock(
+        side_effect=lambda: click.emit("Page.frameRequestedNavigation", frameId="inner", disposition="currentTab")
+    )
+    task = asyncio.create_task(click.link.run(frame, leave, 5))
+    await click.settle()
+    request = goes_to.asks(frame)
+    await asyncio.sleep(0.1)
+    assert not task.done()
+    goes_to.answers(request)
+    goes_to.arrives(frame, "http://a.test/next")
+    assert await asyncio.wait_for(task, 1) is None
+
+
+@pytest.mark.parametrize("own", [True, False])
+async def test_a_frame_that_moves_to_another_process_is_waited_for_like_any_other(click, monkeypatch, own):
+    """Without a limit when it is the one acted in, and only for a while when it is not."""
+    monkeypatch.setattr(interaction, "OTHER_FRAMES_SECONDS", 0.03)
+    frame, loaded = in_an_iframe(click), asyncio.Event()
+    moves = frame if own else MagicMock()
+    moves.wait_for_load_state = loaded.wait
+
+    def leave():
+        click.emit("Page.frameRequestedNavigation", frameId="moves", disposition="currentTab")
+        click.link._on_moved(moves)
+        click.emit("Page.frameDetached", frameId="moves", reason="swap")
+
+    task = asyncio.create_task(click.link.run(frame, AsyncMock(side_effect=leave), 5))
+    await asyncio.sleep(0.01)
+    assert not task.done()
+    await asyncio.sleep(0.1)
+    assert task.done() is not own
+    loaded.set()
+    assert await asyncio.wait_for(task, 1) is None
 
 
 async def test_a_page_that_answered_but_still_loads_is_no_error(click):
@@ -645,6 +823,33 @@ async def test_a_click_waits_for_the_open_window_that_it_sends_elsewhere(beside)
     assert beside.link.windows == [beside.window_there]
 
 
+@pytest.mark.parametrize("fails", ["at once", "after its first page"])
+async def test_a_frame_that_does_not_answer_hides_no_window_when_the_time_is_short(click, fails):
+    """The limit of the command is below that for other frames, so it ends while the frame is on its way."""
+    window = window_of(click.page)
+    click.page.context.pages = [click.page, window]
+    goes_to = Goes(click.clicks)
+
+    def fail():
+        goes_to.fails(goes_to.asks(window.main_frame))
+        goes_to.arrives(window.main_frame, ERROR_PAGE)
+
+    def leave():
+        an_ad_hangs(click)
+        if fails == "at once":
+            fail()
+        else:
+            goes_to.answers(goes_to.asks(window.main_frame))
+            goes_to.arrives(window.main_frame, "http://a.test/js")
+
+    task = asyncio.create_task(click.run(AsyncMock(side_effect=leave), 0.1))
+    await asyncio.sleep(0.03)
+    if fails != "at once":
+        fail()
+    assert await asyncio.wait_for(task, 1) is None
+    assert click.link.windows == [window]
+
+
 async def test_chromes_own_retry_of_a_windows_error_page_is_not_the_clicks(beside, monkeypatch):
     monkeypatch.setattr(interaction, "ERROR_PAGE_SECONDS", 0.01)
     beside.window_there.url = ERROR_PAGE
@@ -825,6 +1030,21 @@ async def test_a_load_that_takes_a_plain_clicks_own_page_takes_the_blame(no_hurr
         click.moves(ERROR_PAGE)
         pressing.set()
         assert await asyncio.wait_for(task, 1) is None
+
+
+async def test_a_plain_click_is_not_blamed_for_a_blocked_page_that_another_click_led_to(monkeypatch):
+    """Chrome blocks it before any request, so only its event tells of it, and every click on the page hears that."""
+    monkeypatch.setattr(interaction, "TURN_SECONDS", 0.01)
+    clicks, page = Interactions(), MagicMock()
+    first, second = Plain(clicks, page), Plain(clicks, page)
+    uncovered = asyncio.Event()
+    waiting = asyncio.create_task(first.run(uncovered.wait))
+    await first.settle()
+    blocked = {"id": MAIN, "url": ERROR_PAGE, "unreachableUrl": "chrome-extension://a/x.html"}
+    await second.run(AsyncMock(side_effect=lambda: second.emit("Page.frameNavigated", frame=blocked)))
+    uncovered.set()
+    assert await asyncio.wait_for(waiting, 1) is None
+    assert (first.link.unreachable, second.link.unreachable) == (None, "chrome-extension://a/x.html")
 
 
 async def test_a_load_holds_up_the_next_click_only_until_it_sets_off():

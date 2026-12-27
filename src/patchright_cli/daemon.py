@@ -1510,9 +1510,11 @@ def _requested_guard(block_networks: str | None, web_only: bool) -> NetworkGuard
 
 @contextlib.contextmanager
 def _error_page_watch(source):
-    """Yields `check(page)`, which raises when a navigation left `page` on Chrome's error page.
+    """Yields `check(page, unreachable)`, which raises when a navigation left `page` on Chrome's error page.
 
     It hears the navigations that fail meanwhile on `source`: a page, or a context, which also hears the tabs that open.
+    `unreachable` is the address that the error page stands for, if Chrome gave it (`Interaction.unreachable`). Nothing
+    else tells of a page that Chrome blocks before it asks for it, as a policy or an extension's address does.
     """
     failed: list = []
 
@@ -1522,7 +1524,7 @@ def _error_page_watch(source):
             # A new tab's request cannot name its frame yet, so `check` reads that.
             failed.append(request)
 
-    def check(page) -> None:
+    def check(page, unreachable: str | None = None) -> None:
         if not page.url.startswith("chrome-error:"):
             return
         for request in reversed(failed):
@@ -1531,6 +1533,8 @@ def _error_page_watch(source):
                 frame = request.frame
             if frame == page.main_frame:
                 raise RuntimeError(f"{request.failure} at {request.url}")
+        if unreachable:
+            raise RuntimeError(f"Chrome blocked {unreachable} and shows its error page")
 
     source.on("requestfailed", on_request_failed)
     try:
@@ -2864,7 +2868,7 @@ async def _follow(
                 "help: run `snapshot` to see where the page is, or raise --timeout-navigation=<ms>"
             ) from None
         if one.page_moved and not one.overtaken:
-            check_error_page(page)
+            check_error_page(page, one.unreachable)
         _check_windows(check_error_page, one, opened, noun)
     if new_tab and (one.tab_was_file if opened is None else opened.is_closed() and not opened.url):
         return one, None, _file_tab_lines(session, page)
@@ -2951,6 +2955,8 @@ async def cmd_click(session: Session, page, args: list, options: dict, cwd: str 
                 opened = await plain.run(None, click, min(timeout or POPUP_WAIT_SECONDS, POPUP_WAIT_SECONDS))
             except TimeoutError:
                 unlisted = ["### New tab", "- A new window has not loaded yet; run `tab-list`"]
+            if plain.unreachable and not plain.overtaken:
+                check_error_page(page, plain.unreachable)
             _check_windows(check_error_page, plain, opened, "click")
     else:
         if _url_scheme(href) != "javascript":
