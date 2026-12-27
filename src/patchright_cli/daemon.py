@@ -5220,7 +5220,7 @@ async def _adopt(session: Session, name: str, idx: int, cwd: str | None) -> dict
     return await _page_info(session, cwd)
 
 
-_GET_A_PAGE = "help: run `tab-new [url]`, or `tab-list`, then `tab-select <index>`"
+_GET_A_PAGE = "help: run `open <url>` or `tab-new [url]`, or `tab-list`, then `tab-select <index>`"
 
 
 def _gone_reply() -> dict:
