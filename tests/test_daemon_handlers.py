@@ -8,7 +8,7 @@ from unittest.mock import AsyncMock, MagicMock, patch
 import pytest
 
 from patchright_cli.daemon import DaemonState, Launched, Session, handle_command
-from patchright_cli.interaction import Interaction, Interactions
+from patchright_cli.interaction import Claim, Interaction, Interactions
 from tests.ref_helpers import use_link, use_refs
 from tests.session_helpers import attached, report_page
 
@@ -1711,7 +1711,7 @@ async def test_new_pages_and_named_tabs_are_clean_until_console_then_captured_be
 async def test_a_default_tabs_click_that_gave_up_is_forgotten_at_the_next_new_page():
     page, _ = _console_page()
     session = Session("default", page.context, [page])
-    session.interactions.opened_from["closed"] = page
+    session.interactions.opened_from["closed"] = Claim(page)
     popup, cdp = _console_page()
     page.context.new_cdp_session = AsyncMock(return_value=cdp)
     cdp.send.side_effect = lambda method: {
@@ -1730,7 +1730,7 @@ async def test_a_late_link_tab_that_closed_costs_only_the_next_new_page_a_look()
     session = Session("default", page.context, [page])
     session.interactions.late = {"closed", "still loading"}
     # A default tab's click that gave up leaves its tab here only.
-    session.interactions.opened_from["closed too"] = page
+    session.interactions.opened_from["closed too"] = Claim(page)
 
     def new_page(target_id):
         popup, cdp = _console_page()
