@@ -5142,8 +5142,8 @@ async def cmd_pdf(session: Session, page, args: list, options: dict, cwd: str | 
 async def cmd_scroll(session: Session, page, args: list, options: dict, cwd: str | None, state: DaemonState) -> dict:
     dx = float(args[0]) if len(args) > 0 else 0
     dy = float(args[1]) if len(args) > 1 else 0
-    await page.mouse.wheel(dx, dy)
-    return {"success": True, "output": f"Scrolled by ({dx}, {dy})"}
+    turn = functools.partial(page.mouse.wheel, dx, dy)
+    return await _act(session, page, turn, options, cwd, noun="scroll", said=f"Scrolled by ({dx}, {dy})")
 
 
 @register("scroll-to")

@@ -1,12 +1,14 @@
 """How Interaction reads Chrome's events. TestLinkClicks and TestErrorPage in tests/test_e2e.py use a real Chrome."""
 
+import ast
 import asyncio
+import inspect
 import time
 from unittest.mock import AsyncMock, MagicMock
 
 import pytest
 
-from patchright_cli import interaction
+from patchright_cli import daemon, interaction
 from patchright_cli.interaction import Interaction, Interactions, PlainClick
 from tests.ref_helpers import FakeCdp, use_link
 
@@ -743,3 +745,30 @@ async def test_an_act_that_looks_again_ends_when_its_page_has_gone(click, left):
     else:
         with pytest.raises(RuntimeError, match="did not change"):
             await running
+
+
+INPUT = {"click", "dblclick", "hover", "check", "uncheck", "select_option", "drag_to", "drop", "set_input_files"}
+INPUT |= {"fill", "press", "type", "down", "up", "move", "wheel", "tap"}
+
+
+def test_no_command_sends_input_past_the_wait():
+    """One command after the other said it worked when it ended on the error page (#90, #104, #106, #109)."""
+
+    def awaited_calls(node):
+        for child in ast.iter_child_nodes(node):
+            if isinstance(child, ast.AsyncFunctionDef | ast.Lambda):
+                continue  # handed to `_act`
+            if isinstance(child, ast.Await) and isinstance(child.value, ast.Call):
+                yield child.value.func
+            yield from awaited_calls(child)
+
+    commands = [
+        node
+        for node in ast.parse(inspect.getsource(daemon)).body
+        if isinstance(node, ast.AsyncFunctionDef) and node.name.startswith("cmd_")
+    ]
+    assert len(commands) > 50
+    past = [
+        (c.name, f.attr) for c in commands for f in awaited_calls(c) if isinstance(f, ast.Attribute) and f.attr in INPUT
+    ]
+    assert past == []
