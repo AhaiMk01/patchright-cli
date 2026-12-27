@@ -128,13 +128,10 @@ async def test_open_without_a_url_succeeds_on_a_session_whose_default_tab_has_no
     session._forget_page(first)
 
     bare = await _run(state, tmp_path, "open")
-    with_url = await _run(state, tmp_path, "open", ["https://site.example/"])
 
     assert bare["success"] is True
     assert "Its default tab has no page" in bare["output"]
     assert session.pages == [mail]
-    # It was not loaded anywhere, so this one still fails.
-    assert (with_url["success"], with_url["code"]) == (False, "target_closed")
 
 
 def test_the_cli_knows_no_snapshot():

@@ -206,12 +206,19 @@ async def test_a_page_that_closed_before_the_session_saw_it_is_not_tracked():
 
 
 @pytest.mark.asyncio
-async def test_open_on_a_default_tab_whose_page_is_gone_says_so():
+async def test_open_with_a_url_gives_a_default_tab_whose_page_is_gone_a_new_one():
     state, session, (a, b) = await _state("https://a.test", "https://b.test")
     session.current_tab = 1
     b.fire("close")
+    c = _Page("https://c.test")
+    c.goto = AsyncMock()
+    _opens(session, c)
+
     reply = await _run(state, "open", ["https://c.test"])
-    assert reply["success"] is False and reply["code"] == "target_closed"
+
+    assert reply["success"] is True and "https://c.test" in reply["output"]
+    c.goto.assert_awaited_once_with("https://c.test")
+    assert session.pages == [a, c] and session.page is c
 
 
 def _opens_then(session, page, during):

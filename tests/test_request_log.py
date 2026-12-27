@@ -112,16 +112,16 @@ async def test_the_console_buffer_keeps_the_latest_1000(opened):
 
 
 @pytest.mark.asyncio
-async def test_open_records_the_requests_of_the_page_it_opens():
+async def test_open_records_the_requests_of_the_page_it_opens(monkeypatch):
     page = _Page()
     context = _Context(page)
     page.goto = AsyncMock(side_effect=lambda url, **_: context.request(url, page) and None)
-    browser = MagicMock(contexts=[], new_context=AsyncMock(return_value=context))
     state = DaemonState()
     state.playwright = MagicMock(devices={})
-    state.playwright.chromium.connect_over_cdp = AsyncMock(return_value=browser)
+    monkeypatch.setattr(state, "_launch", AsyncMock(return_value=context))
+    monkeypatch.setattr(state, "_claim_profile", MagicMock())
 
-    await state.get_or_create_session("default", cdp_endpoint="http://127.0.0.1:9", url="https://site.example/first")
+    await _run(state, "open", ["https://site.example/first"])
 
     reply = await _run(state, "requests")
     assert [r["url"] for r in reply["data"]] == ["https://site.example/first"]

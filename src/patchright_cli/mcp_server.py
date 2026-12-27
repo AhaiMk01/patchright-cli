@@ -65,7 +65,7 @@ server = FastMCP("Patchright", auth=_SharedTokenVerifier(TOKEN) if TOKEN else No
 TOOL_SPECS = {
     "patchright_open": {
         "description": "CLI command: open Open Chrome and optionally navigate to a URL. Creates or reuses "
-        "the named session.",
+        "the named session; on an open one the URL loads in its current tab.",
         "params": [
             ("url", "string", False, "", "Initial URL."),
             ("headless", "boolean", False, HEADLESS_DEFAULT, "Run headless; headed is harder to detect."),

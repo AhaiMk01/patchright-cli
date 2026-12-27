@@ -1453,6 +1453,12 @@ async def _check_navigation(guard: NetworkGuard | None, url: str, web_only: bool
         _check_web_scheme(url)
 
 
+def _requested_guard(block_networks: str | None, web_only: bool) -> NetworkGuard | None:
+    """The guard that an `open` or `attach` with these options asks for, if any."""
+    mode = block_networks or "none"
+    return NetworkGuard(mode, web_only) if mode != "none" or web_only else None
+
+
 async def _guarded_goto(
     guard: NetworkGuard | None,
     page,
@@ -1659,7 +1665,6 @@ class DaemonState:
         persistent: bool = True,
         profile: str | None = None,
         proxy: str | None = None,
-        url: str | None = None,
         device: str | None = None,
         mobile: bool = False,
         viewport: dict | None = None,
@@ -1678,21 +1683,24 @@ class DaemonState:
         webmcp: bool = False,
         background: bool = False,
         promote_background: bool = True,
+        first_load: Callable[..., Awaitable[None]] | None = None,
     ) -> Session:
+        """The Session `name`, started if it is not open.
+
+        `first_load` gets a Session this call starts and its page, before anyone else can use them. When it fails, the
+        Session closes again: its flags, a proxy say, may be why, and a retry can then bring others.
+        """
         if background and cdp_endpoint:
             raise ValueError("Background launch cannot use --cdp; attach first, then run open --background.")
         if context_mode not in CDP_CONTEXT_MODES:
             raise ValueError(f"Invalid --context={context_mode!r}; expected one of: {', '.join(CDP_CONTEXT_MODES)}.")
         use_host = bool(cdp_endpoint) and context_mode == "host"
-        mode = block_networks or "none"
-        guard = NetworkGuard(mode, web_only) if mode != "none" or web_only else None
+        guard = _requested_guard(block_networks, web_only)
         if guard is not None:
             if cdp_endpoint:
                 await guard.check_url(cdp_endpoint, "CDP endpoint")
             if proxy:
                 await guard.check_url(proxy if "://" in proxy else f"http://{proxy}", "Proxy")
-            if url:
-                await guard.check_navigation(url)
 
         notices: list[str] = []
         existing = self.sessions.get(name)
@@ -1862,8 +1870,8 @@ class DaemonState:
             session.background = background and not cdp_endpoint
             session.headless = use_headless and not cdp_endpoint
             await session.setup_listeners()
-            if url:
-                await _guarded_goto(guard, pages[0], url)
+            if first_load is not None:
+                await first_load(session, pages[0])
         except BaseException:
             if attached_browser is not None:
                 await _disconnect_quietly(attached_browser)
@@ -2299,6 +2307,41 @@ async def _apply_timeouts(page, options: dict) -> None:
 def _web_only(options: dict) -> bool:
     """Whether this request carries `--web-only`. Commands that never navigate ignore it."""
     return bool(options.get("web-only", False))
+
+
+async def _start_page(session: Session, page, url: str | None, options: dict) -> None:
+    """Give `page` this request's timeouts, then load `url` there, if there is one."""
+    await _apply_timeouts(page, options)
+    if url:
+        await session.goto(page, url, _web_only(options))
+
+
+async def _open_in_default_tab(session: Session, url: str | None, options: dict) -> None:
+    """What `open` does in the default tab of a Session that is already running."""
+    page = session.page
+    # The Host's own page is someone else's browsing, which nobody asked to replace.
+    if url and (page is None or not session.may_close_page(page)):
+        async with session.opening_default_page() as new_page:
+            await _start_page(session, new_page, url, options)
+    elif page is not None:
+        with session.default_tab_command(page):
+            await _start_page(session, page, url, options)
+
+
+def _record_codegen(session: Session, cmd: str, args: list, options: dict) -> None:
+    """Add a command that just succeeded to the tab's `codegen` recording, if one runs."""
+    if session._codegen is None:
+        return
+    args_quoted = [f'"{a}"' if " " in a else a for a in args]
+    opt_parts = []
+    for k, v in options.items():
+        if k in ("session", "headless", "persistent", "profile", "proxy"):
+            continue
+        if v is True:
+            opt_parts.append(f"--{k}")
+        elif isinstance(v, str):
+            opt_parts.append(f"--{k}={v}")
+    session._codegen.append(" ".join(["patchright-cli"] + opt_parts + [cmd] + args_quoted))
 
 
 @register("goto")
@@ -3333,8 +3376,7 @@ async def cmd_tab_new(session: Session, page, args: list, options: dict, cwd: st
     url = args[0] if args else "about:blank"
     await session.check_navigation(url, _web_only(options))
     async with session.opening_default_page() as new_page:
-        if url and url != "about:blank":
-            await session.goto(new_page, url, _web_only(options))
+        await _start_page(session, new_page, None if url == "about:blank" else url, options)
     with session.default_tab_command(new_page):
         return await _page_info(session, cwd)
 
@@ -5377,7 +5419,19 @@ async def _run_command(state: DaemonState, msg: dict) -> dict:
                 headless = False
             named_tab = tab_name != DEFAULT_TAB
             want_background = bool(options.get("background"))
-            prior = state.sessions.get(session_name)
+            web_only = _web_only(options)
+            if url:
+                # Before Chrome starts for a URL it may not go to.
+                await _check_navigation(_requested_guard(options.get("block-networks"), web_only), url)
+            existed = True
+
+            async def first_load(new: Session, page) -> None:
+                nonlocal existed
+                existed = False
+                # A named tab loads the URL in a page of its own instead.
+                if not named_tab:
+                    await _start_page(new, page, url, options)
+
             session = await state.get_or_create_session(
                 session_name,
                 headless=headless,
@@ -5385,9 +5439,6 @@ async def _run_command(state: DaemonState, msg: dict) -> dict:
                 profile=options.get("profile"),
                 profile_base=cwd,
                 proxy=options.get("proxy"),
-                # A named tab navigates its own page below. Letting the launch
-                # also load the URL on the context's first page fetched it twice.
-                url=None if named_tab else url,
                 device=options.get("device"),
                 mobile=bool(options.get("mobile", False)),
                 viewport=options.get("viewport"),
@@ -5397,46 +5448,48 @@ async def _run_command(state: DaemonState, msg: dict) -> dict:
                 user_agent=options.get("user-agent") or options.get("userAgent"),
                 grant_permissions=options.get("grant-permissions") or options.get("grantPermissions"),
                 block_networks=options.get("block-networks"),
-                web_only=_web_only(options),
+                web_only=web_only,
                 webmcp=bool(options.get("webmcp")),
                 background=want_background,
                 promote_background=not named_tab,
+                first_load=first_load,
             )
-            # A stale Session under this name was replaced, not reused.
-            existed = session is prior
             if protected_background and session.background and existed and not named_tab and not url:
                 return {
                     "success": True,
                     "output": f"Session '{session_name}' uses background page creation.",
                     "data": {"background": True},
                 }
+            if url:
+                # The session's own guard can be stricter than this request.
+                await session.check_navigation(url, web_only)
             if named_tab:
                 if not existed:
                     # Nobody asked for the default tab, so it must not keep the
                     # session alive once the named tabs are all closed.
                     session.default_in_use = False
-                if url:
-                    await session.check_navigation(url, _web_only(options))
                 tab_background = True if (want_background and not session.headless) else None
                 if tab_background:
                     await session.ensure_background_context_id()
                 tab = await session.open_tab(tab_name, background=tab_background)
                 if tab_background:
                     session.background = True
-                if url:
-                    await session.goto(tab.page, url, _web_only(options))
+                await _start_page(session, tab.page, url, options)
+                session.activate_tab(tab_name)
             else:
                 session.default_in_use = True
                 session._ensure_default_tab()
-            session.activate_tab(tab_name)
-            if session.page is None and session.pages:
-                if url:
-                    return _gone_reply()
+                session.activate_tab(tab_name)
+                if existed:
+                    await _open_in_default_tab(session, url, options)
+            if session.page is None and session.pages and not url:
                 # Without a URL, `open` asks for a running session, and this is one.
                 running = f"Session '{session_name}' is open. Its default tab has no page.\n{_GET_A_PAGE}"
                 return _with_notices(session, {"success": True, "output": running})
             if session.page:
                 session.push_history(session.page.url)
+            if url:
+                _record_codegen(session, cmd, args, options)
             snapshot = not options.get("no-snapshot")
             return _with_notices(session, await _page_info(session, cwd, snapshot=snapshot))
 
@@ -5657,18 +5710,8 @@ async def _run_command(state: DaemonState, msg: dict) -> dict:
                     # Someone works in the default tab now, even if the session was
                     # opened only through --tab: closing the last named tab must not end it.
                     session.note_default_tab_use(succeeded, cmd in _PAGELESS)
-        if result.get("success") and session._codegen is not None and cmd in _CODEGEN_RECORDABLE:
-            args_quoted = [f'"{a}"' if " " in a else a for a in args]
-            opt_parts = []
-            for k, v in options.items():
-                if k in ("session", "headless", "persistent", "profile", "proxy"):
-                    continue
-                if v is True:
-                    opt_parts.append(f"--{k}")
-                elif isinstance(v, str):
-                    opt_parts.append(f"--{k}={v}")
-            cmd_line = " ".join(["patchright-cli"] + opt_parts + [cmd] + args_quoted)
-            session._codegen.append(cmd_line)
+        if result.get("success") and cmd in _CODEGEN_RECORDABLE:
+            _record_codegen(session, cmd, args, options)
         return result
 
     except RefFormatError as e:
