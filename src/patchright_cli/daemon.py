@@ -2109,9 +2109,25 @@ class RefFormatError(ValueError):
     """An argument that should be a ref is not shaped like one. The CLI exits 2."""
 
 
+async def _has_no_body(session: Session, page) -> bool:
+    """Whether `page` is a complete document without a body, as when a script left before the body began.
+
+    aria_snapshot waits for a body as long as it may, which a document still being parsed does need. Not asked under
+    the debugger, where it would be one more call to pause.
+    """
+    if session.debugging():
+        return False
+    with contextlib.suppress(Exception):
+        # Bounded, because a page held by a dialog or a long script does not answer.
+        async with asyncio.timeout(1):
+            state, has_body = await page.evaluate("[document.readyState, !!document.body]")
+        return state == "complete" and not has_body
+    return False
+
+
 async def _take_snapshot(session: Session, page, boxes: bool = False) -> str:
     """One full-page AI snapshot into the active tab's `last_raw`. The caller holds its `snapshot_lock`."""
-    raw = await ai_snapshot(page, boxes=boxes)
+    raw = "" if await _has_no_body(session, page) else await ai_snapshot(page, boxes=boxes)
     if boxes and raw:
         raw = await _page_coordinate_boxes(page, raw)
     session.last_raw = raw

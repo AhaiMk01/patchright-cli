@@ -446,23 +446,43 @@ class TestOpen:
 
 @pytest.fixture
 def file_on_load():
-    """`/` goes to a file while it loads, `/late` answers after 2 s, and `/image` waits 2 s for its image."""
+    """`/` goes to a file while it loads, `/late` answers after 2 s, and `/image` waits 2 s for its image.
+
+    `/bare` and `/bare-204` leave before their body begins, `/svg` has none, and `/stream` sends its body 2 s late.
+    """
 
     class Site(SimpleHTTPRequestHandler):
         def log_message(self, *_args) -> None:
             pass
 
         def do_GET(self) -> None:
+            if self.path == "/204":
+                self.send_response(204)
+                self.end_headers()
+                return
+            if self.path == "/stream":
+                self.send_response(200)
+                self.send_header("Content-Type", "text/html")
+                self.end_headers()
+                self.wfile.write(b"<title>stream</title>" + b" " * 2048)
+                self.wfile.flush()
+                time.sleep(2)
+                self.wfile.write(b"<button>late body</button>")
+                return
             file = self.path == "/file.zip"
+            svg = self.path == "/svg"
             body = {
                 "/": b"<title>page</title><p>hi</p><script>location.href = '/file.zip'</script>",
                 "/late": b"<title>late</title>",
                 "/image": b"<title>image</title><img src=/slow.png>",
+                "/bare": b"<title>page</title><script>location.href = '/file.zip'</script>",
+                "/bare-204": b"<title>page</title><script>location.href = '/204'</script>",
+                "/svg": b"<svg xmlns='http://www.w3.org/2000/svg'/>",
             }.get(self.path, b"zip")
             if self.path in ("/late", "/slow.png"):
                 time.sleep(2)
             self.send_response(200)
-            self.send_header("Content-Type", "application/zip" if file else "text/html")
+            self.send_header("Content-Type", "application/zip" if file else "image/svg+xml" if svg else "text/html")
             if file:
                 self.send_header("Content-Disposition", "attachment; filename=file.zip")
             self.send_header("Content-Length", str(len(body)))
@@ -585,6 +605,36 @@ class TestFileOnLoad:
             Path(saved[1]).unlink()
         finally:
             _cmd(daemon, "close", options={"tab": "file-on-load"})
+
+    @pytest.mark.parametrize("page", ["bare", "bare-204", "svg"])
+    def test_a_page_without_a_body_is_not_waited_for(self, daemon, file_on_load, page):
+        """The snapshot after it waited 30 s for one."""
+        tab = {"tab": "no-body"}
+        assert _cmd(daemon, "open", ["about:blank"], tab)["success"] is True
+        try:
+            started = time.monotonic()
+            reply = _cmd(daemon, "goto", [file_on_load + page], tab)
+            assert reply["success"] is True and time.monotonic() - started < 10, reply
+            if page == "bare":
+                saved = re.search(r"- Saved to (.+file.*\.zip)", reply["output"])
+                assert saved, reply["output"]
+                Path(saved[1]).unlink()
+        finally:
+            _cmd(daemon, "close", options=tab)
+
+    def test_a_body_that_is_still_coming_is_waited_for(self, daemon, file_on_load):
+        tab = {"tab": "stream"}
+        assert _cmd(daemon, "open", ["about:blank"], tab)["success"] is True
+        try:
+            leave = f"setTimeout(() => location.href = '{file_on_load}stream')"
+            assert _cmd(daemon, "eval", [leave], tab)["success"] is True
+            time.sleep(0.5)
+            loading = _cmd(daemon, "eval", ["[document.title, !!document.body]"], tab)
+            assert json.loads(loading["output"]) == ["stream", False]
+            reply = _cmd(daemon, "snapshot", options=tab)
+            assert "late body" in Path(reply["snapshot_path"]).read_text(encoding="utf-8")
+        finally:
+            _cmd(daemon, "close", options=tab)
 
     def test_a_held_goto_does_not_take_the_page_before_for_its_own(self, daemon, file_on_load):
         session = {"session": "debugger-load-e2e"}
