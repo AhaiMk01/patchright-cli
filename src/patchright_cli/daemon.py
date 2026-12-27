@@ -180,6 +180,14 @@ class Attached:
 SessionMode = Launched | Attached
 
 
+async def _first_history_entry(cdp) -> dict:
+    """The first page of a tab as its history has it, or {} when Chrome does not say."""
+    with contextlib.suppress(Exception):
+        entries = (await cdp.send("Page.getNavigationHistory"))["entries"]
+        return entries[0] if entries else {}
+    return {}
+
+
 @dataclass(frozen=True, eq=False)
 class _HostDownload:
     """A file's URL opened in a Host Context: that Chrome saves the file and reports no download."""
@@ -396,18 +404,20 @@ class Session:
 
     async def _origin_of(self, page) -> tuple[object | None, Interaction | None, bool | None]:
         """The page that opened `page`, and the link click that did (see Interactions.take_tab)."""
-        info, link, named = await self._identify(page)
+        info, link, named, source = await self._identify(page)
         try:
             opener = await page.opener()
         except Exception:
             opener = None
         if opener is None:
             # An iframe's frame is not among these, so its popup stays unknown.
-            opener = self.registry.opener_with_frame(info.get("openerFrameId"))
+            opener = self.registry.opener_with_frame(info.get("openerFrameId")) or source
         return opener, link, named
 
-    async def _identify(self, page) -> tuple[dict, Interaction | None, bool | None]:
+    async def _identify(self, page) -> tuple[dict, Interaction | None, bool | None, object | None]:
         """Remember `page` by its main frame. Returns its CDP target info, and the click that waits for it.
+
+        In a Host Context also the page that was clicked, if the click opened `page` beyond doubt.
 
         Does nothing in a session where every page is the default caller's: no CDP session without a use for it.
         """
@@ -415,22 +425,31 @@ class Session:
         shared = self.uses_host_context or self.registry.shared or opening_named
         # A popup inherits `--no-downloads`, also from an opener that has closed meanwhile.
         if not (shared or self.interactions.expects_tabs or self._no_download_pages):
-            return {}, None, None
+            return {}, None, None, None
         with contextlib.suppress(Exception):
             cdp = await self.context.new_cdp_session(page)
             try:
                 info = await target_info(cdp)
                 link, named = self.interactions.take_tab(info["targetId"])
                 # A Ctrl+click's tab has no opener, so only the click says where it came from.
-                self._inherit_refusal(page, self.interactions.opened_from.pop(info["targetId"], None))
+                claim = self.interactions.opened_from.pop(info["targetId"], None)
+                source = None
+                if claim is not None and self.uses_host_context:
+                    # `detach` closes what is ours, so a tab that may be the person's stays the Host's.
+                    if claim.is_certain(info["targetId"], await _first_history_entry(cdp)):
+                        source = claim.page
+                    else:
+                        named = None
+                elif claim is not None:
+                    self._inherit_refusal(page, claim.page)
                 with contextlib.suppress(Exception):
                     await self.interactions.forget_closed(cdp)
             finally:
                 detach_soon(cdp)
             # A page's target has the id of its main frame, also after it went to another site.
             self.registry.name_frame(page, info["targetId"])
-            return info, link, named
-        return {}, None, None
+            return info, link, named, source
+        return {}, None, None, None
 
     async def _take_in_page(self, page, opener, named: bool | None) -> None:
         if (placing := self._placing.get(opener)) is not None:

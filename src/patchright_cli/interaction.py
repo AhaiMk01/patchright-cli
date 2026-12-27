@@ -12,6 +12,7 @@ import asyncio
 import contextlib
 import functools
 import weakref
+from dataclasses import dataclass, field
 
 # How long a click waits in all for those before it. That one may have to wait itself: for its link to be uncovered,
 # in the debugger, or for a page that hangs.
@@ -178,6 +179,41 @@ class Unwatched:
             self._turn.pass_on(self)
 
 
+@dataclass(eq=False)
+class Claim:
+    """A new tab that a click on `page` took for the one it opened.
+
+    Chrome names no opener for a tab from a modifier key or the middle button, and it has no address yet when the click
+    takes it. In a Host Context it may as well be one that the person opened at that moment.
+    """
+
+    page: object
+    # The address that the click asked for. None when Chrome said that `page` is the opener.
+    asked: str | None = None
+    # The first address of every tab that the click heard of, and the tabs like this one that no click took.
+    addresses: dict[str, str] = field(default_factory=dict)
+    rivals: set[str] = field(default_factory=set)
+
+    def is_certain(self, target_id: str, entry: dict) -> bool:
+        """Whether the tab is the click's beyond doubt. `entry` is the first one in its history.
+
+        That entry keeps the address that was asked for, also after the server redirected it. A script that goes on at
+        once replaces the entry, and then only the tab's first address is left.
+        """
+        if self.asked is None:
+            return True
+        first = self.addresses.get(target_id)
+        asked = {entry.get("userTypedURL") or entry.get("url")}  # an error page has only the latter
+        if first != entry.get("url"):
+            asked.add(first)
+        if self.asked not in asked:
+            return False
+        # A rival may be the click's tab, and this one the person's, unless both show where they went. A redirect
+        # hides that: it may send each of them elsewhere.
+        others = {self.addresses.get(rival) for rival in self.rivals}
+        return not others or (first == self.asked and others.isdisjoint({None, self.asked}))
+
+
 class Interactions:
     """A Session's clicks and key presses, and the tabs they opened whose pages have not arrived yet."""
 
@@ -191,8 +227,8 @@ class Interactions:
         # By CDP target id. `late` holds the tabs of named tabs whose click gave up on them.
         self.tabs: dict[str, Interaction] = {}
         self.late: set[str] = set()
-        # Also by target id, the page whose click opened the tab, kept after the click gave up.
-        self.opened_from: weakref.WeakValueDictionary[str, object] = weakref.WeakValueDictionary()
+        # Also by target id, where the tab came from, kept after the click gave up.
+        self.opened_from: dict[str, Claim] = {}
         # The target ids of the open windows, which are those of their main frames. Known once a page is watched.
         self._windows: set[str] = set()
         # The task that sets up the CDP session of each page, or frame with a process of its own. It stays once it
@@ -301,6 +337,14 @@ class Interactions:
             return None, True
         return None, None
 
+    def claim(self, target_id: str, click: Interaction, claim: Claim) -> None:
+        """`click` takes the tab for its own, so it is no other click's rival."""
+        self.tabs[target_id] = click
+        self.opened_from[target_id] = claim
+        for one in self._running:
+            if isinstance(one, Interaction):
+                one.rivals.discard(target_id)
+
     async def forget_closed(self, cdp) -> None:
         """Drop what is kept for tabs that closed before their page arrived, after their click stopped listening."""
         if kept := self.late | set(self.opened_from):
@@ -357,9 +401,12 @@ class Interaction:
         self._acted_in = None
         # Frames whose next page came in another process, and that may still load.
         self._swapped: list = []
-        self._tabs_requested = 0
+        # The addresses of the new tabs that it asked for, and that Chrome has not reported yet.
+        self._tabs_requested: list[str] = []
         self._tabs_opening: set[str] = set()
-        self._tabs_with_page: set[str] = set()
+        # See Claim.
+        self._addresses: dict[str, str] = {}
+        self.rivals: set[str] = set()
         self._listening: list = []
 
     async def run(self, frame, act, timeout: float | None, *, looks_again: bool = False):
@@ -643,7 +690,7 @@ class Interaction:
             if self._page_target not in self._frames or frame_id == self._page_target:
                 self._frames[frame_id] = False
         elif disposition in ("newTab", "newWindow"):
-            self._tabs_requested += 1
+            self._tabs_requested.append(event["url"])
         self._changed.set()
 
     def _on_started(self, event: dict) -> None:
@@ -703,40 +750,44 @@ class Interaction:
             # Also one that a script of the page opens while this click still waits.
             if target["openerId"] != self._page_target or not self._owns_events():
                 return
+            claim = Claim(self.page)
         # A tab from a modifier key or the middle button has no opener. Its URL is still empty here, while a tab
         # the daemon opens says about:blank.
-        elif self._tabs_requested and not target["url"]:
-            self._tabs_requested -= 1
+        elif target["url"]:
+            return
+        elif self._tabs_requested:
+            claim = Claim(self.page, self._tabs_requested.pop(0), self._addresses, self.rivals)
         else:
+            if self._tabs_opening:
+                self.rivals.add(target["targetId"])
             return
         self._on_target_changed(event)
-        self._all.tabs[target["targetId"]] = self
-        self._all.opened_from[target["targetId"]] = self.page
+        self._all.claim(target["targetId"], self, claim)
         self._tabs_opening.add(target["targetId"])
         self._changed.set()
 
     def _on_target_changed(self, event: dict) -> None:
         # A file's tab never gets an address, and a page's has one before it can close itself.
         if event["targetInfo"]["url"]:
-            self._tabs_with_page.add(event["targetInfo"]["targetId"])
+            self._addresses.setdefault(event["targetInfo"]["targetId"], event["targetInfo"]["url"])
 
     def _on_target_destroyed(self, event: dict) -> None:
         if event["targetId"] in self._tabs_opening:
             self._all.tabs.pop(event["targetId"], None)
             self._all.opened_from.pop(event["targetId"], None)
             self._tabs_opening.discard(event["targetId"])
-            self.tab_was_file = self.tab_was_file or event["targetId"] not in self._tabs_with_page
+            self.tab_was_file = self.tab_was_file or event["targetId"] not in self._addresses
             self._changed.set()
 
     def _on_download(self, _download) -> None:
         if self._tab_expected():
             self._downloading = True
-            self._tabs_requested = 0
+            self._tabs_requested.clear()
             self._changed.set()
 
     def _on_gone(self, _page) -> None:
         self._frames.clear()
-        self._tabs_requested = 0
+        self._tabs_requested.clear()
         self._changed.set()
 
 

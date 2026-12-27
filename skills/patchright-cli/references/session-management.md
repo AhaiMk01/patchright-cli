@@ -83,9 +83,12 @@ With `--context=host`:
   spelled. Run extra agents as `--tab`s on that session, or attach them with
   `--context=new`.
 - The session only closes Pages it opened (`--tab`s, `tab-new`, and popups
-  they spawn). Plain `close` and `delete-data` are refused, and `tab-close`
-  refuses the Host's own tabs: use `detach`. `detach`, `close-all` and
-  `kill-all` close your Pages and leave the Host's tabs and state untouched.
+  they spawn, also with `--modifiers` or the middle button). Chrome does not say
+  who opened a tab of the last kind: when its address does not prove that it is
+  yours, as when someone opened one at the same moment, it counts as the Host's.
+  Plain `close` and `delete-data` are refused, and `tab-close` refuses the
+  Host's own tabs: use `detach`. `detach`, `close-all` and `kill-all` close your
+  Pages and leave the Host's tabs and state untouched.
 - That Chrome saves downloads in its own download folder. Opening a file's URL
   succeeds and says so; `open --no-downloads` cannot refuse it there.
 - `open <url>` never replaces one of the Host's tabs. When the default tab is on

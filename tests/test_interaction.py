@@ -38,7 +38,7 @@ class Click:
             await asyncio.sleep(0)
 
     def goes(self, disposition):
-        self.emit("Page.frameRequestedNavigation", frameId=MAIN, disposition=disposition)
+        self.emit("Page.frameRequestedNavigation", frameId=MAIN, disposition=disposition, url="http://a.test/")
 
     def target(self, target_id, url="", **info):
         self.emit("Target.targetCreated", targetInfo={"targetId": target_id, "type": "page", "url": url, **info})
@@ -195,6 +195,20 @@ async def test_modifier_clicks_get_their_tabs_one_after_the_other():
             click.target(tab)
         await first.settle()
     assert clicks.tabs == {"one": first.link, "two": second.link}
+    for task in tasks:
+        task.cancel()
+
+
+async def test_another_clicks_tab_casts_no_doubt_on_whose_the_first_one_is():
+    clicks = Interactions()
+    first, second = Click(clicks), Click(clicks)
+    tasks = [await start(first, "newTab"), await start(second, "newTab")]
+    came = {"userTypedURL": "http://a.test/", "url": "http://a.test/"}
+    for tab, certain in [("one", True), ("two", True), ("someone else's", False)]:
+        for click in (first, second):
+            click.target(tab)
+        await first.settle()
+        assert clicks.opened_from["one"].is_certain("one", came) is certain
     for task in tasks:
         task.cancel()
 
@@ -510,7 +524,7 @@ async def test_a_click_that_gives_up_on_a_tab_leaves_only_a_named_tabs_id(monkey
     assert click.clicks.late == late
     assert click.clicks.take_tab("links") == (None, True if named else None)
     # Where it came from is kept until the tab arrives, or the next new page shows that it is gone.
-    assert click.clicks.opened_from.pop("links") is click.link.page
+    assert click.clicks.opened_from.pop("links").page is click.link.page
     assert not click.clicks.expects_tabs
 
 

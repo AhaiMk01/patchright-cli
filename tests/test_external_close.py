@@ -1202,7 +1202,7 @@ async def test_a_click_on_a_link_to_a_file_leaves_the_default_tab_on_the_page_wi
     session.context.new_cdp_session = new_cdp_session
 
     async def click(**_):
-        chrome.emit("Page.frameRequestedNavigation", frameId="opener", disposition="newTab")
+        chrome.emit("Page.frameRequestedNavigation", frameId="opener", disposition="newTab", url="http://a.test/")
         chrome.emit("Target.targetCreated", targetInfo={"targetId": "F1", "type": "page", "url": ""})
         await _popup_page(session, file)
         meanwhile.append((await _run(state, "title"))["output"])
