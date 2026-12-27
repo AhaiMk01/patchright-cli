@@ -2534,3 +2534,54 @@ class TestSessionLifecycleE2E:
         finally:
             if pid_file.exists():
                 subprocess.run([sys.executable, "-m", "patchright_cli", f"--port={port}", "kill-all", "--force"])
+
+
+@pytest.mark.e2e
+class TestCommandTimeoutsE2E:
+    """`--timeout-action` and `--timeout-navigation` stayed on the tab for every later command (#107)."""
+
+    @pytest.fixture
+    def run(self, daemon, popup_site):
+        session = {"session": "timeouts-e2e", "profile": f"timeouts-e2e-{daemon}"}
+
+        def send(command, *args, **options):
+            named = {name.replace("_", "-"): value for name, value in options.items()}
+            return _cmd(daemon, command, list(args), {**session, **named})
+
+        assert send("open", f"{popup_site}/start")["success"] is True
+        yield send
+        _cmd(daemon, "close", options=session)
+
+    def test_a_navigation_timeout_ends_with_its_command(self, run, popup_site):
+        assert run("title", timeout_navigation="1")["success"] is True
+        assert run("goto", f"{popup_site}/slow")["success"] is True
+
+        too_short = run("goto", f"{popup_site}/slow", timeout_navigation="100")
+        assert (too_short["success"], "timed out after 0.1s" in too_short["output"]) == (False, True), too_short
+        assert run("goto", f"{popup_site}/slow")["success"] is True
+        assert run("reload")["success"] is True
+
+    def test_an_action_timeout_ends_with_its_command(self, run):
+        hide_later = "() => { document.body.innerHTML = '<button>go</button>';"
+        hide_later += " setTimeout(() => { document.querySelector('button').hidden = true }, 2000) }"
+        assert run("eval", hide_later)["success"] is True
+        ref = run("find", role="button")["data"][0]["ref"]
+
+        too_short = run("wait-for", ref, state="hidden", timeout_action="100")
+        assert (too_short["success"], "timed out after 0.1s" in too_short["output"]) == (False, True), too_short
+        waited = run("wait-for", ref, state="hidden")
+
+        assert waited["success"] is True, waited
+
+    def test_callers_on_one_tab_at_once_each_have_their_own_limit(self, run):
+        assert run("eval", "() => { setTimeout(() => { location.hash = 'done' }, 3000) }")["success"] is True
+        with ThreadPoolExecutor(3) as pool:
+            longer = pool.submit(run, "wait", url="**/never", timeout_navigation="1500")
+            time.sleep(0.3)
+            shorter = pool.submit(run, "wait", url="**/never", timeout_navigation="200")
+            time.sleep(0.1)
+            default = pool.submit(run, "wait", url="**/*#done")
+
+        assert "timed out after 1.5s" in longer.result()["output"], longer.result()
+        assert "timed out after 0.2s" in shorter.result()["output"], shorter.result()
+        assert default.result()["success"] is True, default.result()
