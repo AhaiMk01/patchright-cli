@@ -5,6 +5,7 @@ from unittest.mock import AsyncMock, MagicMock
 
 import pytest
 
+from patchright_cli import daemon
 from patchright_cli.daemon import DaemonState, Session, handle_command
 
 URL = "https://site.example/"
@@ -497,3 +498,74 @@ async def test_a_page_that_arrives_after_the_browser_closed_is_no_success(launch
     reply = await _run(state, command, **options)
 
     assert reply["success"] is False and reply["code"] == "target_closed", reply
+
+
+# -- closing while an `open` is busy -------------------------------------------
+
+
+def _never_answers_for_proxies(monkeypatch) -> asyncio.Event:
+    """The DNS lookup of a `--proxy` host answers when the test lets it."""
+    answer = asyncio.Event()
+
+    async def check_url(_guard, _url, what):
+        if what == "Proxy":
+            await answer.wait()
+
+    monkeypatch.setattr(daemon.NetworkGuard, "check_url", check_url)
+    return answer
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("command", ["close", "close-all", "kill-all"])
+async def test_closing_does_not_wait_for_an_open_that_looks_up_its_proxy(launching, monkeypatch, command):
+    state, _ = launching
+    state.shutdown_event = asyncio.Event()
+    await _run(state, "open")
+    _never_answers_for_proxies(monkeypatch)
+    busy = asyncio.ensure_future(_run(state, "open", block_networks="private", proxy="http://proxy.example"))
+    await _settle()
+
+    other = await asyncio.wait_for(_run(state, "open"), 5)
+    closed = await asyncio.wait_for(_run(state, command), 5)
+
+    assert other["success"] is True and closed["success"] is True and not state.sessions
+    assert state.shutdown_event.is_set() is (command == "kill-all")
+    busy.cancel()
+
+
+@pytest.mark.asyncio
+async def test_close_does_not_wait_for_an_open_that_asks_the_browser_for_its_context(monkeypatch):
+    state, session = await _state(_Page())
+    session.is_attached, session.cdp_endpoint = True, "http://127.0.0.1:9222"
+
+    async def no_answer(*_args):
+        await asyncio.Event().wait()
+
+    monkeypatch.setattr(daemon, "browser_context_id", no_answer)
+    busy = asyncio.ensure_future(_run(state, "open", background=True))
+    await _settle()
+
+    closed = await asyncio.wait_for(_run(state, "close"), 5)
+
+    assert closed["success"] is True and not state.sessions
+    busy.cancel()
+
+
+@pytest.mark.asyncio
+async def test_kill_all_gives_up_a_session_that_is_still_starting(launching):
+    """Its client got no answer, and the daemon stayed up for it after `kill-all` had replied."""
+    state, _ = launching
+    async def never(*_args, **_kwargs):
+        await asyncio.Event().wait()
+
+    state._launch.side_effect = never
+    opening = asyncio.ensure_future(_run(state, "open"))
+    await _settle()
+
+    await _run(state, "kill-all")
+    reply = await asyncio.wait_for(opening, 5)
+    later = await _run(state, "open")
+
+    assert reply["success"] is False and "daemon is stopping" in reply["output"], reply
+    assert later["success"] is False and "daemon is stopping" in later["output"], later
+    assert not state.sessions and not state.profile_owners

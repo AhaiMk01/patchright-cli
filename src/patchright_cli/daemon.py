@@ -1692,6 +1692,9 @@ class DaemonState:
         self._host_attach_lock = asyncio.Lock()
         # One per session name, kept only while a command holds or awaits it.
         self._session_locks: weakref.WeakValueDictionary[str, asyncio.Lock] = weakref.WeakValueDictionary()
+        # Commands inside `get_or_create_session`, for `kill-all` to give up.
+        self._starts: set[asyncio.Task] = set()
+        self.stopping = False
 
     @contextlib.contextmanager
     def command_running(self):
@@ -1730,16 +1733,49 @@ class DaemonState:
                 ) from None
             yield
 
-    async def get_or_create_session(self, name: str = "default", **kwargs) -> Session:
-        host = bool(kwargs.get("cdp_endpoint")) and kwargs.get("context_mode") == "host"
+    async def get_or_create_session(
+        self, name: str = "default", *, promote_background: bool = True, **kwargs
+    ) -> Session:
+        cdp_endpoint, proxy = kwargs.get("cdp_endpoint"), kwargs.get("proxy")
+        host = bool(cdp_endpoint) and kwargs.get("context_mode") == "host"
+        stopped = f"Session '{name}' was not started: the daemon is stopping (`kill-all`)."
+        task = asyncio.current_task()
+        self._starts.add(task)
         try:
+            if self.stopping:
+                raise RuntimeError(stopped)
+            # Before the lock: a lookup can take long, and others would wait for it.
+            guard = _requested_guard(kwargs.get("block_networks"), kwargs.get("web_only", False))
+            if guard is not None:
+                if cdp_endpoint:
+                    await guard.check_url(cdp_endpoint, "CDP endpoint")
+                if proxy:
+                    await guard.check_url(proxy if "://" in proxy else f"http://{proxy}", "Proxy")
             async with self._starting_session(name, host):
-                return await self._get_or_create_session(name, **kwargs)
+                session = await self._get_or_create_session(name, **kwargs)
+            # Outside the lock: it asks the browser. A headless one has no window to keep out of focus.
+            if kwargs.get("background") and promote_background and not session.headless:
+                await session.ensure_background_context_id()
+                session.background = True
+            return session
+        except asyncio.CancelledError:
+            if not self.stopping:
+                raise
+            task.uncancel()
+            raise RuntimeError(stopped) from None
         except Exception as exc:
             # A session that never got registered was never open, so there is no target to recover.
             if is_target_closed(exc) and name not in self.sessions:
                 raise RuntimeError(f"Chrome closed while opening session '{name}': {exc}") from exc
             raise
+        finally:
+            self._starts.discard(task)
+
+    def stop_starting(self) -> None:
+        """For `kill-all`: no session starts from here on, and a start that is under way is given up."""
+        self.stopping = True
+        for task in self._starts:
+            task.cancel()
 
     async def _get_or_create_session(
         self,
@@ -1766,7 +1802,6 @@ class DaemonState:
         web_only: bool = False,
         webmcp: bool = False,
         background: bool = False,
-        promote_background: bool = True,
         first_load: Callable[..., Awaitable[None]] | None = None,
     ) -> Session:
         """The Session `name`, started if it is not open.
@@ -1780,11 +1815,6 @@ class DaemonState:
             raise ValueError(f"Invalid --context={context_mode!r}; expected one of: {', '.join(CDP_CONTEXT_MODES)}.")
         use_host = bool(cdp_endpoint) and context_mode == "host"
         guard = _requested_guard(block_networks, web_only)
-        if guard is not None:
-            if cdp_endpoint:
-                await guard.check_url(cdp_endpoint, "CDP endpoint")
-            if proxy:
-                await guard.check_url(proxy if "://" in proxy else f"http://{proxy}", "Proxy")
 
         notices: list[str] = []
         existing = self.sessions.get(name)
@@ -1817,10 +1847,6 @@ class DaemonState:
                         raise ValueError(
                             f"Session '{name}' runs with {current.flags}. `close` it first to use {guard.flags}."
                         )
-                # A headless Session has no window, so there is nothing to keep out of focus.
-                if background and promote_background and not existing.headless:
-                    await existing.ensure_background_context_id()
-                    existing.background = True
                 return existing
 
         if self.playwright is None:
@@ -5710,6 +5736,8 @@ async def _run_command(state: DaemonState, msg: dict) -> dict:
             return {"success": True, "output": f"Closed {len(names)} session(s)."}
 
         if cmd == "kill-all":
+            # First: a session that is still starting is not in the list below, and would keep the daemon up.
+            state.stop_starting()
             names = list(state.sessions.keys())
             for n in names:
                 # close_session ends each Session the way it is allowed to

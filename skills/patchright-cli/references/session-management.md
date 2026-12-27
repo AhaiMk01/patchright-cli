@@ -103,6 +103,9 @@ patchright-cli delete-data                 # Delete default session's profile da
 patchright-cli -s=mysession delete-data    # Delete named session's profile data
 ```
 
+None of the closing commands waits for an `open` that is still busy. `kill-all`
+also gives up a session that is still starting, and that `open` fails and says so.
+
 ## Concurrent tabs (shared identity)
 
 `--tab <name>` is the cheaper unit of concurrency: one browser, one login, but
