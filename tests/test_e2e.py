@@ -2356,6 +2356,7 @@ class TestLinkClicks:
         path = re.search(r"^- Saved to (.+links.*\.csv)$", self.click("file"), re.M)
         assert time.monotonic() - started < 5
         Path(path[1]).unlink()
+        assert self.title() == "links"
 
     @pytest.mark.parametrize("modifier", ["ControlOrMeta", "Shift"])
     def test_a_page_that_closes_itself_is_not_taken_for_a_file(self, modifier):

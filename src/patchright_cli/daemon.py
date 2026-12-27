@@ -196,6 +196,8 @@ class Session:
         # otherwise slide onto a neighbour, and the next command would run on
         # someone else's tab. Cleared only by select_page.
         self._current_gone = False
+        # By page, the one the default tab was on before it followed a new tab there.
+        self._followed_from: weakref.WeakKeyDictionary[object, object | None] = weakref.WeakKeyDictionary()
         # The tabs that commands are opening right now, by name (DEFAULT_TAB for
         # `tab-new`), and the pages that arrived meanwhile and may be theirs.
         # Such a page is in `pages`, but no command holds it yet.
@@ -440,6 +442,7 @@ class Session:
             if self._current_gone or named or waits or self._is_host_page(page):
                 self.pages.append(page)
             else:
+                self._followed_from[page] = self._default_page
                 self.select_page(page)
                 if link is not None:
                     link.followed = True
@@ -1008,8 +1011,8 @@ class Session:
 
         When a command closed the default tab's page, the default tab moves on
         (see _move_default_near). `outside` means Chrome reported it closed or
-        crashed instead: then the default tab does not move, and a named tab on
-        it is marked gone.
+        crashed instead: then the default tab only moves back from a tab that never
+        had a page (see _page_before), and a named tab on it is marked gone.
         """
         self._console_sessions.pop(id(page), None)
         for frame in [frame for frame, known in self._pages_by_frame.items() if known is page]:
@@ -1025,16 +1028,28 @@ class Session:
         removed_index = self.pages.index(page)
         self.pages.remove(page)
         if removed_index == self.current_tab and not self._current_gone:
-            if outside:
-                self._current_gone = True
-            else:
+            if not outside:
                 self._move_default_near(removed_index)
+            elif (before := self._page_before(page)) is not None:
+                self.current_tab = self.pages.index(before)
+            else:
+                self._current_gone = True
         # Follow the page current_tab pointed at. Clamping alone silently
         # reassigns the default caller to its neighbour when an earlier page
         # is the one that went.
         elif removed_index < self.current_tab:
             self.current_tab -= 1
         self.current_tab = max(0, min(self.current_tab, len(self.pages) - 1))
+
+    def _page_before(self, page):
+        """The page the default tab followed `page` from, if `page` closed without ever having an address.
+
+        Chrome opens a tab for a link or `window.open`, and closes it when the address turns out to be a file. On a
+        busy computer the default tab gets there first. A tab opened from such a tab leads back through it.
+        """
+        while page is not None and page not in self.pages and not page.url:
+            page = self._followed_from.get(page)
+        return page if page in self.pages and page not in self._named_callers_pages else None
 
     def _drop_old_openers(self, closing=None) -> None:
         """Forget all but the latest closed pages. `closing` is a page that is about to close."""
