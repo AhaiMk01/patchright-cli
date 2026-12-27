@@ -2197,6 +2197,15 @@ LINKS_PAGE = """<title>links</title>
 """
 
 
+ADD_AN_AD = """(() => {
+  const ad = document.createElement('iframe'), hover = document.createElement('button');
+  const select = document.createElement('select');
+  hover.textContent = 'ad'; select.ariaLabel = 'ad'; select.innerHTML = '<option>a<option>b';
+  hover.onmouseover = select.onchange = () => { ad.src = '/hang' };
+  document.body.prepend(hover, select, ad);
+})()"""
+
+
 class Requests(list):
     """The paths a test site was asked for."""
 
@@ -2605,6 +2614,22 @@ class TestLinkClicks:
         assert "/other" in links_requests
         assert reply["success"] is False
         assert "--timeout-navigation" in reply["output"]
+
+    @pytest.mark.parametrize("command", ["hover", "select"])
+    def test_an_ad_that_never_answers_fails_no_input(self, links_requests, command):
+        self.run("eval", ADD_AN_AD)
+        role = {"hover": "button", "select": "combobox"}[command]
+        ref = self.run("find", role=role, name="ad", exact=True)["data"][0]["ref"]
+        started = time.monotonic()
+        reply = self.run(command, ref, *(["b"] if command == "select" else []), **{"timeout-navigation": 7500})
+        assert reply["success"] is True, reply
+        assert time.monotonic() - started < 7
+        assert "/hang" in links_requests
+
+    def test_a_link_in_a_frame_that_never_answers_still_fails(self):
+        self.run("eval", "document.querySelector('iframe').contentDocument.querySelector('a').href = '/hang', 0")
+        reply = self.run("click", self.ref_in_snapshot("framed"), **{"timeout-navigation": 6000})
+        assert reply["success"] is False and "sent no page within 6s" in reply["output"], reply
 
     def test_a_refused_click_leaves_no_listener_on_the_page(self):
         self.run("eval", "window.added = 0, window.addEventListener = () => { window.added++ }, 0")
