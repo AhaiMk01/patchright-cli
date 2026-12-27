@@ -306,6 +306,7 @@ async def test_attach_onto_a_launched_session_name_is_refused():
     state, _ = _state_with_browser([])
     launched = MagicMock(spec=daemon.Session)
     launched.name = "s"
+    launched.browser_ended = False
     launched.browser = None
     launched.is_attached = False
     state.sessions["s"] = launched
