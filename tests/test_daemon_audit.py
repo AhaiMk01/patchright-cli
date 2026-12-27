@@ -99,6 +99,16 @@ DROP_REFUSED = (
             ],
         ),
         (
+            "attach",
+            [],
+            {},
+            "BrowserType.connect_over_cdp: Timeout 30000ms exceeded.",
+            [
+                "attach timed out after 30s",
+                "help: check that the browser answers at that endpoint, or raise --cdp-timeout=<ms>",
+            ],
+        ),
+        (
             "goto",
             ["https://example.com"],
             {},

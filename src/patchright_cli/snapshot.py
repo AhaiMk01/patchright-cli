@@ -9,9 +9,9 @@ fails if `aria_snapshot(` shows up anywhere else in the package.
 
 from __future__ import annotations
 
-import time
 from pathlib import Path
 
+from patchright_cli.output_files import output_file
 from patchright_cli.snapshot_text import REF_TAG
 
 EMPTY_SNAPSHOT = "# Empty page - no accessible elements found\n"
@@ -57,11 +57,6 @@ async def probe_ref(locator) -> str | None:
 def save_snapshot(snapshot_text: str, cwd: str | None = None) -> str:
     """Save snapshot text to .patchright-cli/ directory."""
     base = Path(cwd) if cwd else Path.cwd()
-    snap_dir = base / ".patchright-cli"
-    snap_dir.mkdir(parents=True, exist_ok=True)
-
-    timestamp = int(time.time() * 1000)
-    filename = f"page-{timestamp}.yml"
-    filepath = snap_dir / filename
-    filepath.write_text(snapshot_text, encoding="utf-8")
+    with output_file(base / ".patchright-cli", "page", ".yml") as filepath:
+        filepath.write_text(snapshot_text, encoding="utf-8")
     return str(filepath)

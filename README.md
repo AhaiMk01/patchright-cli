@@ -232,6 +232,7 @@ patchright-cli open --headless         # Run headless (later opens on this daemo
 patchright-cli open --headed           # Headed window even on a headless daemon
 patchright-cli open --no-snapshot      # Do not write a snapshot file for this open
 patchright-cli open --no-downloads <url>  # This tab and its popups save no download
+patchright-cli attach --cdp=<url> --no-snapshot  # Attach to a running Chrome, and write none either
 patchright-cli open --background       # Headed Chrome whose windows and tabs don't take desktop focus; works on attached sessions too (ignored with a note on launched headless sessions)
 patchright-cli open --profile=./dir    # A value with / or \ is a profile directory
 patchright-cli --tab <name> open <url> # Named tab: shared browser, own page/refs
