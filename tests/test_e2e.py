@@ -1313,6 +1313,19 @@ class TestNoDownloads:
         finally:
             run("close")
 
+    def test_an_opener_that_closes_at_once_passes_it_on(self, daemon, files_site):
+        """That opener is a popup itself, open before any tab refused downloads."""
+        run, press, downloads_within = _driver(daemon, {"session": "no-downloads-opener"})
+        run("open", f"{files_site}/", profile=f"e2e-nodl-opener-{daemon}")
+        try:
+            press("button", "chain")
+            run("open", **{"no-downloads": True})
+            press("button", "go")
+            run("tab-select", "0")
+            assert downloads_within(6) == REFUSED
+        finally:
+            run("close")
+
     def test_the_tab_that_asked_is_told(self, daemon, files_site):
         """Of its popup's download, and of a Ctrl+click tab that came after the click gave up."""
         run, press, downloads_within = _driver(daemon, {"session": "no-downloads-tab"})

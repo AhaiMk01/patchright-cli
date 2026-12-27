@@ -536,9 +536,11 @@ class Session:
                 self._refuse_if_marked(download)
             self._settling[download] = asyncio.ensure_future(self._settle_download(download, placing))
 
-    def refuse_downloads(self, page) -> None:
+    async def refuse_downloads(self, page) -> None:
         """Save no download of `page`, or of the popups it opens from now on."""
         self._no_download_pages[page] = None
+        # Records its frame, by which a popup still knows it after it has closed.
+        await self._identify(page)
 
     def _asking_tab(self, page):
         """The page of the tab whose `--no-downloads` covers `page`, or None."""
@@ -2472,7 +2474,7 @@ async def _open_in(session: Session, page, url: str | None, options: dict) -> No
     """What `open` does to the page of its tab."""
     # Before the load: the URL may be the file.
     if options.get("no-downloads"):
-        session.refuse_downloads(page)
+        await session.refuse_downloads(page)
     if url:
         await _load_url(session, page, url, options)
 

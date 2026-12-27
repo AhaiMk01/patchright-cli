@@ -178,6 +178,10 @@ was one. With `context=host` the daemon does not handle downloads, so the option
 does nothing there and `output` starts with a `Note:` saying so; downloads that a
 page starts itself are not listed either.
 
+Known limit: a popup opened from inside an iframe, on a page that closes before
+the popup has arrived, does not inherit `no-downloads`, and its downloads are
+saved.
+
 ### Other fields by command
 
 `console` opts the session into CDP Runtime capture on existing and future pages.
