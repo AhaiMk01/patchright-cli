@@ -34,6 +34,7 @@ from urllib.parse import unquote, urlparse
 from patchright_cli import __version__, daemon_pid, protocol, snapshot_text, values
 from patchright_cli.background import browser_context_id, launch_background, new_background_page
 from patchright_cli.capture import drawn
+from patchright_cli.cli import COMMAND_SPECS, GLOBAL_FLAGS
 from patchright_cli.debugger import SessionDebugger
 from patchright_cli.link_click import LinkClick, LinkClicks, detach_soon, target_info
 from patchright_cli.output_files import output_file
@@ -2362,17 +2363,39 @@ async def _open_in_default_tab(session: Session, url: str, options: dict):
     return page
 
 
+# Left out of a script: where it runs is chosen at replay, and the last seven steer the CLI, not the command.
+_NOT_REPLAYED = frozenset(
+    {
+        "session",
+        "headless",
+        "persistent",
+        "profile",
+        "proxy",
+        "port",
+        "config",
+        "raw",
+        "json",
+        "toon",
+        "help",
+        "version",
+    }
+)
+
+
 def _script_line(cmd: str, args: list, options: dict) -> str:
     """The bash line that runs this request again, every word quoted as it needs."""
     words = ["patchright-cli"]
+    takes = {*COMMAND_SPECS[cmd].get("flags", {}), *GLOBAL_FLAGS} - _NOT_REPLAYED
     for key, value in options.items():
-        if key in ("session", "headless", "persistent", "profile", "proxy") or value is False or value is None:
-            continue
         # The CLI sends these two parsed, so write them back as their flags take them.
         if key == "viewport" and isinstance(value, dict):
-            key, value = "viewport-size", f"{value['width']}x{value['height']}"
+            width, height = (int(float(value[side])) for side in ("width", "height"))
+            key, value = "viewport-size", f"{width}x{height}"
         elif key == "geolocation" and isinstance(value, dict):
             value = f"{value['lat']},{value['lon']}"
+        # A config file's keys arrive here too, and the CLI refuses a flag the command does not take.
+        if key not in takes or value is False or value is None:
+            continue
         if value is True:
             words.append(f"--{key}")
         else:

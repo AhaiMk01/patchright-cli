@@ -1,5 +1,6 @@
 """A `codegen` script replays what was typed: bash hands patchright-cli the same words again."""
 
+import shlex
 import shutil
 import subprocess
 import sys
@@ -9,7 +10,7 @@ from unittest.mock import MagicMock
 import pytest
 
 from patchright_cli import cli
-from patchright_cli.daemon import DaemonState, Session, _record_codegen, handle_command
+from patchright_cli.daemon import _CODEGEN_RECORDABLE, DaemonState, Session, _record_codegen, handle_command
 
 PAGE_URL = "https://example.com/?a=1&b='$HOME'"
 
@@ -72,8 +73,8 @@ def _replayed(script: Path) -> list[list[str]]:
     return calls
 
 
-@pytest.mark.skipif(_bash() is None, reason="needs bash")
-async def test_the_script_replays_exactly_what_was_typed(tmp_path, monkeypatch):
+def _recording(tmp_path):
+    """A daemon with one session whose page is at PAGE_URL, and a message to send it."""
     page = MagicMock()
     page.url = PAGE_URL
     context = MagicMock()
@@ -81,7 +82,12 @@ async def test_the_script_replays_exactly_what_was_typed(tmp_path, monkeypatch):
     session = Session("default", context, [page])
     state = MagicMock(spec=DaemonState)
     state.sessions = {"default": session}
-    message = {"cwd": str(tmp_path), "options": {}}
+    return state, session, {"cwd": str(tmp_path), "options": {}}
+
+
+@pytest.mark.skipif(_bash() is None, reason="needs bash")
+async def test_the_script_replays_exactly_what_was_typed(tmp_path, monkeypatch):
+    state, session, message = _recording(tmp_path)
 
     await handle_command(state, {**message, "command": "codegen"})
     sent = []
@@ -96,3 +102,27 @@ async def test_the_script_replays_exactly_what_was_typed(tmp_path, monkeypatch):
     first, *replayed = _replayed(tmp_path / "flow.sh")
     assert first == ["open", PAGE_URL]
     assert [_sent(monkeypatch, argv) for argv in replayed] == sent
+
+
+@pytest.mark.parametrize(
+    "config",
+    [
+        {"depth": 3},  # a `snapshot` flag
+        {"viewport": {"width": 800.0, "height": 600.0}},
+        {"viewport": {"width": "800", "height": "600"}, "raw": True, "port": 9999, "nonsense": "x"},
+    ],
+)
+async def test_a_config_file_puts_nothing_in_a_recorded_line_that_the_cli_refuses(tmp_path, monkeypatch, config):
+    state, session, message = _recording(tmp_path)
+    await handle_command(state, {**message, "command": "codegen"})
+    _record_codegen(session, "click", ["e1"], {**config, "timeout-action": 5000})
+    await handle_command(state, {**message, "command": "codegen-stop", "args": [str(tmp_path / "flow.sh")]})
+
+    line = (tmp_path / "flow.sh").read_text(encoding="utf-8").splitlines()[-1]
+    command, args, options = _sent(monkeypatch, shlex.split(line)[1:])  # the CLI exits 2 on a line it refuses
+    assert (command, args, options["timeout-action"]) == ("click", ["e1"], "5000")
+    assert options.get("viewport") == ({"width": "800", "height": "600"} if "viewport" in config else None)
+
+
+def test_every_recorded_command_has_its_flags_listed():
+    assert _CODEGEN_RECORDABLE | {"open"} <= cli.COMMAND_SPECS.keys()
