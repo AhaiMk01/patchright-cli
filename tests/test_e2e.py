@@ -16,6 +16,7 @@ from concurrent.futures import ThreadPoolExecutor
 from functools import partial
 from http.server import SimpleHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
+from urllib.request import urlopen
 
 import pytest
 
@@ -1047,32 +1048,88 @@ def _chrome() -> str | None:
 PROGRAM_DIRS = ("PROGRAMFILES", "PROGRAMFILES(X86)", "LOCALAPPDATA")
 
 
-@pytest.fixture
-def running_chrome(tmp_path):
+@contextlib.contextmanager
+def _chrome_outside_the_daemon(tmp_path, port=0):
     """A headless Chrome the daemon did not launch, by its CDP address."""
     if not (chrome := _chrome()):
         pytest.skip("Google Chrome not found")
     profile = tmp_path / "chrome"
     # What it downloads by itself must not land in the person's own Downloads folder.
-    (profile / "Default").mkdir(parents=True)
+    (profile / "Default").mkdir(parents=True, exist_ok=True)
+    (profile / "DevToolsActivePort").unlink(missing_ok=True)
     preferences = {"download": {"default_directory": str(tmp_path / "host-downloads"), "prompt_for_download": False}}
     (profile / "Default" / "Preferences").write_text(json.dumps(preferences))
-    flags = ["--headless=new", "--remote-debugging-port=0", f"--user-data-dir={profile}", "--no-first-run"]
+    flags = ["--headless=new", f"--remote-debugging-port={port}", f"--user-data-dir={profile}", "--no-first-run"]
     process = subprocess.Popen([chrome, *flags, "about:blank"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
     try:
         port_file = profile / "DevToolsActivePort"
         deadline = time.monotonic() + 15
-        while not (port_file.exists() and port_file.read_text().strip()):
+        # Chrome writes the file only when it chose the port.
+        while not port and not (port_file.exists() and port_file.read_text().strip()):
             assert time.monotonic() < deadline, "Chrome did not start"
             time.sleep(0.1)
-        yield f"http://127.0.0.1:{port_file.read_text().splitlines()[0]}"
+        endpoint = f"http://127.0.0.1:{port or port_file.read_text().splitlines()[0]}"
+        while True:
+            with contextlib.suppress(OSError), urlopen(f"{endpoint}/json/version", timeout=2):
+                break
+            assert time.monotonic() < deadline, "Chrome does not answer"
+            time.sleep(0.1)
+        yield endpoint
     finally:
         process.terminate()
         process.wait(10)
 
 
+@pytest.fixture
+def running_chrome(tmp_path):
+    with _chrome_outside_the_daemon(tmp_path) as endpoint:
+        yield endpoint
+
+
 @pytest.mark.e2e
 class TestAttachedChrome:
+    @pytest.mark.parametrize("context", ["host", "new"])
+    def test_an_ended_chrome_is_not_replaced_with_a_launched_one(self, daemon, tmp_path, context):
+        """The page would load in an empty profile, without the person's logins, and look like a success (#103)."""
+        url = "data:text/html,<title>mine</title>"
+
+        def run(action, *args, **options):
+            return _cmd(daemon, action, list(args), {"session": "attached-ended-e2e", **options})
+
+        def refused():
+            for reply in (
+                run("open", url),
+                run("open", url, tab="t"),
+                run("open"),
+                run("background-open", url),
+                run("tab-new", url),
+            ):
+                assert (reply["success"], reply.get("code")) == (False, "target_closed"), reply
+                assert f"help: run `attach --cdp={endpoint}{mode}` to start" in reply["output"]
+            assert run("tab-list")["browser_ended"] is True
+
+        mode = " --context=host" if context == "host" else ""
+        try:
+            with _chrome_outside_the_daemon(tmp_path) as endpoint:
+                attach = {"cdp": endpoint, "context": context}
+                assert run("attach", **attach)["success"] is True
+                assert run("tab-list")["browser_ended"] is False
+            deadline = time.monotonic() + 5
+            while not run("tab-list")["browser_ended"] and time.monotonic() < deadline:
+                time.sleep(0.1)
+            refused()
+            assert run("attach", **attach, **{"cdp-timeout": 2000})["success"] is False
+            refused()
+            with _chrome_outside_the_daemon(tmp_path, endpoint.rpartition(":")[2]):
+                refused()
+                again = run("attach", **attach)
+                assert again["success"] is True and "Replaced stale session" in again["output"], again
+                assert run("open", url)["success"] is True
+                with urlopen(f"{endpoint}/json/list", timeout=5) as targets:
+                    assert "mine" in [target["title"] for target in json.load(targets)]
+        finally:
+            run("detach")
+
     def test_a_background_tab_can_be_screenshotted_after_it_went_idle(self, daemon, running_chrome, tmp_path):
         """Chrome stops drawing such a tab, and a screenshot waited for a frame that did not come (#84)."""
 

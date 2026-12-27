@@ -1382,6 +1382,26 @@ def _is_stale(session: Session) -> bool:
         return True
 
 
+class AttachedBrowserEnded(Exception):
+    """An `open` met an Attached Session whose browser is gone. A launched one would lack the Host's logins (#103)."""
+
+    def __init__(self, session: Session):
+        super().__init__(_ended_message(session))
+
+
+@contextlib.contextmanager
+def _while_attached(session: Session):
+    """Fail with AttachedBrowserEnded, whatever else came of it, when the browser of an attached `session` has ended."""
+    try:
+        yield
+    except Exception as exc:
+        if session.is_attached and _is_stale(session):
+            raise AttachedBrowserEnded(session) from exc
+        raise
+    if session.is_attached and _is_stale(session):
+        raise AttachedBrowserEnded(session)
+
+
 # `--background` only means "do not take desktop focus", which a browser with no window already honours.
 BACKGROUND_IGNORED_NOTE = "--background ignored: the browser is headless, so it has no window to take focus."
 NO_DOWNLOADS_IGNORED_NOTE = "--no-downloads ignored: with --context=host, that Chrome saves downloads itself."
@@ -1896,7 +1916,8 @@ class DaemonState:
                 session = await self._get_or_create_session(name, **kwargs)
             # Outside the lock: it asks the browser. A headless one has no window to keep out of focus.
             if kwargs.get("background") and promote_background and not session.headless:
-                await session.ensure_background_context_id()
+                with _while_attached(session):
+                    await session.ensure_background_context_id()
                 session.background = True
             return session
         except asyncio.CancelledError:
@@ -1906,7 +1927,8 @@ class DaemonState:
             raise RuntimeError(stopped) from None
         except Exception as exc:
             # A session that never got registered was never open, so there is no target to recover.
-            if is_target_closed(exc) and name not in self.sessions:
+            # A failed attach can leave the ended one that it was to replace.
+            if is_target_closed(exc) and (cdp_endpoint or name not in self.sessions):
                 raise RuntimeError(f"Chrome closed while opening session '{name}': {exc}") from exc
             raise
         finally:
@@ -1959,8 +1981,14 @@ class DaemonState:
 
         notices: list[str] = []
         existing = self.sessions.get(name)
+        ended = None
         if existing is not None:
-            if _is_stale(existing):
+            if _is_stale(existing) and existing.is_attached:
+                if not cdp_endpoint:
+                    raise AttachedBrowserEnded(existing)
+                # Replaced only once attached: after an attach that fails, an `open` must still find it.
+                ended = existing
+            elif _is_stale(existing):
                 await self._drop_stale(name, existing, notices)
             else:
                 if cdp_endpoint:
@@ -2040,7 +2068,6 @@ class DaemonState:
                 if not (other.uses_host_context and other.host_key == host_key):
                     continue
                 if _is_stale(other):
-                    await self._drop_stale(other_name, other, notices)
                     continue
                 raise ValueError(
                     f"Session '{other_name}' already uses this Host Context ({other.cdp_endpoint}). "
@@ -2135,6 +2162,8 @@ class DaemonState:
                 self._release_profile(chosen)
             raise
         self.sessions[name] = session
+        if ended is not None:
+            await self._drop_stale(name, ended, notices)
         return session
 
     def opens_headless(self, name: str, headless: bool | None) -> bool:
@@ -2216,7 +2245,8 @@ class DaemonState:
 
     async def _drop_stale(self, name: str, session: Session, notices: list[str]) -> None:
         """Forget a Session whose browser is gone and free its Profile, so it can be replaced."""
-        self.sessions.pop(name, None)
+        if self.sessions.get(name) is session:
+            del self.sessions[name]
         # Before any await: whoever claims the Profile next must not lose it to this release.
         if session.profile is not None:
             self._release_profile(session.profile)
@@ -2228,26 +2258,37 @@ class DaemonState:
         )
         notices.append(f"Replaced stale session '{name}': {why}.")
 
-    async def close_session(self, name: str, *, unused: Session | None = None) -> bool:
-        """End the session `name`. With `unused`, only if that Session is still the open one and no tab of it is in use."""
-        if name not in self.sessions:
-            return False
+    async def close_session(self, session: Session, *, if_unused: bool = False) -> bool:
+        """End `session` if it is still open. With `if_unused`, only while no tab of it is in use.
+
+        It takes the Session because its name can go to another one meanwhile, when an `attach` replaces it.
+        """
+
+        def may_end() -> bool:
+            return self.sessions.get(session.name) is session and not (if_unused and session.tab_counts()[0])
+
+        if session.is_attached and _is_stale(session):
+            # No Chrome or Profile to wait for. An `attach` that is to replace it may hold the lock for long.
+            if not may_end():
+                return False
+            del self.sessions[session.name]
+            await session.end()
+            return True
         # Held until the old Chrome is gone, so an `open` of this name starts after it,
         # and the release below cannot drop the new Session's claim on the Profile.
-        lock = self._session_locks.setdefault(name, asyncio.Lock())
+        lock = self._session_locks.setdefault(session.name, asyncio.Lock())
         async with lock:
-            session = self.sessions.get(name)
-            if session is None or (unused is not None and (session is not unused or session.tab_counts()[0])):
+            if not may_end():
                 return False
-            del self.sessions[name]
+            del self.sessions[session.name]
             await session.end()
             if session.profile is not None:
                 self._release_profile(session.profile)
         return True
 
     async def shutdown(self):
-        for name in list(self.sessions):
-            await self.close_session(name)
+        while self.sessions:
+            await self.close_session(next(iter(self.sessions.values())))
         if self.playwright:
             await self.playwright.stop()
             self.playwright = None
@@ -2265,7 +2306,7 @@ async def _opening_tab(state: DaemonState, session: Session, name: str):
     except BaseException:
         if session.close_waits_for_opens:
             session.close_waits_for_opens = session.has_pending_opens
-            await state.close_session(session.name, unused=session)
+            await state.close_session(session, if_unused=True)
         raise
     if name == DEFAULT_TAB:
         # Only now: an open that failed leaves the default tab as unused as it was.
@@ -3785,12 +3826,11 @@ async def cmd_tab_list(session: Session, page, args: list, options: dict, cwd: s
             t = ""
         lines.append(f"  [{i}]{marker}{label} {p.url} — {t}")
         data.append({"index": i, "title": t, "url": p.url, "active": active})
+    ended = _is_stale(session)
     if not data:
-        step = (
-            f"`{_restart_step(session)}` starts the browser again" if _is_stale(session) else "`open <url>` opens one"
-        )
+        step = f"`{_restart_step(session)}` starts the browser again" if ended else "`open <url>` opens one"
         lines.append(f"  0 tabs in this session ({step})")
-    return {"success": True, "output": "\n".join(lines), "data": data}
+    return {"success": True, "output": "\n".join(lines), "data": data, "browser_ended": ended}
 
 
 @register("tab-new")
@@ -5797,6 +5837,11 @@ def _restart_step(session: Session) -> str:
     return f"attach --cdp={session.cdp_endpoint}{mode}"
 
 
+def _ended_message(session: Session) -> str:
+    step = _restart_step(session)
+    return f"The browser of session '{session.name}' has ended.\nhelp: run `{step}` to start the session again"
+
+
 def _point_at_restart(state: DaemonState, msg: dict, reply: dict) -> None:
     """When the Session's browser has ended, `tab-new` and `tab-select` cannot help: name the step that does."""
     name = (msg.get("options") or {}).get("session") or "default"
@@ -5806,8 +5851,7 @@ def _point_at_restart(state: DaemonState, msg: dict, reply: dict) -> None:
     # A launched session's `--tab x open <url>` starts it again, so that hint stands.
     if reply["code"] == TAB_NOT_OPEN and not session.is_attached:
         return
-    step = _restart_step(session)
-    reply["output"] = f"The browser of session '{name}' has ended.\nhelp: run `{step}` to start the session again"
+    reply["output"] = _ended_message(session)
 
 
 async def _dispatch_command(state: DaemonState, msg: dict) -> dict:
@@ -5918,51 +5962,52 @@ async def _run_command(state: DaemonState, msg: dict) -> dict:
                 promote_background=not named_tab,
                 first_load=first_load,
             )
-            if protected_background and session.background and existed and not named_tab and not url:
-                if session.page is not None:
-                    await _open_in(session, session.page, None, options)
-                return {
-                    "success": True,
-                    "output": f"Session '{session_name}' uses background page creation.",
-                    "data": {"background": True},
-                }
-            # From here a `close --tab` of another tab must not end the session.
-            async with _opening_tab(state, session, tab_name):
-                if url:
-                    # The session's own guard can be stricter than this request.
-                    await session.check_navigation(url, web_only)
-                if named_tab:
-                    tab_background = True if (want_background and not session.headless) else None
-                    if tab_background:
-                        await session.ensure_background_context_id()
-                    tab = await session.open_tab(tab_name, background=tab_background)
-                else:
-                    session._ensure_default_tab()
-                    session.activate_tab(tab_name)
-                    # A tab-select or a popup can move the tab while the URL loads, so keep hold of the page that has it.
-                    if existed and url:
-                        loaded = await _open_in_default_tab(session, url, options)
-                    elif not url and session.page is not None:
-                        # Without a URL it uses the page as it is.
+            with _while_attached(session):
+                if protected_background and session.background and existed and not named_tab and not url:
+                    if session.page is not None:
                         await _open_in(session, session.page, None, options)
-            if named_tab:
-                if tab_background:
-                    session.background = True
-                await _open_in(session, tab.page, url, options)
-                session.activate_tab(tab_name)
-                page = session.page
-            else:
-                page = loaded or session.page
-            if session.page is None and session.pages and not url:
-                # Without a URL, `open` asks for a running session, and this is one.
-                running = f"Session '{session_name}' is open. Its default tab has no page.\n{_GET_A_PAGE}"
-                return _with_notices(session, {"success": True, "output": running})
-            if page:
-                session.push_history(page.url)
-            reply = await _page_info(session, cwd, snapshot=not options.get("no-snapshot"))
-            if url:
-                _record_codegen(session, cmd, args, options)
-            return _with_notices(session, reply)
+                    return {
+                        "success": True,
+                        "output": f"Session '{session_name}' uses background page creation.",
+                        "data": {"background": True},
+                    }
+                # From here a `close --tab` of another tab must not end the session.
+                async with _opening_tab(state, session, tab_name):
+                    if url:
+                        # The session's own guard can be stricter than this request.
+                        await session.check_navigation(url, web_only)
+                    if named_tab:
+                        tab_background = True if (want_background and not session.headless) else None
+                        if tab_background:
+                            await session.ensure_background_context_id()
+                        tab = await session.open_tab(tab_name, background=tab_background)
+                    else:
+                        session._ensure_default_tab()
+                        session.activate_tab(tab_name)
+                        # A tab-select or a popup can move the tab while the URL loads, so keep hold of the page that has it.
+                        if existed and url:
+                            loaded = await _open_in_default_tab(session, url, options)
+                        elif not url and session.page is not None:
+                            # Without a URL it uses the page as it is.
+                            await _open_in(session, session.page, None, options)
+                if named_tab:
+                    if tab_background:
+                        session.background = True
+                    await _open_in(session, tab.page, url, options)
+                    session.activate_tab(tab_name)
+                    page = session.page
+                else:
+                    page = loaded or session.page
+                if session.page is None and session.pages and not url:
+                    # Without a URL, `open` asks for a running session, and this is one.
+                    running = f"Session '{session_name}' is open. Its default tab has no page.\n{_GET_A_PAGE}"
+                    return _with_notices(session, {"success": True, "output": running})
+                if page:
+                    session.push_history(page.url)
+                reply = await _page_info(session, cwd, snapshot=not options.get("no-snapshot"))
+                if url:
+                    _record_codegen(session, cmd, args, options)
+                return _with_notices(session, reply)
 
         if cmd == "attach":
             cdp = options.get("cdp")
@@ -6019,7 +6064,7 @@ async def _run_command(state: DaemonState, msg: dict) -> dict:
                     ),
                 }
             if target is not None:
-                await state.close_session(session_name)
+                await state.close_session(target)
             return await _profile_delete(state, [session_name])
 
         if cmd == "profile-list":
@@ -6047,22 +6092,22 @@ async def _run_command(state: DaemonState, msg: dict) -> dict:
             return {"success": True, "output": "\n".join(lines), "data": data}
 
         if cmd == "close-all":
-            names = list(state.sessions.keys())
-            for n in names:
-                await state.close_session(n)
-            return {"success": True, "output": f"Closed {len(names)} session(s)."}
+            sessions = list(state.sessions.values())
+            for session in sessions:
+                await state.close_session(session)
+            return {"success": True, "output": f"Closed {len(sessions)} session(s)."}
 
         if cmd == "kill-all":
             # First: a session that is still starting is not in the list below, and would keep the daemon up.
             state.stop_starting()
-            names = list(state.sessions.keys())
-            for n in names:
+            sessions = list(state.sessions.values())
+            for session in sessions:
                 # close_session ends each Session the way it is allowed to
                 # (Detach from a Host Context) and frees its Profile.
-                await state.close_session(n)
+                await state.close_session(session)
             if state.shutdown_event:
                 state.shutdown_event.set()
-            return {"success": True, "output": f"Killed {len(names)} session(s) and stopping daemon."}
+            return {"success": True, "output": f"Killed {len(sessions)} session(s) and stopping daemon."}
 
         if cmd in ("close", "detach") and session_name not in state.sessions:
             return {"success": True, "output": f"Session '{session_name}' is not open (no-op)"}
@@ -6107,7 +6152,7 @@ async def _run_command(state: DaemonState, msg: dict) -> dict:
             if named_tab:
                 in_use_left = await session.close_tab(tab_name)
                 # Decided again under the lock: an `open` may have come, or the session may be another one by now.
-                if not in_use_left and await state.close_session(session_name, unused=session):
+                if not in_use_left and await state.close_session(session, if_unused=True):
                     return {
                         "success": True,
                         "output": (
@@ -6135,7 +6180,7 @@ async def _run_command(state: DaemonState, msg: dict) -> dict:
                         "`close` without --tab closes the session."
                     ),
                 }
-            if not await state.close_session(session_name):
+            if not await state.close_session(session):
                 return {"success": True, "output": f"Session '{session_name}' is not open (no-op)"}
             return {"success": True, "output": f"Session '{session_name}' closed."}
 
@@ -6199,6 +6244,8 @@ async def _run_command(state: DaemonState, msg: dict) -> dict:
             _record_codegen(session, cmd, args, options)
         return result
 
+    except AttachedBrowserEnded as e:
+        return {"success": False, "output": str(e), "code": TARGET_CLOSED}
     except RefFormatError as e:
         # A malformed ref is a usage error, like an unknown flag: exit 2.
         return {"success": False, "output": f"Error: {e}", "exit_code": 2}

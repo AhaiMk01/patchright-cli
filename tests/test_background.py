@@ -965,27 +965,64 @@ def _stale_attached(state):
 
 
 @pytest.mark.asyncio
-async def test_background_replaces_stale_attached_session(state):
+@pytest.mark.parametrize("command", ["open", "background-open"])
+@pytest.mark.parametrize("args", [[], ["https://a.test"]])
+@pytest.mark.parametrize("tab", [{}, {"tab": "mail"}])
+async def test_no_open_replaces_an_attached_session_whose_browser_ended(state, command, args, tab):
     stale = _stale_attached(state)
 
-    session = await state.get_or_create_session("work", background=True)
+    reply = await daemon.handle_command(
+        state, {"command": command, "args": args, "options": {"session": "work", **tab}}
+    )
 
-    assert session is not stale
-    assert session.background is True
-    assert session.is_attached is False
-    stale.detach.assert_awaited_once()
-    state._launch.assert_awaited_once()
+    assert (reply["success"], reply["code"]) == (False, "target_closed"), reply
+    assert "The browser of session 'work' has ended.\nhelp: run `attach --cdp=http://127.0.0.1:9222`" in reply["output"]
+    assert state.sessions == {"work": stale}
+    state._launch.assert_not_awaited()
 
 
 @pytest.mark.asyncio
-async def test_background_open_reports_replacing_a_stale_session(state):
-    _stale_attached(state)
+@pytest.mark.parametrize("options", [{}, {"background": True}])
+async def test_an_open_during_which_the_attached_browser_ends_fails(state, monkeypatch, options):
+    session = _stale_attached(state)
+    session.browser.is_connected.return_value = True
 
-    reply = await daemon.handle_command(state, {"command": "background-open", "options": {"session": "work"}})
+    async def ends_meanwhile(*_args, **_kwargs):
+        session.browser.is_connected.return_value = False
+        return {"success": True, "output": "### Page\n- The page closed after the command."}
 
-    assert reply["success"], reply
-    assert "Replaced stale session 'work'" in reply["output"]
-    assert "uses background page creation" not in reply["output"]
+    async def no_context_id(*_args):
+        session.browser.is_connected.return_value = False
+        raise RuntimeError("disconnected")
+
+    monkeypatch.setattr(daemon, "_page_info", ends_meanwhile)
+    monkeypatch.setattr(daemon, "browser_context_id", no_context_id)
+
+    reply = await daemon.handle_command(state, {"command": "open", "options": {"session": "work", **options}})
+
+    assert (reply["success"], reply["code"]) == (False, "target_closed"), reply
+    assert "help: run `attach --cdp=http://127.0.0.1:9222`" in reply["output"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("used_ends", [False, True])
+async def test_an_open_goes_by_the_session_it_used_not_by_who_has_the_name_now(state, monkeypatch, used_ends):
+    used = _stale_attached(state)
+    used.browser.is_connected.return_value = True
+    used.is_attached = used_ends
+
+    async def replaced_meanwhile(*_args, **_kwargs):
+        used.browser.is_connected.return_value = not used_ends
+        now = _stale_attached(state)
+        now.browser.is_connected.return_value = used_ends
+        return {"success": True, "output": "### Page"}
+
+    monkeypatch.setattr(daemon, "_page_info", replaced_meanwhile)
+
+    reply = await daemon.handle_command(state, {"command": "open", "options": {"session": "work"}})
+
+    assert reply["success"] is not used_ends, reply
+    assert reply.get("code") == ("target_closed" if used_ends else None)
 
 
 NOTE_LINE = f"Note: {daemon.BACKGROUND_IGNORED_NOTE}"

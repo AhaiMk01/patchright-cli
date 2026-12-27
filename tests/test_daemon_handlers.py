@@ -1481,7 +1481,7 @@ async def test_kill_all_stops_daemon_when_named_session_is_not_open(mock_state):
     mock_state.shutdown_event = asyncio.Event()
     response = await handle_command(mock_state, {"command": "kill-all", "args": []})
     assert response["success"] is True
-    mock_state.close_session.assert_awaited_once_with("work")
+    mock_state.close_session.assert_awaited_once_with(mock_state.sessions["work"])
     assert mock_state.shutdown_event.is_set()
 
 
@@ -1491,7 +1491,7 @@ async def test_close_all_works_when_named_session_is_not_open(mock_state):
     mock_state.close_session = AsyncMock()
     response = await handle_command(mock_state, {"command": "close-all", "args": []})
     assert response["success"] is True
-    mock_state.close_session.assert_awaited_once_with("work")
+    mock_state.close_session.assert_awaited_once_with(mock_state.sessions["work"])
 
 
 # -- Console capture ---------------------------------------------------------

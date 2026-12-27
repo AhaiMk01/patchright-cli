@@ -275,10 +275,89 @@ async def test_a_stale_session_on_the_same_host_does_not_block_a_new_name():
     old_browser.is_connected.return_value = False
     state.playwright.chromium.connect_over_cdp = AsyncMock(return_value=_fake_browser([_fake_context([_fake_page()])]))
 
-    session = await _host_session(state, "new")
+    await _host_session(state, "new")
 
-    assert list(state.sessions) == ["new"]
-    assert any("Replaced stale session 'old'" in n for n in session.attach_notices)
+    # It stays, so that an `open` of it still fails instead of launching a browser.
+    assert list(state.sessions) == ["old", "new"]
+    reply = await _run(state, "open", session="old")
+    assert reply["success"] is False and reply["code"] == "target_closed"
+
+
+@pytest.mark.asyncio
+async def test_an_attach_whose_chrome_closes_meanwhile_does_not_name_the_old_endpoint(no_page_info):
+    state, old_browser = _state_with_browser([_fake_context([_fake_page()])])
+    await _host_session(state)
+    old_browser.is_connected.return_value = False
+    closed = type("TargetClosedError", (Exception,), {})("Target closed")
+    state.playwright.chromium.connect_over_cdp = AsyncMock(side_effect=closed)
+
+    response = await _run(state, "attach", session="s", cdp="http://other", context="host")
+
+    assert response["success"] is False and "code" not in response
+    assert "Chrome closed while opening session 's'" in response["output"]
+
+
+@pytest.mark.asyncio
+async def test_close_all_leaves_a_session_that_was_attached_after_it_began(no_page_info):
+    state, _ = _state_with_browser([])
+    slow = await state.get_or_create_session("a", cdp_endpoint="http://cdp")
+    ended = await state.get_or_create_session("b", cdp_endpoint="http://cdp")
+    ending, go_on = asyncio.Event(), asyncio.Event()
+
+    async def end():
+        ending.set()
+        await go_on.wait()
+
+    slow.end = end
+    closing = asyncio.ensure_future(_run(state, "close-all"))
+    await asyncio.wait_for(ending.wait(), 5)
+    ended.browser = _fake_browser([])
+    ended.browser.is_connected.return_value = False
+    assert (await _run(state, "attach", session="b", cdp="http://cdp"))["success"] is True
+    again = state.sessions["b"]
+    go_on.set()
+
+    assert (await closing)["success"] is True
+    assert again is not ended and state.sessions == {"b": again}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("command", ["close", "close-all"])
+async def test_a_close_during_a_reattach_leaves_the_new_session_alone(no_page_info, command):
+    """It neither waits for the attach nor ends what the attach brings."""
+    state, old_browser = _state_with_browser([])
+    await state.get_or_create_session("s", cdp_endpoint="http://cdp")
+    old_browser.is_connected.return_value = False
+    connecting, answered = asyncio.Event(), asyncio.Event()
+
+    async def connect(*_args, **_kwargs):
+        connecting.set()
+        await answered.wait()
+        return _fake_browser([_fake_context([_fake_page()])])
+
+    state.playwright.chromium.connect_over_cdp = connect
+    attach = asyncio.ensure_future(_run(state, "attach", session="s", cdp="http://cdp", context="host"))
+    await asyncio.wait_for(connecting.wait(), 5)
+
+    closed = await asyncio.wait_for(_run(state, command, session="s"), 5)
+    answered.set()
+
+    assert closed["success"] is True and (await attach)["success"] is True
+    assert state.sessions["s"].uses_host_context is True
+
+
+@pytest.mark.asyncio
+async def test_an_attach_that_fails_keeps_the_stale_session(no_page_info):
+    state, old_browser = _state_with_browser([_fake_context([_fake_page()])])
+    stale = await _host_session(state)
+    old_browser.is_connected.return_value = False
+    state.playwright.chromium.connect_over_cdp = AsyncMock(side_effect=RuntimeError("connect ECONNREFUSED"))
+
+    response = await _run(state, "attach", session="s", cdp="http://cdp", context="host")
+
+    assert response["success"] is False and "ECONNREFUSED" in response["output"]
+    assert state.sessions == {"s": stale}
+    old_browser.close.assert_not_awaited()
 
 
 # -- reattaching an open Session -------------------------------------------------
@@ -573,7 +652,7 @@ async def test_bulk_close_of_a_host_session_detaches_and_keeps_host_pages():
     session = await _host_session(state)
     ours = (await session.open_tab("worker")).page
 
-    assert await state.close_session("s") is True
+    assert await state.close_session(state.sessions["s"]) is True
 
     host.close.assert_not_awaited()
     host_page.close.assert_not_awaited()
@@ -586,7 +665,7 @@ async def test_closing_an_isolated_session_closes_its_context_and_disconnects():
     state, browser = _state_with_browser([_fake_context()])
     session = await state.get_or_create_session("s", cdp_endpoint="http://cdp")
 
-    await state.close_session("s")
+    await state.close_session(state.sessions["s"])
 
     session.context.close.assert_awaited_once()
     browser.close.assert_awaited_once()

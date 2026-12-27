@@ -239,6 +239,31 @@ async def test_an_ended_session_does_not_hold_its_profile_against_another(launch
 
 
 @pytest.mark.asyncio
+async def test_an_attach_over_an_ended_launched_session_frees_its_profile_first(launching):
+    """Another session may take the profile while the attach is still connecting."""
+    state, launched = launching
+    await _run(state, "open", profile="shared")
+    _end(launched[0])
+    connecting = asyncio.Event()
+
+    async def connect(*_args, **_kwargs):
+        connecting.set()
+        await asyncio.Event().wait()
+
+    state.playwright = MagicMock()
+    state.playwright.chromium.connect_over_cdp = connect
+    attach = asyncio.ensure_future(_run(state, "attach", cdp="http://127.0.0.1:9222"))
+    await asyncio.wait_for(connecting.wait(), 5)
+
+    assert state.profile_owners == {}
+    other = await _run(state, "open", session="other", profile="shared")
+    attach.cancel()
+
+    assert other["success"] is True, other
+    assert list(state.profile_owners.values()) == ["other"]
+
+
+@pytest.mark.asyncio
 async def test_opens_that_meet_an_ended_session_together_start_one_browser(launching):
     state, launched = launching
     await _run(state, "open")
@@ -317,6 +342,7 @@ async def test_tab_list_of_a_session_with_no_page_names_a_command_that_opens_one
     reply = await _run(state, "tab-list")
 
     assert "(`open <url>` opens one)" in reply["output"], reply
+    assert reply["browser_ended"] is False
 
 
 @pytest.mark.asyncio
@@ -329,6 +355,7 @@ async def test_tab_list_of_an_ended_session_names_the_step_that_starts_it_again(
     reply = await _run(state, "tab-list")
 
     assert f"(`{step}` starts the browser again)" in reply["output"], reply
+    assert reply["data"] == [] and reply["browser_ended"] is True
 
 
 # -- tabs that are still opening ----------------------------------------------
