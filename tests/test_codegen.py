@@ -159,6 +159,19 @@ async def test_the_script_writes_a_config_alias_as_its_flag(tmp_path, monkeypatc
     assert state.get_or_create_session.call_args.kwargs["user_agent"] == "Agent/42"
 
 
+@pytest.mark.asyncio
+async def test_an_empty_flag_clears_what_a_config_alias_sets(tmp_path, monkeypatch):
+    state, session, message = _recording(tmp_path)
+    monkeypatch.setattr(daemon, "_page_info", AsyncMock(return_value={"success": True, "output": ""}))
+    state.get_or_create_session = AsyncMock(return_value=session)
+    state.opens_headless.return_value = True
+    options = {"userAgent": "Agent/42", "user-agent": "", "grantPermissions": "geolocation", "grant-permissions": ""}
+    await handle_command(state, {**message, "command": "open", "options": options})
+
+    asked = state.get_or_create_session.call_args.kwargs
+    assert (asked["user_agent"], asked["grant_permissions"]) == ("", "")
+
+
 def test_every_recorded_command_has_its_flags_listed():
     assert _CODEGEN_RECORDABLE | {"open"} <= cli.COMMAND_SPECS.keys()
 

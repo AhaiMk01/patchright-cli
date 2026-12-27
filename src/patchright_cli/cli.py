@@ -19,6 +19,7 @@ from pathlib import Path
 
 from patchright_cli import __version__, protocol, values
 from patchright_cli.protocol import (
+    DEFAULT_CDP_TIMEOUT,
     DEFAULT_PICK_WAIT,
     DEFAULT_PORT,
     PROTOCOL_VERSION,
@@ -514,7 +515,9 @@ def _socket_timeout(command: str, options: dict, args: list | tuple = ()) -> flo
     """
     if command == "kill-all":
         return KILL_ALL_SOCKET_TIMEOUT
-    named = [_duration(options.get(flag)) for flag in ("timeout-action", "timeout-navigation", "cdp-timeout")]
+    named = [_duration(options.get(flag)) for flag in ("timeout-action", "timeout-navigation")]
+    if command == "attach":
+        named.append(_duration(options.get("cdp-timeout", DEFAULT_CDP_TIMEOUT)))
     if 0 in named:
         return None
     longest = DEFAULT_SOCKET_TIMEOUT

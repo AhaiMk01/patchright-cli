@@ -49,11 +49,15 @@ def test_a_timeout_of_zero_is_no_limit(flag, zero):
         ("click", [], {"timeout-action": "junk", "timeout-navigation": True}),
         ("run-code", ["1"], {}),
         ("wait", ["0"], {}),
-        ("attach", [], {"web-only": True}),
     ],
 )
 def test_a_request_that_names_no_timeout_keeps_the_usual_wait(command, args, options):
     assert cli._socket_timeout(command, options, args) == cli.DEFAULT_SOCKET_TIMEOUT
+
+
+def test_an_attach_that_names_no_timeout_is_given_two_default_ones_after_the_wait_for_its_session():
+    both_phases = 2 * protocol.DEFAULT_CDP_TIMEOUT / 1000
+    assert cli._socket_timeout("attach", {"web-only": True}) > cli.DEFAULT_SOCKET_TIMEOUT + both_phases
 
 
 @pytest.mark.parametrize(

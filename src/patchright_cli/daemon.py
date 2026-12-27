@@ -39,6 +39,7 @@ from patchright_cli.debugger import SessionDebugger
 from patchright_cli.link_click import LinkClick, LinkClicks, detach_soon, target_info
 from patchright_cli.output_files import output_file
 from patchright_cli.protocol import (
+    DEFAULT_CDP_TIMEOUT,
     DEFAULT_PICK_WAIT,
     DEFAULT_PORT,
     SESSION_START_WAIT_SECONDS,
@@ -1710,7 +1711,7 @@ class DaemonState:
         grant_permissions: str | None = None,
         cdp_endpoint: str | None = None,
         cdp_headers: dict | None = None,
-        cdp_timeout: int = 30000,
+        cdp_timeout: int = DEFAULT_CDP_TIMEOUT,
         context_mode: str = "new",
         profile_base: str | None = None,
         block_networks: str | None = None,
@@ -2542,6 +2543,8 @@ def _error_message(cmd: str, args: list, options: dict, exc: Exception) -> tuple
             )
         elif cmd in _NAVIGATION_COMMANDS:
             hint = "help: the page did not finish loading; check the URL, or raise --timeout-navigation=<ms>"
+        elif cmd == "attach":
+            hint = "help: check that the browser answers at that endpoint, or raise --cdp-timeout=<ms>"
         elif ref:
             hint = f"help: run `snapshot` to check {ref} is visible and enabled, or raise --timeout-action=<ms>"
         else:
@@ -5457,9 +5460,9 @@ async def _run_command(state: DaemonState, msg: dict) -> dict:
     # A config file or a raw client may spell these two in camel case. From here on they are the flags, which is
     # also how a codegen script has to write them.
     for alias in ("userAgent", "grantPermissions"):
-        value = options.pop(alias, None)
-        if value and not options.get(RENAMED_FLAGS[alias]):
-            options[RENAMED_FLAGS[alias]] = value
+        if alias in options:
+            # The flag wins, an empty one too: that is how a caller clears what the config sets.
+            options.setdefault(RENAMED_FLAGS[alias], options.pop(alias))
 
     protected_background = cmd == "background-open"
     if protected_background:
@@ -5584,7 +5587,7 @@ async def _run_command(state: DaemonState, msg: dict) -> dict:
                 headless=headless,
                 cdp_endpoint=cdp,
                 cdp_headers=options.get("cdp-headers"),
-                cdp_timeout=int(options.get("cdp-timeout", 30000)),
+                cdp_timeout=int(options.get("cdp-timeout", DEFAULT_CDP_TIMEOUT)),
                 context_mode=options.get("context", "new"),
                 device=options.get("device"),
                 mobile=bool(options.get("mobile", False)),
