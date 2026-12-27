@@ -349,13 +349,15 @@ class PlainClick(LinkClick):
         self._listening: list = []
 
     async def _watch(self, _frame):
-        cdp, self._page_target = await self._clicks.discovery(self.page)
-        for event, handler in (
-            ("Target.targetCreated", self._on_target_created),
-            ("Target.targetDestroyed", self._on_target_destroyed),
-        ):
-            cdp.on(event, handler)
-            self._listening.append((cdp, event, handler))
+        # Without a watch the click still goes ahead, and only its window is not listed.
+        with contextlib.suppress(Exception):
+            cdp, self._page_target = await self._clicks.discovery(self.page)
+            for event, handler in (
+                ("Target.targetCreated", self._on_target_created),
+                ("Target.targetDestroyed", self._on_target_destroyed),
+            ):
+                cdp.on(event, handler)
+                self._listening.append((cdp, event, handler))
 
     async def _settle(self, _clicked) -> None:
         # Chrome reports a window before it finishes the click that opened it. A later one is not this click's.

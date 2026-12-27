@@ -332,6 +332,31 @@ async def test_a_waiting_link_click_does_not_take_a_plain_clicks_window():
     task.cancel()
 
 
+@pytest.mark.parametrize("step", ["attach", "Target.getTargetInfo", "Target.setDiscoverTargets"])
+async def test_a_plain_click_goes_ahead_when_its_window_cannot_be_watched(step):
+    click = Plain()
+
+    async def send(method, *_):
+        if method == step:
+            raise RuntimeError("refused")
+        return {"targetInfo": {"targetId": "opener"}}
+
+    click.cdp.send.side_effect = send
+    pressed_it = AsyncMock()
+    opening = click.run(pressed_it)
+    if step == "attach":
+        click.page.context.new_cdp_session.side_effect = RuntimeError("refused")
+
+    assert await opening is None
+    pressed_it.assert_awaited_once()
+    await asyncio.sleep(0)
+    # The session that was half set up is gone, and the next click tries again.
+    assert click.cdp.detach.await_count == (0 if step == "attach" else 1)
+    attaches = click.page.context.new_cdp_session.await_count
+    assert await click.link.run(None, AsyncMock(), 5) is None
+    assert click.page.context.new_cdp_session.await_count == attaches + 1
+
+
 async def test_two_first_clicks_at_once_make_one_discovery_session():
     clicks, page = LinkClicks(), MagicMock()
     cdp = use_link(page, MagicMock(), "http://a.test/")
