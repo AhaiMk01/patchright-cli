@@ -9,6 +9,8 @@ import secrets
 
 from aiohttp import web
 
+from patchright_cli.capture import drawn
+
 PNG_MAGIC = bytes((0x89,)) + b"PNG"
 
 # Upper bound on a submitted annotation body (image + notes, base64-inflated).
@@ -157,7 +159,8 @@ class DashboardState:
                     self._screenshots[name] = None
                     continue
                 try:
-                    data = await page.screenshot(type="png")
+                    async with drawn(page):
+                        data = await page.screenshot(type="png")
                     self._screenshots[name] = base64.b64encode(data).decode()
                 except Exception:
                     self._screenshots[name] = None
@@ -373,7 +376,8 @@ async def annotate_shot(request: web.Request):
         # a device profile the default is the device pixel ratio, which on a
         # long page produced an image the browser then posted back well over the
         # server's body limit -- the submit failed and the reviewer's work was lost.
-        data = await page.screenshot(type="png", full_page=True, scale="css")
+        async with drawn(page):
+            data = await page.screenshot(type="png", full_page=True, scale="css")
     except Exception as exc:
         raise web.HTTPServiceUnavailable(text=f"Could not capture the page: {exc}") from None
     return web.Response(body=data, content_type="image/png")

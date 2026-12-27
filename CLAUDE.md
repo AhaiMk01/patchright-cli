@@ -58,6 +58,8 @@ CLI (cli.py) --TCP:9321--> Daemon (daemon.py) --Patchright--> Chrome
 
 - **Link clicks (`src/patchright_cli/link_click.py`)**: `click` on a link sends a real click, and `LinkClick` waits for what it started. It reads CDP events (`frameRequestedNavigation`, `frameStoppedLoading`, `targetCreated`), not the link's attributes, because a script or a modifier key can change where the click goes. Those events do not name the click, so `Session.link_clicks` keeps one owner per page, and maps a new tab's target id to its click. The tab then goes to the caller who clicked.
 
+- **Screenshots (`src/patchright_cli/capture.py`)**: Chrome stops drawing a tab that is not in front, and a screenshot of it then hangs. `drawn(page)` starts a tiny CDP screencast when a screenshot has not finished after 0.3 s, which makes Chrome draw the tab without bringing it to the front. Take every screenshot inside it.
+
 - **Snapshot (`src/patchright_cli/snapshot.py`, `snapshot_text.py`)**: One full-page `page.aria_snapshot(mode="ai")` per tab (kept as `Tab.last_raw`) gives Playwright's own refs (`e5`, `f3e5` in iframes and after navigation); `page.get_by_ref` resolves them. Any other `aria_snapshot()` call replaces the page's ref map, so `snapshot.py` is the only caller (a unit test greps for it) and scoping, `--depth`, `-i` and `find` are text operations in `snapshot_text.py`. `scripts/ref_sweep/` is the before/after sweep of every ref-taking command; rerun it on a patchright bump. Snapshots are saved as YAML to `.patchright-cli/` in the caller's cwd.
 
 ## Key Design Decisions
