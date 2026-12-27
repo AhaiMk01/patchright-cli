@@ -94,6 +94,8 @@ rather than on `output`, whose wording can change in any release:
 
 A page closed or crashed outside the daemon leaves the session as soon as Chrome reports it: `tab-list` stops listing it. A crashed page cannot be reloaded, since Patchright fails every later call on it, so the session closes it (in a Host Context, only a page the session opened). While the default tab has no page, `open <url>` opens one for it, `open` without a URL succeeds and says that there is none, without opening one, and `tab-close <index>` still works; `tab-close` without an index is refused rather than closing a neighbour. When `tab-close` closes the default tab's page, the default tab moves to the nearest page that is not a named tab, was not opened by one, and is not the Host's.
 
+A browser that ended (a person closed it, it crashed, or an attached session's connection dropped) is different from a session without pages. The next `open` or `attach` starts the session again, and its `output` says that the old one was replaced. Until then, commands keep their codes (`no_page`, `target_closed`), and the help names `open [url]`, or `attach --cdp=<endpoint>` for an attached session.
+
 Other failures carry no `code`; more codes can be added later, so treat an
 unknown one like a missing one. Successful replies, including the no-ops below,
 never carry `code`. Daemons before 0.11.1 send no codes under the same

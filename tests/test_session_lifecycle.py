@@ -79,6 +79,7 @@ async def _run(state, command, *args, **options):
 async def _state(*pages: _Page) -> tuple[DaemonState, Session]:
     """A daemon whose session `default` has `pages`."""
     context = _Context()
+    context.pages = list(pages)
     session = Session("default", context, list(pages))
     await session.setup_listeners()
     state = DaemonState()
@@ -163,3 +164,128 @@ async def test_the_first_open_records_the_page_that_loaded_the_url_not_its_popup
     back = await _run(state, "go-back")
 
     assert f"Page URL: {URL}" in back["output"], back
+
+
+# -- `open` after the browser ended -------------------------------------------
+
+
+class TargetClosedError(Exception):
+    """Patchright's, matched by name."""
+
+
+def _end(context: _Context) -> None:
+    """Chrome ends: its pages report they closed, then the context does, and nothing works on it."""
+    for page in [*context.pages, *context.opened]:
+        page.closed = True
+        page.fire("close")
+    context.fire("close")
+    context.new_page.side_effect = TargetClosedError("BrowserContext.new_page: Target page has been closed")
+    context.cookies = AsyncMock(side_effect=TargetClosedError("BrowserContext.cookies: has been closed"))
+
+
+EVERY_OPEN = [
+    ("open", [URL], {}),
+    ("open", [], {}),
+    ("open", [URL], {"tab": "mail"}),
+    ("open", [], {"tab": "mail"}),
+    ("open", [URL], {"background": True}),
+    ("background-open", [], {}),
+]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("command, args, options", EVERY_OPEN)
+async def test_every_open_starts_an_ended_session_again(launching, command, args, options):
+    state, launched = launching
+    await _run(state, "open", URL)
+    _end(launched[0])
+
+    reply = await _run(state, command, *args, headed=True, **options)
+
+    assert reply["success"] is True, reply
+    assert "Replaced stale session 'default': its browser had ended" in reply["output"]
+    assert len(launched) == 2
+    # With this request's own options.
+    assert state._launch.await_args.args[1] is False
+    assert list(state.profile_owners.values()) == ["default"]
+    assert "had ended" not in (await _run(state, "open"))["output"]
+
+
+@pytest.mark.asyncio
+async def test_an_ended_session_reopens_on_another_profile(launching):
+    state, launched = launching
+    await _run(state, "open", profile="first")
+    _end(launched[0])
+
+    reply = await _run(state, "open", profile="second")
+
+    assert reply["success"] is True, reply
+    assert state.profile_owners == {state.sessions["default"].profile.key: "default"}
+    assert state.sessions["default"].profile.name == "second"
+
+
+@pytest.mark.asyncio
+async def test_an_ended_session_does_not_hold_its_profile_against_another(launching):
+    state, launched = launching
+    await _run(state, "open", profile="shared")
+    _end(launched[0])
+
+    reply = await _run(state, "open", session="other", profile="shared")
+
+    assert reply["success"] is True, reply
+    assert "its browser had ended" in reply["output"]
+    assert list(state.sessions) == ["other"] and list(state.profile_owners.values()) == ["other"]
+
+
+@pytest.mark.asyncio
+async def test_opens_that_meet_an_ended_session_together_start_one_browser(launching):
+    state, launched = launching
+    await _run(state, "open")
+    _end(launched[0])
+
+    replies = await asyncio.gather(_run(state, "open", URL, tab="a"), _run(state, "open", URL, tab="b"))
+
+    assert [reply["success"] for reply in replies] == [True, True], replies
+    assert len(launched) == 2
+
+
+@pytest.mark.asyncio
+async def test_a_session_without_pages_on_a_live_browser_is_not_started_again(launching):
+    state, launched = launching
+    await _run(state, "open")
+    launched[0].pages[0].fire("close")
+
+    reply = await _run(state, "open", URL)
+
+    assert reply["success"] is True and "had ended" not in reply["output"], reply
+    assert len(launched) == 1
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "command, code",
+    [("title", "no_page"), ("tab-close", "no_page"), ("tab-new", "target_closed"), ("cookie-list", "target_closed")],
+)
+async def test_other_commands_on_an_ended_session_name_open(launching, command, code):
+    state, launched = launching
+    await _run(state, "open")
+    _end(launched[0])
+
+    reply = await _run(state, command)
+
+    assert reply["success"] is False and reply["code"] == code, reply
+    assert reply["output"] == (
+        "The browser of session 'default' has ended.\nhelp: run `open [url]` to start the session again"
+    )
+
+
+@pytest.mark.asyncio
+async def test_an_ended_attached_session_names_attach():
+    state, session = await _state(_Page())
+    session.is_attached, session.cdp_endpoint = True, "http://127.0.0.1:9222"
+    _end(session.context)
+
+    reply = await _run(state, "title")
+
+    assert reply["code"] == "no_page"
+    assert "help: run `attach --cdp=http://127.0.0.1:9222`" in reply["output"]

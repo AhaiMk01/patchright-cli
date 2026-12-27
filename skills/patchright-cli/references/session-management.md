@@ -155,6 +155,12 @@ addressed to a tab that was never opened is an error rather than a silent
 fallback to the default tab -- a typo in a tab name should not quietly drive
 someone else's page.
 
+If the browser ends (a person closes its window, or Chrome crashes), the next
+`open`, in any form, starts the session again with that command's options and
+says so; the old tabs are gone. A session whose browser still runs stays open
+even with no page. An attached session is replaced the same way, but to reach the
+same browser again, run `attach`.
+
 Named tabs are pinned to their own page, so `tab-select` and popups cannot move
 them; `tab-select` addressed to a named tab is refused rather than silently
 moving somebody else's page. The default tab still follows the index-based

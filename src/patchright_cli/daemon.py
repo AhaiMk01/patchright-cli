@@ -143,6 +143,8 @@ class Session:
     ):
         self.name = name
         self.context = context
+        # Chrome closed the context: a person, a crash, or a dropped connection. Pages say nothing about this.
+        self.browser_ended = False
         self.browser = browser  # Browser handle for CDP-connected sessions (None for launch_persistent_context)
         self.is_attached = is_attached  # True if created via `attach --cdp=...`
         self.cdp_endpoint = cdp_endpoint
@@ -267,7 +269,8 @@ class Session:
         return await self.debugger.unattended(coro)
 
     async def setup_listeners(self):
-        """Attach the context's network, dialog and page listeners."""
+        """Attach the context's close, network, dialog and page listeners."""
+        self.context.on("close", lambda *_: setattr(self, "browser_ended", True))
         # Dialogs are handled on the context, not per page: a new page can show
         # one before its page listeners are attached, and with no listener at
         # all Playwright closes the dialog itself (a Host Page's included).
@@ -1229,7 +1232,12 @@ def chrome_holds_profile(directory: Path) -> bool:
 
 
 def _is_stale(session: Session) -> bool:
-    """An Attached Session whose CDP connection has dropped, e.g. the Host restarted Chrome."""
+    """A Session whose browser is gone: Chrome ended, or an Attached Session's CDP connection dropped.
+
+    Never judged by its pages: a live browser with none left is still open.
+    """
+    if session.browser_ended:
+        return True
     browser = session.browser
     if browser is None:
         return False
@@ -1825,8 +1833,10 @@ class DaemonState:
                 )
 
         if chosen is not None:
-            # No await between this check-and-claim and the options validated
-            # above, so a bad option can no longer strand a claimed Profile.
+            holder = self.sessions.get(self.profile_owners.get(chosen.key))
+            if holder is not None and _is_stale(holder):
+                await self._drop_stale(holder.name, holder, notices)
+            # Claimed only now, with every option validated, so a bad one cannot strand the claim.
             self._claim_profile(chosen, name)
         attached_browser = None
         context = None
@@ -1990,13 +2000,18 @@ class DaemonState:
         return self.profile_owners.get(profile.key)
 
     async def _drop_stale(self, name: str, session: Session, notices: list[str]) -> None:
-        """Forget a Session whose CDP connection is gone, so it can be replaced."""
+        """Forget a Session whose browser is gone and free its Profile, so it can be replaced."""
         self.sessions.pop(name, None)
+        # Before any await: whoever claims the Profile next must not lose it to this release.
+        if session.profile is not None:
+            self._release_profile(session.profile)
         await session.detach()
-        notices.append(
-            f"Replaced stale session '{name}': its connection to {session.cdp_endpoint} had dropped "
-            "(the browser was probably restarted)."
+        why = (
+            f"its connection to {session.cdp_endpoint} had dropped (the browser was probably restarted)"
+            if session.is_attached
+            else "its browser had ended (closed or crashed)"
         )
+        notices.append(f"Replaced stale session '{name}': {why}.")
 
     async def close_session(self, name: str) -> bool:
         session = self.sessions.pop(name, None)
@@ -3395,7 +3410,7 @@ async def cmd_tab_list(session: Session, page, args: list, options: dict, cwd: s
         lines.append(f"  [{i}]{marker}{label} {p.url} — {t}")
         data.append({"index": i, "title": t, "url": p.url, "active": active})
     if not data:
-        lines.append("  0 tabs in this session (`tab-new [url]` opens one)")
+        lines.append("  0 tabs in this session (`open [url]` opens one)")
     return {"success": True, "output": "\n".join(lines), "data": data}
 
 
@@ -5388,11 +5403,23 @@ def _background_ignored(state: DaemonState, msg: dict) -> bool:
     return state.opens_headless(name, None if headless is None else bool(headless))
 
 
+def _point_at_restart(state: DaemonState, msg: dict, reply: dict) -> None:
+    """When the Session's browser has ended, `tab-new` and `tab-select` cannot help: name the step that does."""
+    name = (msg.get("options") or {}).get("session") or "default"
+    session = state.sessions.get(name)
+    if session is None or not _is_stale(session):
+        return
+    step = f"attach --cdp={session.cdp_endpoint}" if session.is_attached else "open [url]"
+    reply["output"] = f"The browser of session '{name}' has ended.\nhelp: run `{step}` to start the session again"
+
+
 async def _dispatch_command(state: DaemonState, msg: dict) -> dict:
     # The note is tied to this reply, success or failure, and is never stored on the Session,
     # where a failed open would leave it for the next command to print.
     ignored = _background_ignored(state, msg)
     reply = await _run_command(state, msg)
+    if reply.get("code") in (NO_PAGE, TARGET_CLOSED):
+        _point_at_restart(state, msg, reply)
     if ignored and isinstance(reply.get("output", ""), str):
         note = f"Note: {BACKGROUND_IGNORED_NOTE}"
         output = reply.get("output", "")

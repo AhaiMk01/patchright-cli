@@ -1,5 +1,6 @@
 """End-to-end tests exercising real daemon + browser."""
 
+import asyncio
 import contextlib
 import json
 import os
@@ -18,6 +19,7 @@ from pathlib import Path
 import pytest
 
 from patchright_cli.cli import ensure_daemon_running
+from patchright_cli.daemon import DaemonState, handle_command
 from patchright_cli.protocol import read_daemon_token
 
 FIXTURE_URL = "file://" + os.path.join(os.path.dirname(__file__), "fixture.html")
@@ -1609,3 +1611,37 @@ class TestLinkClicks:
         path = re.search(r"^- Saved to (.+links.*\.csv)$", self.click("file"), re.M)
         assert time.monotonic() - started < 5
         Path(path[1]).unlink()
+
+
+@pytest.mark.e2e
+class TestBrowserEndedE2E:
+    """Chrome quits under a launched session: `open` starts it again."""
+
+    @pytest.mark.asyncio
+    async def test_open_starts_the_session_again_after_chrome_quit(self, tmp_path):
+        state = DaemonState()
+        state.default_headless = True
+
+        async def run(command, *args):
+            options = {"profile": str(tmp_path / "profile")}
+            return await handle_command(state, {"command": command, "args": list(args), "options": options})
+
+        try:
+            assert (await run("open", FIXTURE_URL))["success"] is True
+            session = state.sessions["default"]
+            ended = asyncio.Event()
+            session.context.on("close", lambda *_: ended.set())
+            cdp = await session.context.browser.new_browser_cdp_session()
+            # The reply may never come: the browser that would send it is leaving.
+            with contextlib.suppress(Exception):
+                await asyncio.wait_for(cdp.send("Browser.close"), 5)
+            await asyncio.wait_for(ended.wait(), 30)
+
+            other = await run("title")
+            again = await run("open", FIXTURE_URL)
+
+            assert other["success"] is False and "help: run `open [url]`" in other["output"], other
+            assert again["success"] is True, again
+            assert "its browser had ended" in again["output"] and "Test Fixture" in again["output"]
+        finally:
+            await state.shutdown()
