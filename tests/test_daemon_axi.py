@@ -55,6 +55,7 @@ def mock_session():
     session.activate_tab = MagicMock()
     session.uses_host_context = False
     session.network_guard = None
+    session.debugger = None
     session.goto = partial(Session.goto, session)
     session.check_navigation = partial(Session.check_navigation, session)
     return session

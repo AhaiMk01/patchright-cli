@@ -313,6 +313,7 @@ async def test_a_command_that_closes_its_own_page_still_succeeds(mock_state, moc
 
     mock_state.sessions = {"default": mock_session}
     mock_session.page.reload = AsyncMock()
+    mock_session.page.wait_for_load_state = AsyncMock()
     mock_session.page.aria_snapshot = AsyncMock(side_effect=TargetClosedError())
     reply = await _run(mock_state, "reload")
     assert reply["success"] is True and "code" not in reply

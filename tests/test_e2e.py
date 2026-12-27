@@ -370,7 +370,7 @@ def passkey_site(tmp_path_factory):
 
 @pytest.fixture
 def file_on_load():
-    """A page that goes to a file while it loads."""
+    """`/` goes to a file while it loads, `/late` answers after 2 s, and `/image` waits 2 s for its image."""
 
     class Site(SimpleHTTPRequestHandler):
         def log_message(self, *_args) -> None:
@@ -378,7 +378,13 @@ def file_on_load():
 
         def do_GET(self) -> None:
             file = self.path == "/file.zip"
-            body = b"zip" if file else b"<title>page</title><p>hi</p><script>location.href = '/file.zip'</script>"
+            body = {
+                "/": b"<title>page</title><p>hi</p><script>location.href = '/file.zip'</script>",
+                "/late": b"<title>late</title>",
+                "/image": b"<title>image</title><img src=/slow.png>",
+            }.get(self.path, b"zip")
+            if self.path in ("/late", "/slow.png"):
+                time.sleep(2)
             self.send_response(200)
             self.send_header("Content-Type", "application/zip" if file else "text/html")
             if file:
@@ -413,6 +419,37 @@ class TestFileOnLoad:
             Path(saved[1]).unlink()
         finally:
             _cmd(daemon, "close", options={"tab": "file-on-load"})
+
+    def test_a_held_goto_does_not_take_the_page_before_for_its_own(self, daemon, file_on_load):
+        session = {"session": "debugger-load-e2e"}
+        opened = _cmd(daemon, "open", [f"{file_on_load}image"], {**session, "profile": f"debugger-load-e2e-{daemon}"})
+        assert opened["success"] is True, opened
+        try:
+            change = "() => { setInterval(() => history.pushState(0, '', '/x' + Math.random()), 50) }"
+            assert _cmd(daemon, "eval", [change], session)["success"] is True
+            _cmd(daemon, "debugger-pause", options=session)
+            held = _cmd(daemon, "goto", [f"{file_on_load}late"], session)
+            assert held.get("paused") is True, held
+            time.sleep(1.5)
+            resumed = _cmd(daemon, "debugger-resume", options=session)
+            assert "- Page Title: late" in resumed["output"], resumed
+        finally:
+            _cmd(daemon, "close", options=session)
+
+    def test_a_step_does_not_stop_inside_a_navigation(self, daemon, file_on_load):
+        session = {"session": "debugger-load-e2e"}
+        opened = _cmd(daemon, "open", [FIXTURE_URL], {**session, "profile": f"debugger-load-e2e-{daemon}"})
+        assert opened["success"] is True, opened
+        try:
+            _cmd(daemon, "debugger-pause", options=session)
+            held = _cmd(daemon, "goto", [f"{file_on_load}image"], session)
+            assert held.get("paused") is True, held
+            stepped = _cmd(daemon, "debugger-step", options=session)
+            assert not stepped.get("paused"), stepped
+            assert "- Page Title: image" in stepped["output"]
+            assert _cmd(daemon, "debugger-status", options=session)["data"]["state"] == "armed"
+        finally:
+            _cmd(daemon, "close", options=session)
 
 
 @pytest.mark.e2e

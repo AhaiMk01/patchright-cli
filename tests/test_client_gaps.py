@@ -75,6 +75,7 @@ def _page(url="https://site.example/"):
     page.title = AsyncMock(return_value="Site")
     page.aria_snapshot = AsyncMock(return_value='- heading "Site" [ref=e1]')
     page.goto = AsyncMock()
+    page.wait_for_load_state = AsyncMock()
     return page
 
 

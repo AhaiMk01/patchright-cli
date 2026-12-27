@@ -11,6 +11,7 @@ class _Page:
         self.url = "https://site.example/"
         self.handlers: dict[str, list] = {}
         self.title = AsyncMock(return_value="Site")
+        self.wait_for_load_state = AsyncMock()
         self.aria_snapshot = AsyncMock(return_value='- heading "Site" [ref=e1]')
 
     def on(self, event, handler):
