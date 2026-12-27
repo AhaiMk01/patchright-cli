@@ -16,6 +16,8 @@ class _Page:
     def __init__(self, url: str):
         self.url = url
         self._handlers: dict[str, list] = {}
+        self.main_frame = MagicMock(page=self, parent_frame=None)
+        self.frames = [self.main_frame]
         self.title = AsyncMock(return_value=url)
         self.bring_to_front = AsyncMock()
         self.close = AsyncMock()
@@ -27,15 +29,15 @@ class _Page:
     def remove_listener(self, event, handler):
         self._handlers.get(event, []).remove(handler)
 
-    def listens_to(self, event) -> bool:
-        return bool(self._handlers.get(event))
+    def listeners(self, event) -> int:
+        return len(self._handlers.get(event, []))
 
     def is_closed(self) -> bool:
         return False
 
-    def fire(self, event: str) -> None:
+    def fire(self, event: str, about=None) -> None:
         for handler in list(self._handlers.get(event, [])):
-            handler(self)
+            handler(about or self)
 
 
 async def _state(*urls: str, host_has: int | None = None) -> tuple[DaemonState, Session, list[_Page]]:
@@ -946,7 +948,7 @@ async def test_the_default_tab_follows_its_ctrl_click_while_another_tab_opens():
     state, session, _ = await _state("https://mine.test")
     linked = _Page("https://linked.test")
     _frames(session, {linked: ("F1", None)})
-    session.link_clicks.tabs["F1"] = MagicMock(named=False)
+    session.interactions.tabs["F1"] = MagicMock(named=False)
 
     async def arrives():
         await _popup_page(session, linked)
@@ -1187,7 +1189,7 @@ def _closes(page):
 async def test_a_click_on_a_link_to_a_file_leaves_the_default_tab_on_the_page_with_the_link(last):
     """Issue #111: on a busy computer the session takes in a file's tab before Chrome closes it."""
     state, session, (mine,) = await _state("https://mine.test")
-    mine.context, mine.main_frame = session.context, MagicMock()
+    mine.context = session.context
     link = use_refs(session, raw=mine.aria_snapshot.return_value)
     chrome = use_link(mine, link, "https://mine.test/file")
     file, meanwhile = _Page(""), []
@@ -1226,14 +1228,15 @@ async def test_the_default_tab_goes_to_a_new_tab_whose_page_comes_late():
     late.title.return_value = "late"
     late.fire("framenavigated")
     assert (await _run(state, "title"))["output"] == "late"
-    assert not late.listens_to("framenavigated")
+    assert late.listeners("framenavigated") == mine.listeners("framenavigated")
 
 
 @pytest.mark.asyncio
 async def test_a_new_tab_that_has_its_address_is_not_listened_to_for_one():
     _, session, (mine,) = await _state("https://mine.test")
     popup = await _popup(session, mine, "https://popup.test")
-    assert session.page is popup and not popup.listens_to("framenavigated")
+    assert session.page is popup
+    assert popup.listeners("framenavigated") == mine.listeners("framenavigated")
 
 
 @pytest.mark.asyncio
@@ -1260,3 +1263,13 @@ async def test_a_tab_close_during_another_callers_close_does_not_hit_the_tab_tha
     two.close.assert_not_awaited()
     assert (await _run(state, "title", tab="two"))["output"] == "https://two.test"
     assert (await _run(state, "title"))["output"] == "https://mine.test"
+
+
+@pytest.mark.asyncio
+async def test_a_frame_that_leaves_and_is_removed_is_let_go():
+    _, session, (page,) = await _state("https://a.test")
+    iframe = MagicMock(page=page)
+    session.interactions.on_request(MagicMock(frame=iframe, redirected_from=None))
+    assert session.is_leaving(iframe)
+    page.fire("framedetached", iframe)
+    assert not session.is_leaving(iframe)

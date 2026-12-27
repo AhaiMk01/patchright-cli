@@ -291,7 +291,7 @@ patchright-cli wait-for <ref>           # Wait until an element is visible
 patchright-cli wait-for <ref> --state=hidden
 ```
 
-A navigation that ends on Chrome's error page fails with the address and the reason, also when the page loaded first and its script then went there, and so does a `click` on a link, a button or a form, or a form sent with Enter (`press Enter`, `--submit`).
+A navigation that ends on Chrome's error page fails with the address and the reason, also when the page loaded first and its script then went there, and so does any input that leads there: a click, a key press, a menu choice, a checkbox, a hover. The page may also be in a new tab or in another window that was open.
 
 ### Keyboard / Mouse
 ```bash

@@ -6,6 +6,7 @@ import pytest
 
 from patchright_cli import daemon, values
 from patchright_cli.daemon import _error_reply, handle_command
+from patchright_cli.interaction import Interactions
 from tests.test_daemon_axi import _run, mock_session, mock_state  # noqa: F401
 
 
@@ -323,6 +324,7 @@ async def test_a_command_that_closes_its_own_page_still_succeeds(mock_state, moc
 
     mock_state.sessions = {"default": mock_session}
     mock_session.page.reload = AsyncMock()
+    mock_session.interactions = Interactions()
     mock_session.page.aria_snapshot = AsyncMock(side_effect=TargetClosedError())
     reply = await _run(mock_state, "reload")
     assert reply["success"] is True and "code" not in reply
