@@ -39,7 +39,6 @@ from patchright_cli.debugger import SessionDebugger
 from patchright_cli.link_click import LinkClick, LinkClicks, detach_soon, target_info
 from patchright_cli.output_files import output_file
 from patchright_cli.protocol import (
-    DEFAULT_CDP_TIMEOUT,
     DEFAULT_PICK_WAIT,
     DEFAULT_PORT,
     SESSION_START_WAIT_SECONDS,
@@ -1711,7 +1710,7 @@ class DaemonState:
         grant_permissions: str | None = None,
         cdp_endpoint: str | None = None,
         cdp_headers: dict | None = None,
-        cdp_timeout: int = DEFAULT_CDP_TIMEOUT,
+        cdp_timeout: int = 30000,
         context_mode: str = "new",
         profile_base: str | None = None,
         block_networks: str | None = None,
@@ -5585,7 +5584,7 @@ async def _run_command(state: DaemonState, msg: dict) -> dict:
                 headless=headless,
                 cdp_endpoint=cdp,
                 cdp_headers=options.get("cdp-headers"),
-                cdp_timeout=int(options.get("cdp-timeout", DEFAULT_CDP_TIMEOUT)),
+                cdp_timeout=int(options.get("cdp-timeout", 30000)),
                 context_mode=options.get("context", "new"),
                 device=options.get("device"),
                 mobile=bool(options.get("mobile", False)),

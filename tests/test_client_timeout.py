@@ -46,43 +46,32 @@ def test_a_timeout_of_zero_is_no_limit(flag, zero):
     ("command", "args", "options"),
     [
         ("click", [], {}),
-        ("click", [], {"timeout-action": "5000"}),
         ("click", [], {"timeout-action": "junk", "timeout-navigation": True}),
+        ("run-code", ["1"], {}),
         ("wait", ["0"], {}),
-        ("goto", [], {"cdp-timeout": "600000"}),  # only `attach` reads it
-        ("list", [], {"timeout-action": "0"}),
-        ("close", [], {"timeout-navigation": "600000"}),
-        # Nothing here waits on either page timeout.
-        ("url", [], {"timeout-action": "0"}),
-        ("show", [], {"timeout-action": 0}),
-        ("console", [], {"timeout-action": 0}),
-        ("network", [], {"timeout-navigation": "0"}),
-        ("run-code", ["1"], {"timeout-action": "600000"}),
-        ("press", ["Enter"], {"timeout-action": "0"}),
-        ("eval", ["1 + 1"], {"timeout-action": "0"}),
-        ("html", [], {"timeout-action": "0"}),
-        ("open", [], {"timeout-navigation": "0"}),
-        ("tab-new", [], {"timeout-navigation": "0"}),
-        ("wait", ["100"], {"timeout-navigation": "0"}),
-        ("goto", [], {"timeout-action": "0"}),  # a navigation
-        ("a-command-added-later", [], {"timeout-action": "0", "timeout-navigation": "600000"}),
-        ("attach", [], {"block-networks": "none"}),
+        ("attach", [], {"web-only": True}),
     ],
 )
-def test_other_requests_keep_the_wait_that_notices_a_wedged_daemon(command, args, options):
+def test_a_request_that_names_no_timeout_keeps_the_usual_wait(command, args, options):
     assert cli._socket_timeout(command, options, args) == cli.DEFAULT_SOCKET_TIMEOUT
 
 
-@pytest.mark.parametrize("guard", [{"web-only": True}, {"block-networks": "link-local"}])
-def test_the_wait_outlasts_both_phases_of_a_guarded_attach(guard):
-    both = 2 * protocol.DEFAULT_CDP_TIMEOUT / 1000 + protocol.SESSION_START_WAIT_SECONDS
+@pytest.mark.parametrize(
+    ("command", "options"),
+    [
+        ("background-open", {"timeout-navigation": "600000"}),  # what `open --background` sends
+        ("goto", {"timeout-action": "600000"}),  # navigations fall back on it
+        ("press", {"timeout-action": "600000"}),  # the snapshot after the key
+        ("attach", {"cdp-timeout": "600000"}),  # spent twice on a guarded http endpoint
+        ("a-command-added-later", {"timeout-action": "600000"}),
+    ],
+)
+def test_a_named_timeout_bounds_the_wait_well_past_it(command, options):
+    assert 3 * 600 < cli._socket_timeout(command, options) < float("inf")
 
-    assert cli._socket_timeout("attach", guard) > both
-    assert cli._socket_timeout("attach", {**guard, "cdp-timeout": "600000"}) > 1200
 
-
-def test_every_command_with_a_longer_wait_exists():
-    assert cli._PAGE_WAITS.keys() <= cli.COMMAND_SPECS.keys()
+def test_kill_all_gives_up_quickly_whatever_the_timeouts_say():
+    assert cli._socket_timeout("kill-all", {"timeout-action": "0"}) == cli.KILL_ALL_SOCKET_TIMEOUT
 
 
 async def test_the_daemon_asks_a_cdp_endpoint_without_limit_for_a_timeout_of_zero():
@@ -109,13 +98,24 @@ async def test_the_daemon_asks_a_cdp_endpoint_without_limit_for_a_timeout_of_zer
 
 
 @contextlib.contextmanager
-def daemon_answering_after(seconds):
-    """A daemon that takes `seconds` to answer each request. Yields its port."""
+def daemon_answering_after(seconds, list_after=0):
+    """A daemon that takes `seconds` to answer a command and `list_after` to answer `list`.
+
+    Yields its port and the commands it was sent.
+    """
     server = socket.create_server(("127.0.0.1", 0))
     done = threading.Event()
     reply = json.dumps({"success": True, "output": "answered"}).encode()
+    commands = []
 
     server.settimeout(0.1)  # closing a socket does not wake an accept() on Linux
+
+    def answer(connection):
+        with connection, contextlib.suppress(OSError):
+            command = json.loads(connection.recv(65536)[4:])["command"]
+            commands.append(command)
+            done.wait(list_after if command == "list" else seconds)
+            connection.sendall(struct.pack("!I", len(reply)) + reply)
 
     def serve():
         while not done.is_set():
@@ -125,15 +125,12 @@ def daemon_answering_after(seconds):
                 continue
             except OSError:  # closed
                 return
-            with connection, contextlib.suppress(OSError):
-                connection.recv(65536)
-                done.wait(seconds)
-                connection.sendall(struct.pack("!I", len(reply)) + reply)
+            threading.Thread(target=answer, args=(connection,), daemon=True).start()
 
     thread = threading.Thread(target=serve, daemon=True)
     thread.start()
     try:
-        yield server.getsockname()[1]
+        yield server.getsockname()[1], commands
     finally:
         done.set()
         server.close()
@@ -143,8 +140,8 @@ def daemon_answering_after(seconds):
 @pytest.fixture
 def short_waits(monkeypatch):
     monkeypatch.setattr(cli, "DEFAULT_SOCKET_TIMEOUT", 0.5)
-    monkeypatch.setattr(cli, "SESSION_START_WAIT_SECONDS", 0)
-    monkeypatch.setattr(cli, "SOCKET_MARGIN", 0)
+    monkeypatch.setattr(cli, "PROBE_INTERVAL", 0.2)
+    monkeypatch.setattr(cli, "PROBE_TIMEOUT", 0.5)
     monkeypatch.setattr(cli, "INTERRUPT_POLL", 0.05)
 
 
@@ -156,20 +153,38 @@ def _main(monkeypatch, port, *argv):
     cli.main()
 
 
-@pytest.mark.parametrize("flag", ["--timeout-navigation=60000", "--timeout-navigation=0"])
-def test_a_reply_after_the_usual_wait_still_arrives(short_waits, monkeypatch, capsys, flag):
-    with daemon_answering_after(1.5) as port:
+def _given_up(monkeypatch, capsys, port, *argv):
+    """Run a command that is to fail for want of a reply; returns how long that took."""
+    started = time.monotonic()
+    with pytest.raises(SystemExit) as stopped:
+        _main(monkeypatch, port, *argv)
+    assert stopped.value.code == 1
+    assert f"cannot reach the daemon on port {port}" in capsys.readouterr().out
+    return time.monotonic() - started
+
+
+@pytest.mark.parametrize("flag", ["--timeout-navigation=600000", "--timeout-action=0"])
+def test_a_reply_after_the_usual_wait_arrives_while_the_daemon_answers(short_waits, monkeypatch, capsys, flag):
+    with daemon_answering_after(1.5) as (port, commands):
         _main(monkeypatch, port, "goto", "https://example.com", flag)
 
     assert capsys.readouterr().out.strip() == "answered"
+    assert commands.count("list") > 1  # asked, and asked again
 
 
-def test_a_daemon_that_answers_nothing_is_still_noticed(short_waits, monkeypatch, capsys):
-    with daemon_answering_after(30) as port, pytest.raises(SystemExit) as stopped:
-        _main(monkeypatch, port, "goto", "https://example.com")
+@pytest.mark.parametrize("flags", [[], ["--timeout-navigation=600000"], ["--timeout-action=0"]])
+def test_a_daemon_that_answers_nothing_is_still_noticed(short_waits, monkeypatch, capsys, flags):
+    with daemon_answering_after(30, list_after=30) as (port, _):
+        assert _given_up(monkeypatch, capsys, port, "goto", "https://example.com", *flags) < 5
 
-    assert stopped.value.code == 1
-    assert f"cannot reach the daemon on port {port}" in capsys.readouterr().out
+
+def test_a_command_that_never_ends_is_given_up_at_the_limit(short_waits, monkeypatch, capsys):
+    with daemon_answering_after(30) as (port, commands):
+        # 0.5 s, and five times the 200 ms named.
+        took = _given_up(monkeypatch, capsys, port, "goto", "https://example.com", "--timeout-navigation=200")
+
+    assert 1.4 < took < 5
+    assert "list" in commands
 
 
 @pytest.fixture
@@ -180,29 +195,42 @@ def ctrl_c_raises():
     signal.signal(signal.SIGINT, before)
 
 
-def test_ctrl_c_ends_a_wait_without_a_limit(ctrl_c_raises):
+@pytest.mark.parametrize("probing", [False, True])
+def test_ctrl_c_ends_a_wait_without_a_limit(short_waits, ctrl_c_raises, monkeypatch, probing):
+    # Before the first probe, and during one that gets no answer.
+    monkeypatch.setattr(cli, "DEFAULT_SOCKET_TIMEOUT", 0.2 if probing else 60)
+    monkeypatch.setattr(cli, "PROBE_TIMEOUT", 30)
     # interrupt_main(), like Ctrl-C on Windows, does not cut a blocking recv() short.
-    with daemon_answering_after(10) as port:
-        interrupt = threading.Timer(0.5, _thread.interrupt_main)
+    with daemon_answering_after(30, list_after=30) as (port, commands):
+        interrupt = threading.Timer(1, _thread.interrupt_main)
         interrupt.start()
         started = time.monotonic()
         with pytest.raises(KeyboardInterrupt):
             cli._send_command("click", ["e5"], {"timeout-action": "0"}, port)
 
     assert time.monotonic() - started < 5
+    assert commands == (["click", "list"] if probing else ["click"])
 
 
 @pytest.mark.parametrize(
     ("tool", "params", "seconds"),
     [
         ("patchright_wait", {"milliseconds": 600000, "url_pattern": ""}, 600),
-        ("patchright_attach", {"cdp_url": "http://127.0.0.1:1", "cdp_timeout": 600000}, 1200),  # guarded: two phases
+        ("patchright_attach", {"cdp_url": "http://127.0.0.1:1", "cdp_timeout": 600000}, 1200),  # two phases
     ],
 )
 def test_the_mcp_server_outlasts_the_cli(monkeypatch, tool, params, seconds):
     limits = _mcp_limits(monkeypatch, tool, params)
 
     assert limits[0] > seconds + protocol.SESSION_START_WAIT_SECONDS
+
+
+def test_the_mcp_server_outlasts_the_cli_on_an_attach(monkeypatch):
+    params = {"cdp_url": "http://127.0.0.1:1", "cdp_timeout": 30000}
+
+    assert _mcp_limits(monkeypatch, "patchright_attach", params)[0] > cli._socket_timeout(
+        "attach", {"cdp-timeout": 30000}
+    )
 
 
 def test_the_mcp_server_sets_no_limit_on_an_attach_without_one(monkeypatch):

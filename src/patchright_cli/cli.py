@@ -19,7 +19,6 @@ from pathlib import Path
 
 from patchright_cli import __version__, protocol, values
 from patchright_cli.protocol import (
-    DEFAULT_CDP_TIMEOUT,
     DEFAULT_PICK_WAIT,
     DEFAULT_PORT,
     PROTOCOL_VERSION,
@@ -478,19 +477,13 @@ def _warn_outdated_version() -> None:
 
 DEFAULT_SOCKET_TIMEOUT = 120
 ANNOTATE_SOCKET_MARGIN = 30
-# For what a command does besides waiting out the limits it names: launching Chrome, the snapshot, downloads.
+# What `wait <ms>` does besides sleeping.
 SOCKET_MARGIN = 30
-# The timeout flags each command really waits on. Only these lengthen the wait, so a command that is not listed,
-# a new one too, keeps the finite default whatever a request or a config file says.
-_PAGE_WAITS = {
-    **dict.fromkeys(
-        ("dblclick", "fill", "hover", "select", "check", "uncheck", "drag", "drop", "upload", "scroll-to")
-        + ("wait-for", "screenshot", "snapshot", "find", "text", "html", "eval", "generate-locator", "highlight"),
-        ("timeout-action",),
-    ),
-    **dict.fromkeys(("open", "goto", "go-back", "go-forward", "reload", "tab-new", "wait"), ("timeout-navigation",)),
-    "click": ("timeout-action", "timeout-navigation"),
-}
+# A command can spend a timeout more than once: on the element, on the page that leads to, on the snapshot.
+TIMEOUT_SPENDS = 5
+# Past DEFAULT_SOCKET_TIMEOUT a reply is awaited only while the daemon answers `list`, asked this often.
+PROBE_INTERVAL = 30
+PROBE_TIMEOUT = 5
 
 
 # `kill-all` is the way out of a wedged daemon, so it gives up asking quickly
@@ -499,10 +492,9 @@ KILL_ALL_SOCKET_TIMEOUT = 20
 # After that, a daemon that still answers `list` within the probe timeout is
 # given up to the old 120s to finish shutting down before it is killed.
 KILL_ALL_GRACE = 120
-KILL_ALL_PROBE_TIMEOUT = 5
 
 
-def _milliseconds(raw) -> float | None:
+def _duration(raw) -> float | None:
     """A duration the request names, or None for none (or one the daemon will refuse)."""
     if isinstance(raw, bool):
         return None
@@ -513,54 +505,26 @@ def _milliseconds(raw) -> float | None:
     return value if math.isfinite(value) and value >= 0 else None
 
 
-def _page_waits(command: str, args: list | tuple, options: dict) -> tuple[str, ...]:
-    """The timeout flags this request can wait out."""
-    # These wait only with the argument that gives them something to wait for.
-    idle = {
-        "open": not args,
-        "tab-new": not args,
-        "wait": "url" not in options,
-        "eval": len(args) < 2,  # without a ref the expression runs in the page, which no timeout bounds
-        "html": not (args or "selector" in options),
-    }
-    return () if idle.get(command) else _PAGE_WAITS.get(command, ())
-
-
 def _socket_timeout(command: str, options: dict, args: list | tuple = ()) -> float | None:
-    """How long to wait on the daemon for this command; None for no limit.
+    """The longest to wait on the daemon for this command; None for no limit.
 
-    `show --annotate` and `pick-locator` block on a person, so the default
-    would hang up while they are still drawing or looking for the element.
-    A request that names longer limits of its own gets those on top of the
-    wait for its session. Everything else keeps the generous-but-finite
-    default, which is what catches a wedged daemon.
+    `show --annotate` and `pick-locator` block on a person, and `wait <ms>` sleeps, so each gets the time it
+    asks for. A request that names timeouts gets those on top. `_send_command` gives up sooner on a daemon
+    that stops answering.
     """
     if command == "kill-all":
         return KILL_ALL_SOCKET_TIMEOUT
-    if command == "pick-locator" and not options.get("cancel"):
-        default_wait = DEFAULT_PICK_WAIT
-    elif command == "show" and options.get("annotate"):
-        default_wait = 300
-    else:
-        if command == "attach":
-            # A guarded attach spends the CDP timeout twice: on /json/version, then on the WebSocket.
-            guarded = options.get("web-only") or options.get("block-networks") not in (None, "", "none")
-            limits = [_milliseconds(options.get("cdp-timeout", DEFAULT_CDP_TIMEOUT))] * (2 if guarded else 1)
-        else:
-            limits = [_milliseconds(options.get(flag)) for flag in _page_waits(command, args, options)]
-        if 0 in limits:
-            return None
-        if command == "wait" and args:
-            limits.append(_milliseconds(args[0]))  # `wait 0` waits for nothing, so it is no limit of the above kind
-        longest = SESSION_START_WAIT_SECONDS + sum(ms or 0 for ms in limits) / 1000 + SOCKET_MARGIN
-        return max(DEFAULT_SOCKET_TIMEOUT, longest)
-    try:
-        wait = float(options.get("wait", default_wait))
-    except (TypeError, ValueError):
-        return DEFAULT_SOCKET_TIMEOUT
-    if not math.isfinite(wait):
-        return DEFAULT_SOCKET_TIMEOUT  # the daemon rejects it straight away
-    return max(DEFAULT_SOCKET_TIMEOUT, wait + ANNOTATE_SOCKET_MARGIN)
+    named = [_duration(options.get(flag)) for flag in ("timeout-action", "timeout-navigation", "cdp-timeout")]
+    if 0 in named:
+        return None
+    longest = DEFAULT_SOCKET_TIMEOUT
+    if (command == "pick-locator" and not options.get("cancel")) or (command == "show" and options.get("annotate")):
+        seconds = _duration(options.get("wait", DEFAULT_PICK_WAIT if command == "pick-locator" else 300))
+        longest = max(longest, (seconds or 0) + ANNOTATE_SOCKET_MARGIN)
+    elif command == "wait" and args:
+        sleep = (_duration(args[0]) or 0) / 1000
+        longest = max(longest, SESSION_START_WAIT_SECONDS + sleep + SOCKET_MARGIN)
+    return longest + TIMEOUT_SPENDS * sum(ms or 0 for ms in named) / 1000
 
 
 # A blocking recv() is not interrupted by Ctrl-C on Windows, so the reply is read
@@ -603,13 +567,43 @@ def _send_command(
 
         sock.settimeout(INTERRUPT_POLL)
         deadline = time.monotonic() + wait
+        # A `timeout` the caller gives is all there is to wait, so the probe never probes in turn.
+        check = None if timeout is not None else _wedge_check(port)
         # Read length-prefixed response
-        header = _recv_exact(sock, 4, deadline)
+        header = _recv_exact(sock, 4, deadline, check)
         length = struct.unpack("!I", header)[0]
-        resp_data = _recv_exact(sock, length, deadline)
+        resp_data = _recv_exact(sock, length, deadline, check)
         return json.loads(resp_data.decode("utf-8"))
     finally:
         sock.close()
+
+
+def _daemon_answers(port: int) -> bool:
+    """False when the daemon takes a connection and leaves `list` unanswered: it is wedged, not busy.
+
+    A closed port is no such sign: the daemon is in its final cleanup, or gone.
+    """
+    try:
+        _send_command("list", [], {"session": "default"}, port, timeout=PROBE_TIMEOUT)
+    except ConnectionRefusedError:
+        pass
+    except (ConnectionError, OSError):
+        return False
+    return True
+
+
+def _wedge_check(port: int):
+    """What to run while a reply is awaited: past DEFAULT_SOCKET_TIMEOUT, TimeoutError once the daemon is wedged."""
+    ask_at = time.monotonic() + DEFAULT_SOCKET_TIMEOUT
+
+    def check() -> None:
+        nonlocal ask_at
+        if time.monotonic() >= ask_at:
+            if not _daemon_answers(port):
+                raise TimeoutError("timed out")
+            ask_at = time.monotonic() + PROBE_INTERVAL
+
+    return check
 
 
 def _port_listening(port: int) -> bool:
@@ -658,11 +652,7 @@ def _await_daemon_exit(port: int, deadline: float) -> bool:
     while time.monotonic() < deadline:
         if daemon_pid.live_daemon_pid(protocol.daemon_dir(), port) is None and not _port_listening(port):
             return True
-        try:
-            _send_command("list", [], {"session": "default"}, port, timeout=KILL_ALL_PROBE_TIMEOUT)
-        except ConnectionRefusedError:
-            pass
-        except (ConnectionError, OSError):
+        if not _daemon_answers(port):
             return False
         time.sleep(0.5)
     return False
@@ -745,11 +735,11 @@ def _send_pick_locator(args: list, options: dict, port: int) -> dict:
         sys.exit(130)
 
 
-def _recv_exact(sock: socket.socket, n: int, deadline: float | None = None) -> bytes:
+def _recv_exact(sock: socket.socket, n: int, deadline: float | None = None, check=None) -> bytes:
     """Receive exactly n bytes from socket.
 
     With a `deadline` the socket has a short timeout of its own: each one that
-    expires is retried until the deadline passes.
+    expires is retried until the deadline passes, after `check()` if there is one.
     """
     buf = bytearray()
     while len(buf) < n:
@@ -758,6 +748,8 @@ def _recv_exact(sock: socket.socket, n: int, deadline: float | None = None) -> b
         except TimeoutError:
             if deadline is None or time.monotonic() >= deadline:
                 raise
+            if check:
+                check()
             continue
         if not chunk:
             raise ConnectionError("Connection closed by daemon")

@@ -115,7 +115,7 @@ These go *after* the command instead:
                         # Also settable up front via $PATCHRIGHT_CLI_IDLE_TIMEOUT.
 --timeout-action=10000  # Default action timeout (ms); 0 means no limit
 --timeout-navigation=30000 # Default navigation timeout (ms); on `open` and `tab-new` too; 0 means no limit.
-                        # On a command that waits on them, the CLI waits for the reply longer too.
+                        # The CLI then waits past its usual 120 s while the daemon still answers.
 ```
 
 ---
