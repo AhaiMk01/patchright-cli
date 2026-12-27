@@ -11,13 +11,12 @@ import sys
 import threading
 import time
 from http.server import BaseHTTPRequestHandler, HTTPServer
-from unittest.mock import AsyncMock, MagicMock
 
 import anyio
 import pytest
 
 from patchright_cli import cli, mcp_server, protocol
-from patchright_cli.daemon import DaemonState, Session, _fetch_cdp_version, handle_command
+from patchright_cli.daemon import _fetch_cdp_version
 
 
 @pytest.mark.parametrize(
@@ -270,20 +269,3 @@ async def test_a_cancelled_mcp_call_ends_its_cli(tmp_path, monkeypatch):
     await asyncio.sleep(1)
 
     assert beats.stat().st_size == at_cancel
-
-
-@pytest.mark.parametrize("zero", [0, "0"])
-async def test_the_daemon_takes_a_timeout_of_zero_as_no_limit(zero):
-    page = MagicMock()
-    page.url = "https://example.com"
-    page.title = AsyncMock(return_value="Example")
-    context = MagicMock()
-    context.pages = [page]
-    state = MagicMock(spec=DaemonState)
-    state.sessions = {"default": Session("default", context, [page])}
-
-    options = {"timeout-action": zero, "timeout-navigation": zero}
-    await handle_command(state, {"command": "url", "options": options})
-
-    page.set_default_timeout.assert_called_once_with(0.0)
-    page.set_default_navigation_timeout.assert_called_once_with(0.0)

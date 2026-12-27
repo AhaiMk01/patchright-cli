@@ -62,6 +62,8 @@ CLI (cli.py) --TCP:9321--> Daemon (daemon.py) --Patchright--> Chrome
 
 - **Screenshots (`src/patchright_cli/capture.py`)**: Chrome stops drawing a tab that is not in front, and a screenshot of it then hangs. `drawn(page)` starts a tiny CDP screencast when a screenshot has not finished after 0.3 s, which makes Chrome draw the tab without bringing it to the front. Take every screenshot inside it.
 
+- **Timeouts (`src/patchright_cli/timeouts.py`)**: `--timeout-action` and `--timeout-navigation` belong to the command, not to its page, which other callers share. `command_timeouts(page, options)` holds them in a ContextVar, and Playwright's calls read them through the page's timeout settings. Never call `page.set_default_timeout` or `page.set_default_navigation_timeout`: both last as long as the page.
+
 - **Snapshot (`src/patchright_cli/snapshot.py`, `snapshot_text.py`)**: One full-page `page.aria_snapshot(mode="ai")` per tab (kept as `Tab.last_raw`) gives Playwright's own refs (`e5`, `f3e5` in iframes and after navigation); `page.get_by_ref` resolves them. Any other `aria_snapshot()` call replaces the page's ref map, so `snapshot.py` is the only caller (a unit test greps for it) and scoping, `--depth`, `-i` and `find` are text operations in `snapshot_text.py`. `scripts/ref_sweep/` is the before/after sweep of every ref-taking command; rerun it on a patchright bump. Snapshots are saved as YAML to `.patchright-cli/` in the caller's cwd.
 
 ## Key Design Decisions

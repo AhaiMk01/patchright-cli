@@ -48,6 +48,7 @@ from patchright_cli.protocol import (
 )
 from patchright_cli.snapshot import EMPTY_SNAPSHOT, ai_snapshot, is_target_closed, probe_ref, save_snapshot
 from patchright_cli.snapshot_text import SnapshotIndex, has_ref, normalize_ref, render_hits
+from patchright_cli.timeouts import command_timeouts
 
 logger = logging.getLogger("patchright-cli.daemon")
 
@@ -2678,21 +2679,6 @@ async def _refs_of(session: Session, page, locators: list) -> list[str | None]:
                 ok = await page.get_by_ref(ref).count() == 1
         refs.append(ref if ok else None)
     return refs
-
-
-async def _apply_timeouts(page, options: dict) -> None:
-    """Apply per-command timeout overrides from CLI options."""
-    # `is not None`: a config file or a client can send the number 0, which means no limit.
-    if options.get("timeout-action") is not None:
-        try:
-            page.set_default_timeout(float(options["timeout-action"]))
-        except Exception:
-            pass
-    if options.get("timeout-navigation") is not None:
-        try:
-            page.set_default_navigation_timeout(float(options["timeout-navigation"]))
-        except Exception:
-            pass
 
 
 # ---------------------------------------------------------------------------
@@ -6322,11 +6308,11 @@ async def _run_command(state: DaemonState, msg: dict) -> dict:
             return _no_page_reply()
 
         in_default_tab = tab_name == DEFAULT_TAB and cmd in _PAGE_COMMANDS
-        with session.default_tab_command(page) if in_default_tab else contextlib.nullcontext():
+        with (
+            session.default_tab_command(page) if in_default_tab else contextlib.nullcontext(),
+            contextlib.nullcontext() if cmd in _PAGELESS else command_timeouts(page, options),
+        ):
             if page is not None:
-                # A page-less command works on another page, or none: this one keeps its defaults.
-                if cmd not in _PAGELESS:
-                    await _apply_timeouts(page, options)
                 await _draw_action_callout(session, page, cmd, args)
             succeeded = False
             try:
