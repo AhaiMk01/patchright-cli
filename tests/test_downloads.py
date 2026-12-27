@@ -508,6 +508,21 @@ async def test_a_popups_download_is_listed_by_the_page_that_started_it(tmp_path,
 
 
 @pytest.mark.asyncio
+async def test_a_page_that_does_not_answer_does_not_hold_up_the_open(tmp_path, monkeypatch):
+    monkeypatch.setattr(daemon, "PLACING_SECONDS", 0.05)
+    state, session, _ = await _browser(_site())
+
+    async def silent(_page):
+        await asyncio.Event().wait()
+
+    session.context.new_cdp_session = AsyncMock(side_effect=silent)
+
+    reply = await asyncio.wait_for(_run(state, tmp_path, "open", [ZIP], **{"no-downloads": True}), 1)
+
+    assert reply["downloads"] == REFUSED
+
+
+@pytest.mark.asyncio
 async def test_a_phrase_in_a_call_log_does_not_make_a_failure_a_file(tmp_path):
     page = _Page()
     log = 'Call log:\n  - navigating to "https://site.example/Download is starting"'

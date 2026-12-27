@@ -76,7 +76,7 @@ DEFAULT_TAB = "default"
 MAX_LOG_ENTRIES = 1000
 # How many closed pages a session remembers, for popups of theirs that have not loaded yet.
 MAX_CLOSED_OPENERS = 100
-# How long `detach` waits for new tabs whose owner is still being looked up.
+# How long a command waits for the lookup of a page or of its owner.
 PLACING_SECONDS = 2.0
 
 DOWNLOAD_WAIT_SECONDS = 5.0
@@ -538,8 +538,10 @@ class Session:
     async def refuse_downloads(self, page) -> None:
         """Save no download of `page`, or of the popups it opens from now on."""
         self._no_download_pages.add(page)
-        # Records its frame, by which a popup still knows it after it has closed.
-        await self._identify(page)
+        # Records its frame, by which a popup still knows it after it has closed. A busy page may not answer.
+        with contextlib.suppress(TimeoutError):
+            async with asyncio.timeout(PLACING_SECONDS):
+                await self._identify(page)
 
     def _inherit_refusal(self, page, source) -> None:
         """A popup takes no download if `source`, the page that opened it, takes none."""
