@@ -812,6 +812,16 @@ class TestAttachedChrome:
         finally:
             run("close")
 
+    def test_attach_no_snapshot_writes_no_file(self, daemon, running_chrome, tmp_path):
+        options = {"session": "attached-quiet-e2e", "cdp": running_chrome, "no-snapshot": True}
+        attached = _send_tcp(daemon, "attach", options=options, cwd=str(tmp_path))
+        try:
+            assert attached["success"] is True, attached
+            assert "### Page" in attached["output"] and "### Snapshot" not in attached["output"]
+            assert not (tmp_path / ".patchright-cli").exists()
+        finally:
+            _cmd(daemon, "close", options={"session": "attached-quiet-e2e"})
+
 
 @pytest.mark.e2e
 class TestGeneratedFiles:

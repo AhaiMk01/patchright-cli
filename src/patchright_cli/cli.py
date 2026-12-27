@@ -776,6 +776,7 @@ COMMAND_SPECS: dict[str, dict] = {
             "cdp-headers": "Extra headers for the CDP connection (default: none)",
             "cdp-timeout": "CDP connect timeout in ms (default: 30000)",
             "block-networks": "Refuse navigation to link-local|private addresses (default: allow all)",
+            "no-snapshot": "Do not take a snapshot or write its file (default: off)",
         },
         "examples": ["attach --cdp=http://localhost:9222", "attach --cdp=http://localhost:9222 --context=host"],
     },

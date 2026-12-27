@@ -5562,7 +5562,8 @@ async def _run_command(state: DaemonState, msg: dict) -> dict:
             )
             if session.page:
                 session.push_history(session.page.url)
-            return _with_notices(session, await _page_info(session, cwd))
+            reply = await _page_info(session, cwd, snapshot=not options.get("no-snapshot"))
+            return _with_notices(session, reply)
 
         if cmd == "delete-data":
             target = state.sessions.get(session_name)

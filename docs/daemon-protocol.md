@@ -66,6 +66,8 @@ file. A missing file can indicate that the daemon has not started or has stopped
 
 `options.session` and `options.tab` select a session and named tab; both default
 to `default`. Command-specific arguments and options follow CLI help.
+`no-snapshot` on `open` and `attach` returns the page without taking or writing a
+snapshot.
 
 `timeout-action` and `timeout-navigation` are in milliseconds, and `0` means no
 limit. A reply can take that long plus up to 60 seconds, which `open` and

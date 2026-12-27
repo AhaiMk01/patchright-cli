@@ -134,6 +134,7 @@ open --background             # Headed, but the window and its new tabs do not t
                               # (also opens tabs in the background on an attached session); ignored with a note on launched headless sessions
 attach --cdp=<url>            # Attach to existing Chrome via CDP (fresh, isolated context)
 attach --cdp=<url> --context=host  # Use the Host Context: the browser's own logins, cookies, storage
+attach --cdp=<url> --no-snapshot   # As on `open`: no snapshot file
 close                         # Close the whole session: every tab, and the browser; refused on --context=host -- use detach
 --tab <name> close            # Close only that named tab; the session stays while other tabs are in use,
                               # and closes with it (the reply says so) when it was the last tab in use
@@ -472,7 +473,7 @@ arguments shows whether the daemon is up and which sessions are open.
 ```bash
 # Core
 open [url] [--block-networks] [--headed] [--background] [--no-snapshot] [--webmcp]  # Open browser, or use the open one, and load the URL (starts daemon if needed)
-attach --cdp=<url> [--cdp-headers] [--cdp-timeout] [--block-networks]  # Attach to running Chrome via CDP
+attach --cdp=<url> [--cdp-headers] [--cdp-timeout] [--block-networks] [--no-snapshot]  # Attach to running Chrome via CDP
 goto <url>                              # Navigate to URL
 click <ref> [button] [--modifiers] [--scroll]  # Click element
 dblclick <ref> [button] [--modifiers]   # Double-click element
