@@ -1270,8 +1270,9 @@ async def test_a_files_tab_gives_the_default_tab_no_page_that_is_closed_or_a_nam
 async def test_a_chain_of_tabs_keeps_no_closed_page_alive(url):
     _, session, (mine, _) = await _state("https://mine.test", "https://other.test")
     chain = [mine]
+    # As from a Ctrl+click: Patchright itself keeps the opener of a tab that has one.
     for _ in range(9):
-        chain.append(await _popup(session, chain[-1], url))
+        chain.append(await _popup(session, None, url))
         _closes(chain[-2])
     assert session.page is chain[-1]
     closed = [weakref.ref(page) for page in chain[:-1]]

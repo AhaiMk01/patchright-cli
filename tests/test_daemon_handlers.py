@@ -219,6 +219,7 @@ async def test_a_links_new_tab_enters_the_history_of_the_tab_that_moved_to_it(mo
     mock_state.sessions = {"default": mock_session}
     _action_locator(mock_session, href="https://example.com/tab")
     opened = MagicMock(url="https://example.com/tab")
+    mock_session.pages = [mock_session.page, opened]
     link = MagicMock(followed=followed, run=AsyncMock(return_value=opened))
     with patch("patchright_cli.daemon.LinkClick", return_value=link):
         await _run_action(mock_state, "click", ["e1"], {})
