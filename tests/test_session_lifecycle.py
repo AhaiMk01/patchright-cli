@@ -401,3 +401,19 @@ async def test_a_tab_new_that_still_loads_keeps_the_session_open(launching):
 
     assert "still in use" in closed["output"], closed
     assert (await opening)["success"] is True
+
+
+@pytest.mark.asyncio
+async def test_an_open_whose_browser_closes_while_the_tab_opens_still_replies(launching):
+    """Patchright can leave `new_page` unanswered then, and the command held the daemon up for good."""
+    state, launched = launching
+    await _run(state, "open", tab="a")
+    _holds_new_pages(launched[0])  # and never lets one go
+    launched[0].close.side_effect = lambda: launched[0].fire("close")
+    opening = asyncio.ensure_future(_run(state, "open", tab="b"))
+    await _settle()
+
+    await _run(state, "close")
+    reply = await asyncio.wait_for(opening, 5)
+
+    assert reply["success"] is False and reply["code"] == "target_closed", reply

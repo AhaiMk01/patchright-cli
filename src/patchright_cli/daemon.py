@@ -96,6 +96,10 @@ CDP_CONTEXT_MODES = ("new", "host")
 _ACTIVE_TAB: contextvars.ContextVar = contextvars.ContextVar("patchright_active_tab", default=None)
 
 
+class TargetClosedError(Exception):
+    """Same name as Patchright's, which is how `is_target_closed` tells one."""
+
+
 class Tab:
     """One caller's view of a session: a page, its refs, and its own history.
 
@@ -143,8 +147,8 @@ class Session:
     ):
         self.name = name
         self.context = context
-        # Chrome closed the context: a person, a crash, or a dropped connection. Pages say nothing about this.
-        self.browser_ended = False
+        # Set when Chrome closes the context: a person, a crash, a dropped connection, or this daemon.
+        self._context_closed = asyncio.Event()
         self.browser = browser  # Browser handle for CDP-connected sessions (None for launch_persistent_context)
         self.is_attached = is_attached  # True if created via `attach --cdp=...`
         self.cdp_endpoint = cdp_endpoint
@@ -274,7 +278,7 @@ class Session:
 
     async def setup_listeners(self):
         """Attach the context's close, network, dialog and page listeners."""
-        self.context.on("close", lambda *_: setattr(self, "browser_ended", True))
+        self.context.on("close", lambda *_: self._context_closed.set())
         # Dialogs are handled on the context, not per page: a new page can show
         # one before its page listeners are attached, and with no listener at
         # all Playwright closes the dialog itself (a Host Page's included).
@@ -977,17 +981,39 @@ class Session:
             ) from lookup_error
         return self.browser_context_id
 
+    @property
+    def browser_ended(self) -> bool:
+        """Whether Chrome closed the context. Pages say nothing about this: a live browser can have none."""
+        return self._context_closed.is_set()
+
+    async def _unless_closed(self, opening: Awaitable):
+        """Await `opening` a page. Patchright can leave that unanswered when the context closes under it."""
+        opening = asyncio.ensure_future(opening)
+        closed = asyncio.ensure_future(self._context_closed.wait())
+        try:
+            await asyncio.wait({opening, closed}, return_when=asyncio.FIRST_COMPLETED)
+            if not opening.done():
+                # Its own error usually follows at once.
+                await asyncio.wait({opening}, timeout=1)
+            if not opening.done():
+                raise TargetClosedError("Target page, context or browser has been closed")
+            return opening.result()
+        finally:
+            closed.cancel()
+            opening.cancel()
+
     async def new_page(self, *, background: bool | None = None):
         """Open a Page in this Session's context and record it as ours."""
         use_background = self.background if background is None else background
         if use_background:
             bc_id = await self.ensure_background_context_id()
             if bc_id is not None:
-                page = await new_background_page(self.context, browser_context_id=bc_id)
+                opening = new_background_page(self.context, browser_context_id=bc_id)
             else:
-                page = await new_background_page(self.context)
+                opening = new_background_page(self.context)
         else:
-            page = await self.context.new_page()
+            opening = self.context.new_page()
+        page = await self._unless_closed(opening)
         self.own_pages.add(page)
         if page in self._crashed:
             # It crashed before it was ours, so the crash handler could not close it.
