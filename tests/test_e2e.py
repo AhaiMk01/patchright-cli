@@ -1593,7 +1593,10 @@ class TestLinkClicks:
     def test_a_named_tabs_button_lists_its_window_and_stays(self):
         self.run("open", self.site, tab="inbox")
         output = self.button("window", tab="inbox")
-        assert f"- [2] {self.site}/popup\n- This tab stays on its page" in output
+        assert (
+            f"- [2] {self.site}/popup\n- This tab stays on its page; run `goto <url>` to open that address here"
+            in output
+        )
         assert [self.title(), self.title(tab="inbox")] == ["links", "links"]
         assert self.run("adopt", "2", tab="report")["success"] is True
         assert self.title(tab="report") == "popup"

@@ -2584,7 +2584,7 @@ def _new_tab_lines(session: Session, opener, opened) -> list[str]:
     else:
         adopt = f", or `--tab=<new-name> adopt {session.pages.index(opened)}` to work in the new tab"
         lines.append(
-            "- This tab stays on its page; run `goto <url>` to open the link here"
+            "- This tab stays on its page; run `goto <url>` to open that address here"
             + ("" if session._is_host_page(opened) else adopt)
         )
     return lines
