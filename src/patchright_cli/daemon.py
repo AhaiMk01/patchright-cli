@@ -181,7 +181,9 @@ class Session:
         # Such a page is in `pages`, but no command holds it yet.
         self._opening: list[str] = []
         self._arriving_pages: weakref.WeakSet = weakref.WeakSet()
-        # Commands that want the same new tab name take its lock in turn, so it gets one page.
+        # Named tabs that commands are about to open, in use before any has a page. Commands that
+        # want the same new name take its lock in turn, so it gets one page.
+        self._wanted_tabs: list[str] = []
         self._tab_locks: weakref.WeakValueDictionary[str, asyncio.Lock] = weakref.WeakValueDictionary()
         # The pages that a `tab-new` still loads, and the popups of those, by the
         # page that `tab-new` opened. The default tab goes to none of them on its own.
@@ -720,22 +722,33 @@ class Session:
 
     async def open_tab(self, name: str, *, background: bool | None = None) -> Tab:
         """Return the named tab, giving it a fresh page on first use."""
-        async with self._tab_locks.setdefault(name, asyncio.Lock()):
-            existing = self.tabs.get(name)
-            if existing is not None and not existing.gone:
-                return existing
-            # Leaves the default tab's page alone: whatever it does meanwhile (a
-            # close outside, a tab-select) stands.
-            async with self._opening_page(name, background=background) as page:
-                self._had_named_tabs = True
-                tab = Tab(name, page)
-                if self._is_dead(page):
-                    tab.gone = True
-                elif page not in self.pages:
-                    self.pages.append(page)
-                self.tabs[name] = tab
-                self._named_callers_pages.add(page)
+        lock = self._tab_locks.setdefault(name, asyncio.Lock())
+        with self.wanting_tab(name):
+            async with lock:
+                existing = self.tabs.get(name)
+                if existing is not None and not existing.gone:
+                    return existing
+                # Leaves the default tab's page alone: whatever it does meanwhile (a
+                # close outside, a tab-select) stands.
+                async with self._opening_page(name, background=background) as page:
+                    self._had_named_tabs = True
+                    tab = Tab(name, page)
+                    if self._is_dead(page):
+                        tab.gone = True
+                    elif page not in self.pages:
+                        self.pages.append(page)
+                    self.tabs[name] = tab
+                    self._named_callers_pages.add(page)
         return tab
+
+    @contextlib.contextmanager
+    def wanting_tab(self, name: str):
+        """Count the named tab `name` as in use while a command is about to open it."""
+        self._wanted_tabs.append(name)
+        try:
+            yield
+        finally:
+            self._wanted_tabs.remove(name)
 
     @contextlib.asynccontextmanager
     async def opening_default_page(self):
@@ -782,7 +795,7 @@ class Session:
         return next((name for name, tab in self.tabs.items() if tab.page is page), None)
 
     def is_opening(self, name: str) -> bool:
-        return name in self._opening
+        return name in self._wanted_tabs
 
     def may_be_opening(self, page) -> bool:
         """Whether `page` may belong to a tab that a command is still opening."""
@@ -827,16 +840,20 @@ class Session:
         return in_use > 0
 
     def tab_counts(self) -> tuple[int, int]:
-        """How many open pages are in use, and how many are not.
+        """How many tabs are in use, and how many open pages are not.
 
-        A named tab's page is in use. The pages no named tab owns are the
-        default tab's: in use once someone works in the default tab, otherwise
-        unused (the page Chrome launched with, in a session opened only through
-        `--tab`). The two add up to what `tab-list` shows.
+        A named tab is in use. The pages no named tab owns are the default
+        tab's: in use once someone works in the default tab, otherwise unused
+        (the page Chrome launched with, in a session opened only through
+        `--tab`). A tab that a command is still opening is in use too.
         """
         named = {id(tab.page) for name, tab in self.tabs.items() if name != DEFAULT_TAB and not tab.gone}
-        others = sum(1 for page in self.pages if id(page) not in named)
-        return (len(named) + others, 0) if self.default_in_use else (len(named), others)
+        opening = {name for name in self._wanted_tabs if name not in self.tabs or self.tabs[name].gone}
+        in_use = len(named) + len(opening) + self._opening.count(DEFAULT_TAB)
+        # A page that arrived while a tab opens is probably that tab's, counted above.
+        others = sum(1 for page in self.pages if id(page) not in named and page not in self._arriving_pages)
+        # `_loading_pages`: a `tab-new` whose page is still loading.
+        return (in_use + others, 0) if self.default_in_use or self._loading_pages else (in_use, others)
 
     @contextlib.contextmanager
     def default_tab_command(self, page):
@@ -5523,14 +5540,17 @@ async def _run_command(state: DaemonState, msg: dict) -> dict:
                     "output": f"Session '{session_name}' uses background page creation.",
                     "data": {"background": True},
                 }
-            if url:
-                # The session's own guard can be stricter than this request.
-                await session.check_navigation(url, web_only)
+            # From here a `close --tab` of another tab must not end the session.
+            with session.wanting_tab(tab_name) if named_tab else contextlib.nullcontext():
+                if url:
+                    # The session's own guard can be stricter than this request.
+                    await session.check_navigation(url, web_only)
+                if named_tab:
+                    tab_background = True if (want_background and not session.headless) else None
+                    if tab_background:
+                        await session.ensure_background_context_id()
+                    tab = await session.open_tab(tab_name, background=tab_background)
             if named_tab:
-                tab_background = True if (want_background and not session.headless) else None
-                if tab_background:
-                    await session.ensure_background_context_id()
-                tab = await session.open_tab(tab_name, background=tab_background)
                 if tab_background:
                     session.background = True
                 if url:

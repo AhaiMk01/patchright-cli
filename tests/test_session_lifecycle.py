@@ -349,3 +349,55 @@ async def test_an_open_behind_one_that_could_not_open_the_tab_opens_it(launching
     first, second = await asyncio.gather(_run(state, "open", tab="mail"), _run(state, "open", tab="mail"))
 
     assert (first["success"], second["success"]) == (False, True), (first, second)
+
+
+@pytest.mark.asyncio
+async def test_closing_the_last_open_tab_keeps_a_session_that_is_opening_another(launching):
+    state, launched = launching
+    await _run(state, "open", tab="a")
+    release = _holds_new_pages(launched[0])
+    opening = asyncio.ensure_future(_run(state, "open", tab="b"))
+    await _settle()
+
+    closed = await _run(state, "close", tab="a")
+    release.set()
+    opened = await opening
+
+    assert "1 tab(s) still in use" in closed["output"] and "plus 1 unused page(s)" in closed["output"], closed
+    assert opened["success"] is True, opened
+    assert "it was the last tab in use" in (await _run(state, "close", tab="b"))["output"]
+
+
+@pytest.mark.asyncio
+async def test_a_tab_the_sessions_guard_is_still_checking_is_in_use(launching, monkeypatch):
+    state, _ = launching
+    await _run(state, "open", tab="a")
+    release = asyncio.Event()
+
+    async def slow_lookup(_session, _url, _web_only=False):
+        await release.wait()
+
+    monkeypatch.setattr(Session, "check_navigation", slow_lookup)
+    opening = asyncio.ensure_future(_run(state, "open", URL, tab="b"))
+    await _settle()
+
+    closed = await _run(state, "close", tab="a")
+    release.set()
+
+    assert "still in use" in closed["output"], closed
+    assert (await opening)["success"] is True
+
+
+@pytest.mark.asyncio
+async def test_a_tab_new_that_still_loads_keeps_the_session_open(launching):
+    state, launched = launching
+    await _run(state, "open", tab="a")
+    release = _holds_new_pages(launched[0])
+    opening = asyncio.ensure_future(_run(state, "tab-new"))
+    await _settle()
+
+    closed = await _run(state, "close", tab="a")
+    release.set()
+
+    assert "still in use" in closed["output"], closed
+    assert (await opening)["success"] is True
