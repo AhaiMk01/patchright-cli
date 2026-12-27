@@ -13,6 +13,7 @@ import time
 from http.server import BaseHTTPRequestHandler, HTTPServer
 from unittest.mock import AsyncMock, MagicMock
 
+import anyio
 import pytest
 
 from patchright_cli import cli, mcp_server, protocol
@@ -221,6 +222,22 @@ def _mcp_limits(monkeypatch, tool, params):
     defaults = {name: default for name, _, _, default, _ in mcp_server.TOOL_SPECS[tool]["params"]}
     asyncio.run(mcp_server._run_registered_tool(tool, {**defaults, **params}))
     return limits
+
+
+async def test_a_cancelled_mcp_call_ends_its_cli(tmp_path, monkeypatch):
+    beats = tmp_path / "beats"
+    # A CLI that would go on for 20s, leaving a mark while it lives.
+    child = f"import time\nfor _ in range(200):\n    open({str(beats)!r}, 'a').write('.')\n    time.sleep(0.1)\n"
+    monkeypatch.setattr(mcp_server, "CLI", [sys.executable, "-c", child])
+    monkeypatch.setattr(mcp_server, "OUTPUT_ROOT", tmp_path)
+
+    # How FastMCP cancels a request: every await inside the scope is cancelled from here on.
+    with anyio.move_on_after(3):
+        await mcp_server._run_patchright(["list"], timeout=None)
+    at_cancel = beats.stat().st_size
+    await asyncio.sleep(1)
+
+    assert beats.stat().st_size == at_cancel
 
 
 @pytest.mark.parametrize("zero", [0, "0"])

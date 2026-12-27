@@ -1,5 +1,6 @@
 import asyncio
 import base64
+import contextlib
 import functools
 import hmac
 import inspect
@@ -17,6 +18,7 @@ from urllib.parse import urlparse
 if not os.environ.get("FASTMCP_HTTP_HOST_ORIGIN_PROTECTION", "unset").strip():
     del os.environ["FASTMCP_HTTP_HOST_ORIGIN_PROTECTION"]
 
+import anyio
 import fastmcp
 from fastmcp import FastMCP
 from fastmcp.server.auth import AccessToken, TokenVerifier
@@ -1074,11 +1076,17 @@ async def _run_patchright(
     try:
         stdout, stderr = await asyncio.wait_for(process.communicate(), timeout=timeout)
     except TimeoutError:
-        process.kill()
-        await process.wait()
         message = f"Patchright timed out after {timeout:g}s: {' '.join(command)}"
         print(message, file=sys.stderr, flush=True)
         raise RuntimeError(message) from None
+    finally:
+        # After a timeout or a cancelled call the CLI still runs, maybe with no limit of its own.
+        if process.returncode is None:
+            with contextlib.suppress(ProcessLookupError):
+                process.kill()
+            # Shielded: a cancelled MCP request cancels every further await in it.
+            with anyio.CancelScope(shield=True):
+                await process.wait()
 
     out = stdout.decode("utf-8", errors="replace")
     err = stderr.decode("utf-8", errors="replace")
