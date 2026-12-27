@@ -149,7 +149,7 @@ url                           # Print current URL
 title                         # Print page title
 ```
 
-`goto`, `go-back`, `go-forward`, `reload`, `open` and `tab-new` fail (exit 1) when the page ends on Chrome's error page, also when the page itself loaded and its script then went to an address that fails. The error names that address and the reason. A redirect that starts after the page has loaded (from `onload`, a meta refresh or a later timer) can come after the reply.
+`goto`, `go-back`, `go-forward`, `reload`, `open`, `tab-new` and `click` on a link fail (exit 1) when the page ends on Chrome's error page, also when the page itself loaded and its script then went to an address that fails. The error names that address and the reason. When a link opened a new tab for it, the error says so and the tab stays open. A `click` on anything else, such as a button that goes to a failing address, is not checked. A redirect that starts after the page has loaded (from `onload`, a meta refresh or a later timer) can come after the reply.
 
 ### Snapshots
 

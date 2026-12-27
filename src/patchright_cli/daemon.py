@@ -1479,6 +1479,37 @@ async def _guarded_goto(
     await _load(page, lambda: page.goto(url, **limit), debugging)
 
 
+@contextlib.contextmanager
+def _error_page_watch(source):
+    """Yields `check(page)`, which raises when a navigation left `page` on Chrome's error page.
+
+    It hears the navigations that fail meanwhile on `source`: a page, or a context, which also hears the tabs that open.
+    """
+    failed: list = []
+
+    def on_request_failed(request) -> None:
+        # ERR_ABORTED: another navigation took its place, or it turned into a file.
+        if request.is_navigation_request() and request.failure != "net::ERR_ABORTED":
+            # A new tab's request cannot name its frame yet, so `check` reads that.
+            failed.append(request)
+
+    def check(page) -> None:
+        if not page.url.startswith("chrome-error:"):
+            return
+        for request in reversed(failed):
+            frame = None
+            with contextlib.suppress(Exception):
+                frame = request.frame
+            if frame == page.main_frame:
+                raise RuntimeError(f"{request.failure} at {request.url}")
+
+    source.on("requestfailed", on_request_failed)
+    try:
+        yield check
+    finally:
+        source.remove_listener("requestfailed", on_request_failed)
+
+
 async def _load(page, navigate: Callable[[], Awaitable], debugging: Callable[[], bool]) -> None:
     """Run `navigate`, a navigation of `page`, until the page has loaded or turned out to be a file.
 
@@ -1492,7 +1523,6 @@ async def _load(page, navigate: Callable[[], Awaitable], debugging: Callable[[],
     downloading = asyncio.Event()
     answered = False
     arrived = asyncio.Event()
-    failure = ""
 
     def on_download(_download) -> None:
         downloading.set()
@@ -1502,14 +1532,6 @@ async def _load(page, navigate: Callable[[], Awaitable], debugging: Callable[[],
         with contextlib.suppress(Exception):
             if response.request.is_navigation_request() and response.frame == page.main_frame and not debugging():
                 answered = response.status not in _REDIRECTS
-
-    def on_request_failed(request) -> None:
-        nonlocal failure
-        with contextlib.suppress(Exception):
-            top = request.is_navigation_request() and request.frame == page.main_frame
-            # ERR_ABORTED: another navigation took its place, or it turned into a file.
-            if top and request.failure != "net::ERR_ABORTED":
-                failure = f"{request.failure} at {request.url}"
 
     def on_navigated(frame) -> None:
         # The page before this one can change its own address, but not once the answer for the new one is here.
@@ -1531,34 +1553,33 @@ async def _load(page, navigate: Callable[[], Awaitable], debugging: Callable[[],
     listeners = {
         "download": on_download,
         "response": on_response,
-        "requestfailed": on_request_failed,
         "framenavigated": on_navigated,
     }
     for event, listener in listeners.items():
         page.on(event, listener)
-    navigation = asyncio.ensure_future(navigate())
-    stopped = asyncio.create_task(cut_short())
-    try:
-        await asyncio.wait({navigation, stopped}, return_when=asyncio.FIRST_COMPLETED)
-        if navigation.done():
-            await navigation
-    except Exception as exc:
-        # The URL was a file: the page stays where it was and the reply names the file.
-        if "Download is starting" not in str(exc):
-            raise
-        # goto can fail before Chrome reports the download. A Host Context never reports it.
+    with _error_page_watch(page) as check_error_page:
+        navigation = asyncio.ensure_future(navigate())
+        stopped = asyncio.create_task(cut_short())
         try:
-            await asyncio.wait_for(downloading.wait(), DOWNLOAD_WAIT_SECONDS)
-        except TimeoutError:
-            raise exc from None
-    else:
-        if failure and page.url.startswith("chrome-error:"):
-            raise RuntimeError(failure)
-    finally:
-        navigation.cancel()
-        stopped.cancel()
-        for event, listener in listeners.items():
-            page.remove_listener(event, listener)
+            await asyncio.wait({navigation, stopped}, return_when=asyncio.FIRST_COMPLETED)
+            if navigation.done():
+                await navigation
+        except Exception as exc:
+            # The URL was a file: the page stays where it was and the reply names the file.
+            if "Download is starting" not in str(exc):
+                raise
+            # goto can fail before Chrome reports the download. A Host Context never reports it.
+            try:
+                await asyncio.wait_for(downloading.wait(), DOWNLOAD_WAIT_SECONDS)
+            except TimeoutError:
+                raise exc from None
+        else:
+            check_error_page(page)
+        finally:
+            navigation.cancel()
+            stopped.cancel()
+            for event, listener in listeners.items():
+                page.remove_listener(event, listener)
 
 
 async def _fetch_cdp_version(cdp_endpoint: str, headers: dict | None, timeout: float = 5) -> dict:
@@ -2617,14 +2638,22 @@ async def cmd_click(session: Session, page, args: list, options: dict, cwd: str 
         named = session.active_tab.name != DEFAULT_TAB
         new_tab = bool(modifiers) or button == "middle"
         link = LinkClick(page, session.link_clicks, named=named, new_tab=new_tab)
-        try:
-            # Playwright's own wait ignores the navigation timeout and never ends when the server sends no page.
-            opened = await link.run(frame, functools.partial(click, no_wait_after=True), timeout)
-        except TimeoutError:
-            raise ValueError(
-                f"clicked {args[0]}, but {href} sent no page within {timeout:g}s\n"
-                "help: run `snapshot` to see where the page is, or raise --timeout-navigation=<ms>"
-            ) from None
+        # The context, because the link may open a tab.
+        with _error_page_watch(page.context) as check_error_page:
+            try:
+                # Playwright's own wait ignores the navigation timeout and never ends when the server sends no page.
+                opened = await link.run(frame, functools.partial(click, no_wait_after=True), timeout)
+            except TimeoutError:
+                raise ValueError(
+                    f"clicked {args[0]}, but {href} sent no page within {timeout:g}s\n"
+                    "help: run `snapshot` to see where the page is, or raise --timeout-navigation=<ms>"
+                ) from None
+            check_error_page(page)
+            if opened is not None:
+                try:
+                    check_error_page(opened)
+                except RuntimeError as exc:
+                    raise RuntimeError(f"{exc}\nhelp: the click opened a new tab; run `tab-list`") from None
         session.push_history((opened if link.followed else page).url)
     reply = await _page_info(session, cwd)
     new_tab = unloaded if opened is None else _new_tab_lines(session, page, opened)

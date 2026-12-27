@@ -514,6 +514,9 @@ def error_site():
         "/js": leaves,
         "/iframe": f"<title>iframe</title><iframe src='{dead}'></iframe>",
         "/cancel": f"<title>cancel</title><script>location.href = '{dead}'; location.href = '/ok'</script>",
+        "/links": f"<title>links</title><a href='{dead}'>same</a> <a href='/moved'>redirected</a> "
+        f"<a href='{dead}' target='_blank'>blank</a> <a href='{dead}' target='inner'>framed</a>"
+        "<iframe name='inner'></iframe>",
     }
     visits = []
 
@@ -526,6 +529,11 @@ def error_site():
             if self.path == "/once":
                 visits.append(self.path)
                 body = leaves if len(visits) > 1 else body
+            if self.path == "/moved":
+                self.send_response(302)
+                self.send_header("Location", dead)
+                self.end_headers()
+                return
             self.send_response(200)
             self.send_header("Content-Type", "text/html")
             if self.path == "/file":
@@ -588,6 +596,30 @@ class TestErrorPage:
         assert _cmd(daemon, "goto", [f"{site}/js"], session)["success"] is False
         reply = _cmd(daemon, "goto", [f"{site}/fine"], session)
         assert reply["success"] is True and "- Page Title: fine" in reply["output"], reply
+
+    def test_a_click_on_a_link_to_a_dead_address_fails_too(self, daemon, error_site, session):
+        site, dead = error_site
+        failed = f"Error: net::ERR_CONNECTION_REFUSED at {dead}"
+
+        def click(name, **tab):
+            options = {**session, **tab}
+            found = _cmd(daemon, "find", options={**options, "role": "link", "name": name, "exact": True})
+            return _outcome(_cmd(daemon, "click", [found["data"][0]["ref"]], options))
+
+        assert _cmd(daemon, "open", [f"{site}/one"], session)["success"] is True
+        for name in ("same", "redirected"):
+            assert _cmd(daemon, "goto", [f"{site}/links"], session)["success"] is True
+            assert click(name) == (False, failed)
+            # The error page is not in the history: back is the page before the links.
+            assert "- Page Title: one" in _cmd(daemon, "go-back", options=session)["output"]
+
+        assert _cmd(daemon, "goto", [f"{site}/links"], session)["success"] is True
+        assert click("framed")[0] is True
+        new_tab = (False, f"{failed}\nhelp: the click opened a new tab; run `tab-list`")
+        assert _cmd(daemon, "open", [f"{site}/links"], {**session, "tab": "named"})["success"] is True
+        assert click("blank", tab="named") == new_tab
+        assert _cmd(daemon, "title", options={**session, "tab": "named"})["output"] == "links"
+        assert click("blank") == new_tab
 
     def test_a_file_saved_on_the_error_page_leaves_the_history_alone(self, daemon, error_site, session):
         site, _ = error_site
