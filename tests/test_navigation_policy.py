@@ -226,7 +226,11 @@ async def test_host_context_web_only_checks_urls_without_a_listener(monkeypatch)
     session = await state.get_or_create_session(
         "s", cdp_endpoint="ws://127.0.0.1:9222/devtools/browser/x", context_mode="host", web_only=True
     )
-    assert all(c.args[0] != "framenavigated" for c in host_page.on.call_args_list)
+    frame = MagicMock(url="file:///etc/passwd", goto=AsyncMock())
+    for event, handler in (call.args for call in host_page.on.call_args_list):
+        if event == "framenavigated" and (enforcing := handler(frame)) is not None:
+            await enforcing
+    frame.goto.assert_not_awaited()
     host_page.goto.assert_not_awaited()
     with pytest.raises(ValueError, match="--web-only"):
         await session.goto(host_page, "file:///etc/passwd")

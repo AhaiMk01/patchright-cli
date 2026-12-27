@@ -27,7 +27,8 @@ def mock_session():
     session = MagicMock(spec=Session)
     session.interactions = Interactions()
     # No click here opens a window.
-    session.interactions.discovery = AsyncMock(return_value=(MagicMock(), "opener"))
+    session.interactions.watch = AsyncMock(return_value=(MagicMock(send=AsyncMock()), "opener"))
+    session.is_leaving.return_value = False
     session.take_downloads = MagicMock(return_value=[])
     session.name = "default"
     session.browser_ended = False
@@ -220,12 +221,12 @@ async def test_a_links_new_tab_enters_the_history_of_the_tab_that_moved_to_it(mo
     _action_locator(mock_session, href="https://example.com/tab")
     opened = MagicMock(url="https://example.com/tab")
 
-    async def run(*_args):
+    async def run(*_args, **_options):
         if followed:
             mock_session.page = opened
         return opened
 
-    link = MagicMock(run=run)
+    link = MagicMock(windows=[], run=run)
     with patch("patchright_cli.daemon.Interaction", return_value=link):
         await _run_action(mock_state, "click", ["e1"], {})
     mock_session.push_history.assert_called_once_with(url)
@@ -1512,7 +1513,12 @@ async def test_attaching_a_page_sends_no_runtime_enable():
     cdp.send.assert_not_awaited()
     assert session._console_sessions == {}
     # The event listeners, which involve no CDP domain, stay.
-    assert [call.args[0] for call in page.on.call_args_list] == ["close", "crash", "download"]
+    assert [call.args[0] for call in page.on.call_args_list] == [
+        "close",
+        "crash",
+        "download",
+        "framenavigated",
+    ]
 
 
 @pytest.mark.asyncio

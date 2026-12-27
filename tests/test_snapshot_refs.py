@@ -26,7 +26,8 @@ def state():
 def session(state):
     session = MagicMock(spec=Session)
     session.interactions = Interactions()
-    session.interactions.discovery = AsyncMock(return_value=(MagicMock(), "opener"))
+    session.interactions.watch = AsyncMock(return_value=(MagicMock(send=AsyncMock()), "opener"))
+    session.is_leaving.return_value = False
     session.take_downloads = MagicMock(return_value=[])
     session.name = "default"
     session.pages = []

@@ -33,20 +33,23 @@ class FakeCdp:
         self.detach = AsyncMock()
 
     def on(self, event, handler):
-        self.handlers[event] = handler
+        self.handlers.setdefault(event, []).append(handler)
 
     def remove_listener(self, event, handler):
-        if self.handlers.get(event) == handler:
-            del self.handlers[event]
+        self.handlers[event].remove(handler)
 
     def emit(self, event, **params):
-        self.handlers[event](params)
+        for handler in list(self.handlers.get(event, [])):
+            handler(params)
 
 
 def use_link(page, locator, href):
     """Make `locator` a link to `href` in the main frame of `page`, and return the CDP session its click watches."""
     cdp = FakeCdp()
     page.context.new_cdp_session = AsyncMock(return_value=cdp)
+    page.context.pages = [page]
+    page.main_frame = MagicMock(page=page, parent_frame=None)
+    page.opener = AsyncMock(return_value=None)
     locator.evaluate = AsyncMock(return_value=href)
     locator.element_handle = AsyncMock(
         return_value=MagicMock(owner_frame=AsyncMock(return_value=MagicMock(parent_frame=None)))

@@ -16,6 +16,8 @@ class _Page:
     def __init__(self, url: str):
         self.url = url
         self._handlers: dict[str, list] = {}
+        self.main_frame = MagicMock(page=self, parent_frame=None)
+        self.frames = [self.main_frame]
         self.title = AsyncMock(return_value=url)
         self.bring_to_front = AsyncMock()
         self.close = AsyncMock()
@@ -27,8 +29,8 @@ class _Page:
     def remove_listener(self, event, handler):
         self._handlers.get(event, []).remove(handler)
 
-    def listens_to(self, event) -> bool:
-        return bool(self._handlers.get(event))
+    def listeners(self, event) -> int:
+        return len(self._handlers.get(event, []))
 
     def is_closed(self) -> bool:
         return False
@@ -1187,7 +1189,7 @@ def _closes(page):
 async def test_a_click_on_a_link_to_a_file_leaves_the_default_tab_on_the_page_with_the_link(last):
     """Issue #111: on a busy computer the session takes in a file's tab before Chrome closes it."""
     state, session, (mine,) = await _state("https://mine.test")
-    mine.context, mine.main_frame = session.context, MagicMock()
+    mine.context = session.context
     link = use_refs(session, raw=mine.aria_snapshot.return_value)
     chrome = use_link(mine, link, "https://mine.test/file")
     file, meanwhile = _Page(""), []
@@ -1226,14 +1228,15 @@ async def test_the_default_tab_goes_to_a_new_tab_whose_page_comes_late():
     late.title.return_value = "late"
     late.fire("framenavigated")
     assert (await _run(state, "title"))["output"] == "late"
-    assert not late.listens_to("framenavigated")
+    assert late.listeners("framenavigated") == mine.listeners("framenavigated")
 
 
 @pytest.mark.asyncio
 async def test_a_new_tab_that_has_its_address_is_not_listened_to_for_one():
     _, session, (mine,) = await _state("https://mine.test")
     popup = await _popup(session, mine, "https://popup.test")
-    assert session.page is popup and not popup.listens_to("framenavigated")
+    assert session.page is popup
+    assert popup.listeners("framenavigated") == mine.listeners("framenavigated")
 
 
 @pytest.mark.asyncio

@@ -1,4 +1,4 @@
-"""How Interaction reads Chrome's events. tests/test_e2e.py::TestLinkClicks checks the same against a real Chrome."""
+"""How Interaction reads Chrome's events. TestLinkClicks and TestErrorPage in tests/test_e2e.py use a real Chrome."""
 
 import asyncio
 import time
@@ -8,7 +8,7 @@ import pytest
 
 from patchright_cli import interaction
 from patchright_cli.interaction import Interaction, Interactions, PlainClick
-from tests.ref_helpers import use_link
+from tests.ref_helpers import FakeCdp, use_link
 
 MAIN = "main-frame"
 
@@ -19,13 +19,14 @@ class Click:
     def __init__(self, clicks=None, page=None, **options):
         self.clicks = clicks or Interactions()
         self.page = page or MagicMock()
-        self.cdp = use_link(self.page, MagicMock(), "http://a.test/")
+        # Every click on a page hears Chrome through the page's one CDP session.
+        self.cdp = getattr(self.page, "cdp", None)
+        if not isinstance(self.cdp, FakeCdp):
+            self.cdp = self.page.cdp = use_link(self.page, MagicMock(), "http://a.test/")
         self.link = Interaction(self.page, self.clicks, **{"named": False, "new_tab": True, **options})
         self.emit = self.cdp.emit
 
     def run(self, click=None, timeout=5):
-        # Clicks on one page each get their own CDP session.
-        self.page.context.new_cdp_session = AsyncMock(return_value=self.cdp)
         return self.link.run(MagicMock(parent_frame=None), click or AsyncMock(), timeout)
 
     async def settle(self):
@@ -47,17 +48,23 @@ def click():
 async def start(click, disposition, timeout=5, settles=True):
     """Run the click, with Chrome announcing `disposition` while the mouse button goes down."""
     if not settles:
-        click.cdp.send.side_effect = never_evaluates
+        click.cdp.send.side_effect = leaves_one_evaluation_unanswered()
     task = asyncio.create_task(click.run(AsyncMock(side_effect=lambda: click.goes(disposition)), timeout))
     await click.settle()
     assert not task.done()
     return task
 
 
-async def never_evaluates(method, *_):
-    if method == "Runtime.evaluate":
-        await asyncio.Event().wait()
-    return {"targetInfo": {"targetId": "opener"}}
+def leaves_one_evaluation_unanswered():
+    unanswered = ["Runtime.evaluate"]
+
+    async def send(method, *_):
+        if method in unanswered:
+            unanswered.remove(method)
+            await asyncio.Event().wait()
+        return {"targetInfo": {"targetId": "opener"}}
+
+    return send
 
 
 async def test_a_click_the_page_cancelled_ends_at_once(click):
@@ -97,7 +104,15 @@ async def test_a_click_knows_whether_another_one_sent_the_page_elsewhere(other):
     leaves = {"frameId": "opener", "disposition": "currentTab"}
     if other == "a click":
         second = Click(clicks, page)
-        await second.run(AsyncMock(side_effect=lambda: first.emit("Page.frameRequestedNavigation", **leaves)))
+        left = asyncio.Event()
+
+        async def leave():
+            first.emit("Page.frameRequestedNavigation", **leaves)
+            left.set()
+
+        overtaking = asyncio.create_task(second.run(leave))
+        await left.wait()
+        overtaking.cancel()
     elif other:
         async with clicks.unwatched(page):
             first.emit("Page.frameRequestedNavigation", **leaves)
@@ -345,33 +360,54 @@ async def test_a_plain_click_that_opens_nothing_waits_for_nothing_and_listens_on
     first, second = Plain(clicks, page), Plain(clicks, page)
     assert await first.run() is None
     sent = first.cdp.send.await_count
-    assert await second.link.run(None, AsyncMock(), 5) is None
-    assert first.cdp.send.await_count == sent
-    assert list(first.cdp.handlers) == ["close"]  # no click listens any more
-    first.cdp.detach.assert_not_awaited()
+    listening = {event: len(handlers) for event, handlers in first.cdp.handlers.items()}
+    assert await second.run() is None
+    # One round trip, by which Chrome has said what the click started.
+    assert [call.args[0] for call in first.cdp.send.await_args_list[sent:]] == ["Runtime.evaluate"]
+    first.page.context.new_cdp_session.assert_awaited_once()
+    assert {event: len(handlers) for event, handlers in first.cdp.handlers.items()} == listening
 
 
 ERROR_PAGE = "chrome-error://chromewebdata/"
 
 
+class Goes:
+    """What a Session passes on: the requests of a context's frames, and the pages that come of them."""
+
+    def __init__(self, clicks):
+        self.clicks = clicks
+
+    def asks(self, frame, url="http://dead.test/", *, navigation=True, redirected_from=None):
+        request = MagicMock(frame=frame, failure=None, url=url, redirected_from=redirected_from)
+        request.is_navigation_request.return_value = navigation
+        self.clicks.on_request(request)
+        return request
+
+    def fails(self, request, reason="net::ERR_FAILED"):
+        request.failure = reason
+        self.clicks.trips.on_failed(request)
+
+    def answers(self, request):
+        self.clicks.trips.on_response(MagicMock(request=request))
+
+    def arrives(self, frame, url):
+        frame.page.url = url
+        self.clicks.trips.on_navigated(frame)
+
+
 class Failing(Plain):
-    """A plain click during which requests fail. `heard` holds what it listens to on the page."""
+    """A plain click during which requests fail."""
 
     def __init__(self, page_url="http://a.test/"):
         super().__init__()
-        self.heard = {}
-        self.page.on = self.heard.__setitem__
+        self.goes_to = Goes(self.clicks)
         self.page.url = page_url
 
     def fails(self, frame=None, reason="net::ERR_FAILED", navigation=True):
-        request = MagicMock(frame=frame or self.page.main_frame, failure=reason, url="http://dead.test/")
-        request.is_navigation_request.return_value = navigation
-        self.heard["requestfailed"](request)
+        self.goes_to.fails(self.goes_to.asks(frame or self.page.main_frame, navigation=navigation), reason)
 
     def moves(self, url, frame=None):
-        frame = frame or self.page.main_frame
-        frame.url = url
-        self.heard["framenavigated"](frame)
+        self.goes_to.arrives(frame or self.page.main_frame, url)
 
     async def press(self, *windows, timeout=5, **failure):
         def press():
@@ -395,8 +431,9 @@ def no_hurry(monkeypatch):
 async def test_a_plain_click_fails_once_the_error_page_is_there(no_hurry, timeout):
     click = Failing()
     task = await click.press(timeout=timeout)
-    click.fails(MagicMock())
-    click.moves(ERROR_PAGE, MagicMock())
+    iframe = MagicMock(page=click.page)
+    click.fails(iframe)
+    click.goes_to.clicks.trips.on_navigated(iframe)
     await asyncio.sleep(0.02)
     assert not task.done()
     click.moves(ERROR_PAGE)
@@ -408,15 +445,22 @@ async def test_a_plain_click_fails_once_the_error_page_is_there(no_hurry, timeou
 async def test_a_plain_click_whose_error_page_was_overtaken_succeeds(no_hurry, ends):
     click = Failing()
     task = await click.press()
-    click.moves("http://a.test/ok") if ends == "another page" else click.heard["close"](click.page)
+    if ends == "another page":
+        click.goes_to.answers(click.goes_to.asks(click.page.main_frame))
+        click.moves("http://a.test/ok")
+    else:
+        click.clicks.trips.drop(click.page)
     assert await asyncio.wait_for(task, 1) is None
 
 
 @pytest.mark.parametrize(
-    "failure", [{"reason": "net::ERR_ABORTED"}, {"navigation": False}, {"frame": MagicMock()}], ids=str
+    "failure", [{"reason": "net::ERR_ABORTED"}, {"navigation": False}, {"frame": "an iframe"}], ids=str
 )
 async def test_a_plain_click_waits_for_no_error_page_that_will_not_come(no_hurry, failure):
-    assert await asyncio.wait_for(await Failing().press(**failure), 1) is None
+    click = Failing()
+    if "frame" in failure:
+        failure = {"frame": MagicMock(page=click.page)}
+    assert await asyncio.wait_for(await click.press(**failure), 1) is None
 
 
 async def test_a_plain_click_on_the_error_page_that_fails_again_fails(no_hurry):
@@ -497,9 +541,7 @@ async def test_a_waiting_link_click_does_not_take_a_plain_clicks_window():
     clicks, page = Interactions(), MagicMock()
     link, plain = Click(clicks, page), Plain(clicks, page)
     waiting = await start(link, "currentTab")
-    handlers = dict(link.cdp.handlers)
     task = await pressed(plain, "window")
-    handlers["Target.targetCreated"]({"targetInfo": {"targetId": "window", "type": "page", "openerId": "opener"}})
     assert clicks.tabs == {"window": plain.link}
     waiting.cancel()
     task.cancel()
@@ -530,7 +572,7 @@ async def test_a_plain_click_goes_ahead_when_its_window_cannot_be_watched(step):
     assert click.page.context.new_cdp_session.await_count == attaches + 1
 
 
-async def test_two_first_clicks_at_once_make_one_discovery_session():
+async def test_two_first_clicks_at_once_make_one_session():
     clicks, page = Interactions(), MagicMock()
     cdp = use_link(page, MagicMock(), "http://a.test/")
 
@@ -539,15 +581,165 @@ async def test_two_first_clicks_at_once_make_one_discovery_session():
         return cdp
 
     page.context.new_cdp_session.side_effect = attach
-    first, second = await asyncio.gather(clicks.discovery(page), clicks.discovery(page))
+    first, second = await asyncio.gather(clicks.watch(page), clicks.watch(page))
     assert first == second == (cdp, "opener")
     page.context.new_cdp_session.assert_awaited_once()
 
 
-async def test_a_discovery_session_that_ended_is_made_again():
+async def test_a_session_that_ended_is_made_again():
     clicks, page = Interactions(), MagicMock()
     ended = use_link(page, MagicMock(), "http://a.test/")
-    await clicks.discovery(page)
+    await clicks.watch(page)
     ended.emit("close")
     fresh = use_link(page, MagicMock(), "http://a.test/")
-    assert await clicks.discovery(page) == (fresh, "opener")
+    assert await clicks.watch(page) == (fresh, "opener")
+
+
+def window_of(opener=None, url="http://a.test/two"):
+    """A page that is open already, and that `opener` opened."""
+    window = MagicMock(url=url, wait_for_load_state=AsyncMock(), opener=AsyncMock(return_value=opener))
+    window.main_frame = MagicMock(page=window, parent_frame=None)
+    return window
+
+
+@pytest.fixture(params=[Click, Plain])
+def beside(request):
+    """A click on a page that has a window open already."""
+    click = request.param()
+    click.window_there = window_of(click.page)
+    click.page.context.pages = [click.page, click.window_there]
+    click.goes_to = Goes(click.clicks)
+    return click
+
+
+async def sends(click, window):
+    """Start a click that sends `window` elsewhere. Returns its task and the request."""
+    asked = []
+    task = asyncio.create_task(
+        click.run(AsyncMock(side_effect=lambda: asked.append(click.goes_to.asks(window.main_frame))))
+    )
+    await click.settle()
+    return task, asked[0]
+
+
+async def test_a_click_waits_for_the_open_window_that_it_sends_elsewhere(beside):
+    task, request = await sends(beside, beside.window_there)
+    # The page it leaves can still change its own address.
+    beside.goes_to.arrives(beside.window_there.main_frame, "http://a.test/two#state")
+    beside.goes_to.answers(request)
+    redirected = beside.goes_to.asks(beside.window_there.main_frame, redirected_from=request)
+    beside.goes_to.arrives(beside.window_there.main_frame, "http://a.test/two#state2")
+    await beside.settle()
+    assert not task.done()
+    beside.goes_to.fails(redirected)
+    beside.goes_to.arrives(beside.window_there.main_frame, ERROR_PAGE)
+    assert await asyncio.wait_for(task, 1) is None
+    assert beside.link.windows == [beside.window_there]
+
+
+async def test_chromes_own_retry_of_a_windows_error_page_is_not_the_clicks(beside, monkeypatch):
+    monkeypatch.setattr(interaction, "ERROR_PAGE_SECONDS", 0.01)
+    beside.window_there.url = ERROR_PAGE
+    task, request = await sends(beside, beside.window_there)
+    beside.goes_to.fails(request)  # and no page comes of it
+    assert await asyncio.wait_for(task, 1) is None
+    assert beside.link.windows == []
+
+
+@pytest.mark.parametrize("ends", ["it turned into a file", "it closed"])
+async def test_a_window_that_gets_no_page_holds_up_no_click(beside, ends):
+    task, request = await sends(beside, beside.window_there)
+    if ends == "it closed":
+        beside.clicks.trips.drop(beside.window_there)
+    else:
+        beside.goes_to.answers(request)
+        beside.goes_to.fails(request, "net::ERR_ABORTED")
+    assert await asyncio.wait_for(task, 1) is None
+    assert beside.link.windows == []
+
+
+async def test_a_window_that_the_page_cannot_reach_is_someone_elses(beside):
+    stranger = window_of()
+    beside.page.context.pages.append(stranger)
+    task, _ = await sends(beside, stranger)
+    assert await asyncio.wait_for(task, 1) is None
+    assert beside.link.windows == []
+
+
+async def test_no_answer_for_a_window_in_time_is_an_error(beside):
+    act = AsyncMock(side_effect=lambda: beside.goes_to.asks(beside.window_there.main_frame))
+    with pytest.raises(TimeoutError):
+        await beside.run(act, 0.05)
+
+
+async def test_a_window_belongs_to_the_last_click_that_can_reach_it():
+    clicks = Interactions()
+    root, popup, stranger = (Click(clicks, new_tab=False) for _ in range(3))
+    popup.page.opener = AsyncMock(return_value=root.page)
+    window = window_of(root.page)
+    for click in (root, popup, stranger):
+        click.page.context.pages = [root.page, popup.page, stranger.page, window]
+    pressing = asyncio.Event()
+    tasks = {}
+    for click in (root, popup, stranger):
+        tasks[click] = asyncio.create_task(click.run(pressing.wait))
+        await click.settle()
+    goes_to = Goes(clicks)
+    request = goes_to.asks(window.main_frame)
+    pressing.set()
+    await root.settle()
+    assert [tasks[click].done() for click in (root, popup, stranger)] == [True, False, True]
+    goes_to.fails(request)
+    goes_to.arrives(window.main_frame, ERROR_PAGE)
+    await asyncio.wait_for(tasks[popup], 1)
+    assert [click.link.windows for click in (root, popup, stranger)] == [[], [window], []]
+
+
+async def never(*_):
+    await asyncio.Event().wait()
+
+
+@pytest.mark.parametrize("leaves", [True, False])
+@pytest.mark.parametrize("kind", [Click, Plain])
+async def test_a_blank_window_is_waited_for_only_when_it_goes_on(kind, leaves):
+    click = kind()
+    goes_to = Goes(click.clicks)
+    tab = window_of(click.page, url="about:blank")
+    use = use_link(tab, MagicMock(), "http://a.test/")
+    task = asyncio.create_task(click.run(AsyncMock(side_effect=lambda: click.target("tab", openerId="opener"))))
+    await click.settle()
+    if leaves:
+        # Chrome says nothing about a page that is leaving.
+        use.send.side_effect = never
+        request = goes_to.asks(tab.main_frame)
+    click.link.tab_ready(tab)
+    await click.settle()
+    assert task.done() is not leaves
+    if leaves:
+        goes_to.answers(request)
+        goes_to.arrives(tab.main_frame, "http://a.test/two")
+    assert await asyncio.wait_for(task, 1) is tab
+
+
+async def test_a_window_in_another_process_is_not_taken_for_a_frame(click):
+    """Chrome names it on the page that sends it elsewhere, but says there no more about it."""
+    leaves = lambda: click.emit("Page.frameRequestedNavigation", frameId="window", disposition="currentTab")  # noqa: E731
+    await click.clicks.watch(click.page)
+    click.target("window", url="http://b.test/")
+    assert await asyncio.wait_for(click.run(AsyncMock(side_effect=leaves)), 1) is None
+
+
+@pytest.mark.parametrize("left", [True, False])
+async def test_an_act_that_looks_again_ends_when_its_page_has_gone(click, left):
+    async def check():
+        if left:
+            click.emit("Page.frameNavigated", frame={"id": "opener"})
+            await asyncio.Event().wait()
+        raise RuntimeError("Clicking the checkbox did not change its state")
+
+    running = click.link.run(MagicMock(parent_frame=None), check, 5, looks_again=True)
+    if left:
+        assert await asyncio.wait_for(running, 1) is None
+    else:
+        with pytest.raises(RuntimeError, match="did not change"):
+            await running

@@ -177,7 +177,11 @@ async def test_host_context_keeps_url_checks_without_a_listener(monkeypatch):
         "s", cdp_endpoint="http://127.0.0.1:9222", context_mode="host", block_networks="link-local"
     )
     assert session.network_guard is not None
-    assert all(c.args[0] != "framenavigated" for c in context.pages[0].on.call_args_list)
+    frame = MagicMock(url="http://169.254.169.254/", goto=AsyncMock())
+    for event, handler in (call.args for call in context.pages[0].on.call_args_list):
+        if event == "framenavigated" and (enforcing := handler(frame)) is not None:
+            await enforcing
+    frame.goto.assert_not_awaited()
     with pytest.raises(ValueError, match="refused"):
         await session.network_guard.check_url("http://169.254.169.254/", "URL")
 
