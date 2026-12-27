@@ -660,7 +660,7 @@ class TestErrorPage:
         assert click("window") == (False, f"{failed}\nhelp: the click opened a new tab; run `tab-list`")
 
     def test_a_click_is_not_blamed_for_a_failure_that_is_not_its_own(self, daemon, error_site, session):
-        site, _ = error_site
+        site, dead = error_site
         named = {**session, "tab": "named"}
         assert _cmd(daemon, "open", [f"{site}/buttons"], named)["success"] is True
         refs = {
@@ -674,6 +674,18 @@ class TestErrorPage:
             time.sleep(0.7)
             assert _cmd(daemon, "click", [refs["form"]], named)["success"] is False
             assert waiting.result()["success"] is True, waiting.result()
+
+        # A click that leads the error page to a failure of its own is another matter.
+        assert _cmd(daemon, "goto", [f"{site}/js"], session)["success"] is False
+        again = f"""(() => {{
+          const button = document.body.appendChild(document.createElement('button'));
+          button.textContent = 'again';
+          button.onclick = () => {{ location.href = '{dead}?again' }};
+        }})()"""
+        assert _cmd(daemon, "eval", [again], session)["success"] is True
+        found = _cmd(daemon, "find", options={**session, "role": "button", "name": "again", "exact": True})
+        reply = _cmd(daemon, "click", [found["data"][0]["ref"]], session)
+        assert _outcome(reply) == (False, f"Error: net::ERR_CONNECTION_REFUSED at {dead}?again")
 
         # Chrome tries the error page's address again after a second, here while the click waits for its button.
         assert _cmd(daemon, "goto", [f"{site}/js"], session)["success"] is False

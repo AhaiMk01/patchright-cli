@@ -1,6 +1,7 @@
 """How LinkClick reads Chrome's events. tests/test_e2e.py::TestLinkClicks checks the same against a real Chrome."""
 
 import asyncio
+import time
 from unittest.mock import AsyncMock, MagicMock
 
 import pytest
@@ -206,6 +207,15 @@ async def test_a_tab_whose_page_closes_itself_was_no_file(click):
     assert not click.link.tab_was_file
 
 
+async def test_a_window_that_had_its_address_from_the_start_was_no_file(click):
+    def opens_and_closes():
+        click.target("window", url="http://a.test/x", openerId="opener")
+        click.emit("Target.targetDestroyed", targetId="window")
+
+    assert await click.run(AsyncMock(side_effect=opens_and_closes)) is None
+    assert not click.link.tab_was_file
+
+
 @pytest.mark.parametrize("disposition", ["currentTab", "newTab"])
 async def test_no_answer_in_time_is_an_error(click, disposition):
     with pytest.raises(TimeoutError):
@@ -371,8 +381,26 @@ async def test_a_plain_click_waits_for_no_error_page_that_will_not_come(no_hurry
     assert await asyncio.wait_for(await Failing().press(**failure), 1) is None
 
 
-async def test_a_plain_click_on_the_error_page_is_not_blamed_for_chromes_own_retry(no_hurry):
-    assert await asyncio.wait_for(await Failing(page_url=ERROR_PAGE).press(), 1) is None
+async def test_a_plain_click_on_the_error_page_that_fails_again_fails(no_hurry):
+    click = Failing(page_url=ERROR_PAGE)
+    task = await click.press()
+    click.moves(ERROR_PAGE)
+    with pytest.raises(RuntimeError, match="ERR_FAILED"):
+        await asyncio.wait_for(task, 1)
+
+
+async def test_a_failure_long_before_the_click_ends_costs_no_wait(monkeypatch):
+    """Chrome tried the error page's address again while the click waited for its button."""
+    monkeypatch.setattr(link_click, "ERROR_PAGE_SECONDS", 0.2)
+    click = Failing(page_url=ERROR_PAGE)
+
+    async def press_late():
+        click.fails()
+        await asyncio.sleep(0.25)
+
+    started = time.monotonic()
+    assert await click.run(press_late) is None
+    assert time.monotonic() - started < 0.4
 
 
 async def test_a_plain_click_that_waits_for_its_window_is_not_blamed_for_what_the_page_does_then():
