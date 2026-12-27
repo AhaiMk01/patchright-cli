@@ -80,6 +80,9 @@ MAX_CLOSED_OPENERS = 100
 PLACING_SECONDS = 2.0
 
 DOWNLOAD_WAIT_SECONDS = 5.0
+# How long a command waits for another one to open the session it needs. With a load of its own after that, it still
+# answers before the CLI stops listening (cli.DEFAULT_SOCKET_TIMEOUT).
+SESSION_START_WAIT_SECONDS = 60
 # How long after a document is complete its `load` event may still be on its way.
 LOAD_EVENT_SECONDS = 0.5
 _REDIRECTS = frozenset({301, 302, 303, 307, 308})
@@ -1650,14 +1653,28 @@ class DaemonState:
             return False
         return time.monotonic() - self.last_activity > self.idle_timeout
 
-    async def get_or_create_session(self, name: str = "default", **kwargs) -> Session:
-        # Callers that need the same session at once wait for the first to start it, then share it.
+    @contextlib.asynccontextmanager
+    async def _starting_session(self, name: str):
+        """Hold the session `name` while it is looked up or started: others that need it wait, then share it.
+
+        Not for long: a command that ran after its client had given up would surprise everyone.
+        """
         lock = self._session_locks.setdefault(name, asyncio.Lock())
         try:
-            async with lock:
-                if kwargs.get("cdp_endpoint") and kwargs.get("context_mode") == "host":
-                    async with self._host_attach_lock:
-                        return await self._get_or_create_session(name, **kwargs)
+            async with asyncio.timeout(SESSION_START_WAIT_SECONDS):
+                await lock.acquire()
+        except TimeoutError:
+            raise RuntimeError(f"Another command is still opening session '{name}'. Try again.") from None
+        try:
+            yield
+        finally:
+            lock.release()
+
+    async def get_or_create_session(self, name: str = "default", **kwargs) -> Session:
+        host = kwargs.get("cdp_endpoint") and kwargs.get("context_mode") == "host"
+        try:
+            # The Host lock comes first, so that an attach waiting for it does not hold up this session's other callers.
+            async with self._host_attach_lock if host else contextlib.nullcontext(), self._starting_session(name):
                 return await self._get_or_create_session(name, **kwargs)
         except Exception as exc:
             # A session that never got registered was never open, so there is no target to recover.
