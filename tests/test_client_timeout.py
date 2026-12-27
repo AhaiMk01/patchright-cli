@@ -23,7 +23,9 @@ from patchright_cli.daemon import DaemonState, Session, handle_command
     [
         ("goto", [], {"timeout-navigation": "600000"}),
         ("click", [], {"timeout-action": "600000"}),
-        ("open", [], {"timeout-navigation": 600000}),  # from a config file
+        ("open", ["https://example.com"], {"timeout-navigation": 600000}),  # from a config file
+        ("eval", ["el => el.id", "e3"], {"timeout-action": "600000"}),
+        ("wait", [], {"url": "**/done", "timeout-navigation": "600000"}),
         ("attach", [], {"cdp-timeout": "600000"}),
         ("wait", ["600000"], {}),
     ],
@@ -48,10 +50,28 @@ def test_a_timeout_of_zero_is_no_limit(flag, zero):
         ("goto", [], {"cdp-timeout": "600000"}),  # only `attach` reads it
         ("list", [], {"timeout-action": "0"}),
         ("close", [], {"timeout-navigation": "600000"}),
+        # Nothing here waits on either page timeout.
+        ("url", [], {"timeout-action": "0"}),
+        ("show", [], {"timeout-action": 0}),
+        ("console", [], {"timeout-action": 0}),
+        ("network", [], {"timeout-navigation": "0"}),
+        ("run-code", ["1"], {"timeout-action": "600000"}),
+        ("press", ["Enter"], {"timeout-action": "0"}),
+        ("eval", ["1 + 1"], {"timeout-action": "0"}),
+        ("html", [], {"timeout-action": "0"}),
+        ("open", [], {"timeout-navigation": "0"}),
+        ("tab-new", [], {"timeout-navigation": "0"}),
+        ("wait", ["100"], {"timeout-navigation": "0"}),
+        ("goto", [], {"timeout-action": "0"}),  # a navigation
+        ("a-command-added-later", [], {"timeout-action": "0", "timeout-navigation": "600000"}),
     ],
 )
 def test_other_requests_keep_the_wait_that_notices_a_wedged_daemon(command, args, options):
     assert cli._socket_timeout(command, options, args) == cli.DEFAULT_SOCKET_TIMEOUT
+
+
+def test_every_command_with_a_longer_wait_exists():
+    assert cli._PAGE_WAITS.keys() <= cli.COMMAND_SPECS.keys()
 
 
 @contextlib.contextmanager

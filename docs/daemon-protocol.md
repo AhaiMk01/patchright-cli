@@ -70,9 +70,13 @@ to `default`. Command-specific arguments and options follow CLI help.
 snapshot.
 
 `timeout-action` and `timeout-navigation` are in milliseconds, and `0` means no
-limit. A reply can take that long plus up to 60 seconds, which `open` and
-`attach` may spend waiting for another command to open their session, so set the
-client's own read timeout above that.
+limit. Commands that act on or read an element or the page, such as `click`,
+`fill` and `snapshot`, wait up to `timeout-action`. Navigations (`open`, `goto`,
+`go-back`, `go-forward`, `reload`, `tab-new`, `wait` with `url`, and `click` on a
+link) wait up to `timeout-navigation`. A reply can take those
+limits plus up to 60 seconds, which `open` and `attach` may spend waiting for
+another command to open their session, so set the client's own read timeout
+above that.
 
 A file the daemon names itself, such as `page-<milliseconds>.yml`, is never
 given to a second writer, also by another daemon using the same directory. The

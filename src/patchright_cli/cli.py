@@ -478,8 +478,17 @@ DEFAULT_SOCKET_TIMEOUT = 120
 ANNOTATE_SOCKET_MARGIN = 30
 # For what a command does besides waiting out the limits it names: launching Chrome, the snapshot, downloads.
 SOCKET_MARGIN = 30
-# These never wait on a page, so no timeout in the request (or a config file) may hide a wedged daemon from them.
-_UNTIMED_COMMANDS = frozenset({"list", "close", "close-all", "detach", "delete-data", "profile-list", "profile-delete"})
+# The timeout flags each command really waits on. Only these lengthen the wait, so a command that is not listed,
+# a new one too, keeps the finite default whatever a request or a config file says.
+_PAGE_WAITS = {
+    **dict.fromkeys(
+        ("dblclick", "fill", "hover", "select", "check", "uncheck", "drag", "drop", "upload", "scroll-to")
+        + ("wait-for", "screenshot", "snapshot", "find", "text", "html", "eval", "generate-locator", "highlight"),
+        ("timeout-action",),
+    ),
+    **dict.fromkeys(("open", "goto", "go-back", "go-forward", "reload", "tab-new", "wait"), ("timeout-navigation",)),
+    "click": ("timeout-action", "timeout-navigation"),
+}
 
 
 # `kill-all` is the way out of a wedged daemon, so it gives up asking quickly
@@ -502,6 +511,19 @@ def _milliseconds(raw) -> float | None:
     return value if math.isfinite(value) and value >= 0 else None
 
 
+def _page_waits(command: str, args: list | tuple, options: dict) -> tuple[str, ...]:
+    """The timeout flags this request can wait out."""
+    # These wait only with the argument that gives them something to wait for.
+    idle = {
+        "open": not args,
+        "tab-new": not args,
+        "wait": "url" not in options,
+        "eval": len(args) < 2,  # without a ref the expression runs in the page, which no timeout bounds
+        "html": not (args or "selector" in options),
+    }
+    return () if idle.get(command) else _PAGE_WAITS.get(command, ())
+
+
 def _socket_timeout(command: str, options: dict, args: list | tuple = ()) -> float | None:
     """How long to wait on the daemon for this command; None for no limit.
 
@@ -517,13 +539,10 @@ def _socket_timeout(command: str, options: dict, args: list | tuple = ()) -> flo
         default_wait = DEFAULT_PICK_WAIT
     elif command == "show" and options.get("annotate"):
         default_wait = 300
-    elif command in _UNTIMED_COMMANDS:
-        return DEFAULT_SOCKET_TIMEOUT
     else:
-        flags = ["timeout-action", "timeout-navigation"]
+        limits = [_milliseconds(options.get(flag)) for flag in _page_waits(command, args, options)]
         if command == "attach":
-            flags.append("cdp-timeout")
-        limits = [_milliseconds(options.get(flag)) for flag in flags]
+            limits.append(_milliseconds(options.get("cdp-timeout")))
         if 0 in limits:
             return None
         if command == "wait" and args:
