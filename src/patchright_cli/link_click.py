@@ -154,10 +154,7 @@ class LinkClick:
             for target_id in self._tabs_opening:
                 if self._clicks.tabs.pop(target_id, None) is not None and self.named:
                     self._clicks.late.add(target_id)
-            # Chrome answers a detach only once the page answers, so a silent server would hold the reply.
-            detaching = asyncio.gather(*(cdp.detach() for cdp in self._cdp), return_exceptions=True)
-            _detaching.add(detaching)
-            detaching.add_done_callback(_detaching.discard)
+            detach_soon(*self._cdp)
 
     def tab_ready(self, page) -> None:
         """The Session has taken in `page`, a tab this click opened."""
@@ -305,5 +302,16 @@ class LinkClick:
         self._changed.set()
 
 
+def detach_soon(*sessions) -> None:
+    """Detach CDP sessions without waiting: Chrome answers only once the page does, and a busy one may take long."""
+    detaching = asyncio.gather(*(cdp.detach() for cdp in sessions), return_exceptions=True)
+    _detaching.add(detaching)
+    detaching.add_done_callback(_detaching.discard)
+
+
+async def target_info(cdp) -> dict:
+    return (await cdp.send("Target.getTargetInfo"))["targetInfo"]
+
+
 async def target_id(cdp) -> str:
-    return (await cdp.send("Target.getTargetInfo"))["targetInfo"]["targetId"]
+    return (await target_info(cdp))["targetId"]
