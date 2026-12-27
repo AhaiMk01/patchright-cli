@@ -122,7 +122,7 @@ class LinkClicks:
 
 
 class LinkClick:
-    """One click on a link in `page`."""
+    """One click on a link in `page`, or a key press there, which may lead to another page as well."""
 
     def __init__(self, page, clicks: LinkClicks, *, named: bool | None, new_tab: bool = False) -> None:
         self.page = page
@@ -154,7 +154,7 @@ class LinkClick:
         self._cdp: list = []
 
     async def run(self, frame, click, timeout: float | None):
-        """Do `click` on a link in `frame` and return the page of the tab it opened, if any.
+        """Do `click` on a link in `frame`, or press keys, and return the page of the tab it opened, if any.
 
         Raises TimeoutError when nothing answered within `timeout` seconds. A page that answered but still
         loads by then is no failure.

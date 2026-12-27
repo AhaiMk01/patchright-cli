@@ -2964,6 +2964,19 @@ def _file_tab_lines(session: Session, page) -> list[str]:
     return ["### New tab", line]
 
 
+def _navigation_seconds(options: dict) -> float | None:
+    # As in Playwright, 0 is no limit.
+    return float(options.get("timeout-navigation", 30_000)) / 1000 or None
+
+
+def _check_new_tab(check_error_page, opened, action: str) -> None:
+    if opened is not None:
+        try:
+            check_error_page(opened)
+        except RuntimeError as exc:
+            raise RuntimeError(f"{exc}\nhelp: the {action} opened a new tab; run `tab-list`") from None
+
+
 @register("click")
 async def cmd_click(session: Session, page, args: list, options: dict, cwd: str | None, state: DaemonState) -> dict:
     scroll = _scroll_option(options)
@@ -2974,8 +2987,7 @@ async def cmd_click(session: Session, page, args: list, options: dict, cwd: str 
 
     link = opened = None
     unlisted = []
-    # As in Playwright, 0 is no limit.
-    timeout = float(options.get("timeout-navigation", 30_000)) / 1000 or None
+    timeout = _navigation_seconds(options)
     href = await elem.evaluate(_LINK_HREF_JS)
     # The context, because the click may open a tab.
     with _error_page_watch(page.context) as check_error_page:
@@ -3005,11 +3017,7 @@ async def cmd_click(session: Session, page, args: list, options: dict, cwd: str 
             if new_tab and (link.tab_was_file if opened is None else opened.is_closed() and not opened.url):
                 opened = None
                 unlisted = _file_tab_lines(session, page)
-        if opened is not None:
-            try:
-                check_error_page(opened)
-            except RuntimeError as exc:
-                raise RuntimeError(f"{exc}\nhelp: the click opened a new tab; run `tab-list`") from None
+        _check_new_tab(check_error_page, opened, "click")
     if link is not None:
         session.push_history((opened if opened is not None and link.followed else page).url)
     reply = await _page_info(session, cwd)
@@ -3028,22 +3036,45 @@ async def cmd_dblclick(session: Session, page, args: list, options: dict, cwd: s
     return await _page_info(session, cwd)
 
 
+async def _press_keys(session: Session, page, press, options: dict, cwd: str | None) -> dict:
+    """Run `press` and wait for the page it leads to, if any: Enter sends a form, and any key can run a script.
+
+    Playwright waits for that after a click, but not after a key press.
+    """
+    timeout = _navigation_seconds(options)
+    with _error_page_watch(page.context) as check_error_page:
+        try:
+            opened = await LinkClick(page, session.link_clicks, named=None).run(page.main_frame, press, timeout)
+        except TimeoutError:
+            raise ValueError(
+                f"pressed the keys, but the page they lead to did not answer within {timeout:g}s\n"
+                "help: run `snapshot` to see where the page is, or raise --timeout-navigation=<ms>"
+            ) from None
+        check_error_page(page)
+        _check_new_tab(check_error_page, opened, "key press")
+    reply = await _page_info(session, cwd)
+    if opened is not None:
+        reply["output"] = "\n".join([reply["output"], *_new_tab_lines(session, page, opened)])
+    return reply
+
+
 @register("fill")
 async def cmd_fill(session: Session, page, args: list, options: dict, cwd: str | None, state: DaemonState) -> dict:
     elem = await _resolve_ref(session, page, args[0])
     await elem.fill(args[1])
     if options.get("submit"):
-        await page.keyboard.press("Enter")
+        return await _press_keys(session, page, functools.partial(page.keyboard.press, "Enter"), options, cwd)
     return await _page_info(session, cwd)
 
 
 @register("type")
 async def cmd_type(session: Session, page, args: list, options: dict, cwd: str | None, state: DaemonState) -> dict:
-    text = args[0] if args else ""
-    await page.keyboard.type(text)
-    if options.get("submit"):
-        await page.keyboard.press("Enter")
-    return await _page_info(session, cwd)
+    async def press() -> None:
+        await page.keyboard.type(args[0] if args else "")
+        if options.get("submit"):
+            await page.keyboard.press("Enter")
+
+    return await _press_keys(session, page, press, options, cwd)
 
 
 @register("hover")
@@ -3760,8 +3791,7 @@ async def cmd_screenshot(
 
 @register("press")
 async def cmd_press(session: Session, page, args: list, options: dict, cwd: str | None, state: DaemonState) -> dict:
-    await page.keyboard.press(args[0])
-    return await _page_info(session, cwd)
+    return await _press_keys(session, page, functools.partial(page.keyboard.press, args[0]), options, cwd)
 
 
 @register("keydown")
