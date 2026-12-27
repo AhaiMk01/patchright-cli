@@ -193,6 +193,7 @@ async def test_a_tab_that_closes_before_its_page_arrives_ends_the_wait(click):
     click.emit("Target.targetDestroyed", targetId="links")
     assert await task is None
     assert click.clicks.tabs == {}
+    assert not click.clicks.opened_from
 
 
 @pytest.mark.parametrize("disposition", ["currentTab", "newTab"])
@@ -234,16 +235,25 @@ async def test_a_popup_belongs_to_the_last_click_on_its_page():
 
 @pytest.mark.parametrize(("named", "late"), [(True, {"links"}), (False, set())])
 @pytest.mark.parametrize("ends", ["timeout", "cancel", "download"])
-async def test_a_click_that_gives_up_on_a_tab_leaves_only_a_named_tabs_id(named, late, ends):
+async def test_a_click_that_gives_up_on_a_tab_leaves_only_a_named_tabs_id(monkeypatch, named, late, ends):
     click = Click(named=named)
-    task = await start(click, "newTab", timeout=0.02 if ends == "timeout" else 5)
+    task = await start(click, "newTab", timeout=3600)
     click.target("links")
-    if ends == "cancel":
+    if ends == "timeout":
+        # Move the loop's clock past the limit, so the machine's speed does not decide when time is up.
+        loop = asyncio.get_running_loop()
+        clock = loop.time
+        monkeypatch.setattr(loop, "time", lambda: clock() + 3601)
+    elif ends == "cancel":
         task.cancel()
     elif ends == "download":
         click.link._on_download(MagicMock())
     await asyncio.wait([task])
+    if ends == "timeout":
+        assert isinstance(task.exception(), TimeoutError)
     assert click.clicks.tabs == {}
     assert click.clicks.late == late
     assert click.clicks.take_tab("links") == (None, True if named else None)
+    # Where it came from is kept until the tab arrives, or the next new page shows that it is gone.
+    assert click.clicks.opened_from.pop("links") is click.link.page
     assert not click.clicks.expects_tabs

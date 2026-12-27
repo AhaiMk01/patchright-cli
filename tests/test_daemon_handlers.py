@@ -1687,10 +1687,29 @@ async def test_new_pages_and_named_tabs_are_clean_until_console_then_captured_be
 
 
 @pytest.mark.asyncio
+async def test_a_default_tabs_click_that_gave_up_is_forgotten_at_the_next_new_page():
+    page, _ = _console_page()
+    session = Session("default", page.context, [page])
+    session.link_clicks.opened_from["closed"] = page
+    popup, cdp = _console_page()
+    page.context.new_cdp_session = AsyncMock(return_value=cdp)
+    cdp.send.side_effect = lambda method: {
+        "Target.getTargetInfo": {"targetInfo": {"targetId": "other"}},
+        "Target.getTargets": {"targetInfos": [{"targetId": "other"}]},
+    }[method]
+
+    await session._on_new_page(popup)
+
+    assert not session.link_clicks.opened_from
+
+
+@pytest.mark.asyncio
 async def test_a_late_link_tab_that_closed_costs_only_the_next_new_page_a_look():
     page, _ = _console_page()
     session = Session("default", page.context, [page])
     session.link_clicks.late = {"closed", "still loading"}
+    # A default tab's click that gave up leaves its tab here only.
+    session.link_clicks.opened_from["closed too"] = page
 
     def new_page(target_id):
         popup, cdp = _console_page()
@@ -1704,6 +1723,7 @@ async def test_a_late_link_tab_that_closed_costs_only_the_next_new_page_a_look()
     still_loading = [{"targetId": "still loading"}]
     await session._on_new_page(new_page("other"))
     assert session.link_clicks.late == {"still loading"}
+    assert not session.link_clicks.opened_from
 
     still_loading = []
     late = new_page("still loading")
