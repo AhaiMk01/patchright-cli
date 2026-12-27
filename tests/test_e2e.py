@@ -475,6 +475,96 @@ def file_on_load():
         server.shutdown()
 
 
+def _outcome(reply: dict) -> tuple[bool, str]:
+    return reply["success"], reply["output"]
+
+
+@pytest.fixture
+def error_site():
+    """Yields a site and an address nothing listens on. `/js` goes there as it loads, and so does `/once` after
+    its first visit."""
+    with socket.socket() as free:
+        free.bind(("127.0.0.1", 0))
+        dead = f"http://127.0.0.1:{free.getsockname()[1]}/"
+    leaves = f"<title>js</title><p>hi</p><script>location.href = '{dead}'</script>"
+    pages = {
+        "/js": leaves,
+        "/iframe": f"<title>iframe</title><iframe src='{dead}'></iframe>",
+        "/cancel": f"<title>cancel</title><script>location.href = '{dead}'; location.href = '/ok'</script>",
+    }
+    visits = []
+
+    class Site(SimpleHTTPRequestHandler):
+        def log_message(self, *_args) -> None:
+            pass
+
+        def do_GET(self) -> None:
+            body = pages.get(self.path, f"<title>{self.path[1:]}</title>")
+            if self.path == "/once":
+                visits.append(self.path)
+                body = leaves if len(visits) > 1 else body
+            self.send_response(200)
+            self.send_header("Content-Type", "text/html")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body.encode())
+
+    with ThreadingHTTPServer(("127.0.0.1", 0), Site) as server:
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+        yield f"http://127.0.0.1:{server.server_port}", dead
+        server.shutdown()
+
+
+@pytest.mark.e2e
+class TestErrorPage:
+    """A page arrives and its script goes to an address that fails: the command said it worked (#90)."""
+
+    @pytest.fixture
+    def session(self, daemon):
+        options = {"session": "error-e2e", "profile": f"error-e2e-{daemon}"}
+        yield options
+        _cmd(daemon, "close", options=options)
+
+    def test_every_navigation_fails_with_the_address_and_the_reason(self, daemon, error_site, session):
+        site, dead = error_site
+        failed = (False, f"Error: net::ERR_CONNECTION_REFUSED at {dead}")
+
+        assert _outcome(_cmd(daemon, "open", [f"{site}/js"], session)) == failed
+        assert "error-e2e" not in _cmd(daemon, "list")["output"]
+
+        for page in ("/once", "/two"):
+            assert _cmd(daemon, "open", [site + page], session)["success"] is True
+        assert _outcome(_cmd(daemon, "go-back", options=session)) == failed
+        assert _cmd(daemon, "goto", [f"{site}/three"], session)["success"] is True
+        assert _outcome(_cmd(daemon, "goto", [f"{site}/js"], session)) == failed
+        # The error page is not in the history: back is the page before the last one that loaded.
+        assert "- Page Title: two" not in _cmd(daemon, "go-forward", options=session).get("output", "")
+        assert _outcome(_cmd(daemon, "open", [f"{site}/js"], session)) == failed
+        assert _outcome(_cmd(daemon, "open", [f"{site}/js"], {**session, "tab": "named"})) == failed
+        assert _outcome(_cmd(daemon, "tab-new", [f"{site}/js"], session)) == failed
+
+    def test_reload_and_go_forward_fail_too(self, daemon, error_site, session):
+        site, dead = error_site
+        failed = (False, f"Error: net::ERR_CONNECTION_REFUSED at {dead}")
+        assert _cmd(daemon, "open", [f"{site}/one"], session)["success"] is True
+        assert _cmd(daemon, "goto", [f"{site}/once"], session)["success"] is True
+        assert _outcome(_cmd(daemon, "reload", options=session)) == failed
+        assert _cmd(daemon, "goto", [f"{site}/one"], session)["success"] is True
+        assert _outcome(_cmd(daemon, "go-back", options=session)) == failed
+        assert _cmd(daemon, "goto", [f"{site}/two"], session)["success"] is True
+        assert _cmd(daemon, "go-back", options=session)["success"] is True
+        assert _outcome(_cmd(daemon, "go-back", options=session)) == failed
+
+    def test_what_still_succeeds(self, daemon, error_site, session):
+        site, _ = error_site
+        assert _cmd(daemon, "open", [f"{site}/iframe"], session)["success"] is True
+        reply = _cmd(daemon, "goto", [f"{site}/cancel"], session)
+        assert reply["success"] is True and "- Page Title: ok" in reply["output"], reply
+        assert _cmd(daemon, "goto", [f"{site}/js"], session)["success"] is False
+        reply = _cmd(daemon, "goto", [f"{site}/fine"], session)
+        assert reply["success"] is True and "- Page Title: fine" in reply["output"], reply
+
+
 @pytest.mark.e2e
 class TestFileOnLoad:
     @pytest.mark.parametrize("action", ["open", "goto", "reload"])

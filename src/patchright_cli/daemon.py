@@ -1483,10 +1483,14 @@ async def _load(page, navigate: Callable[[], Awaitable], debugging: Callable[[],
     Chrome stops loading a page that goes to a file meanwhile: the document is complete, but its `load` event, which
     `navigate` waits for, never comes. This notices that. It stays out of the way while `debugging`, when `navigate`
     may not even have been sent and a check would be the next call to pause.
+
+    Raises also when the page ends on Chrome's error page. A script can lead there from a page that did arrive, and
+    the error page loads like any other.
     """
     downloading = asyncio.Event()
     answered = False
     arrived = asyncio.Event()
+    failure = ""
 
     def on_download(_download) -> None:
         downloading.set()
@@ -1496,6 +1500,14 @@ async def _load(page, navigate: Callable[[], Awaitable], debugging: Callable[[],
         with contextlib.suppress(Exception):
             if response.request.is_navigation_request() and response.frame == page.main_frame and not debugging():
                 answered = response.status not in _REDIRECTS
+
+    def on_request_failed(request) -> None:
+        nonlocal failure
+        with contextlib.suppress(Exception):
+            top = request.is_navigation_request() and request.frame == page.main_frame
+            # ERR_ABORTED: another navigation took its place, or it turned into a file.
+            if top and request.failure != "net::ERR_ABORTED":
+                failure = f"{request.failure} at {request.url}"
 
     def on_navigated(frame) -> None:
         # The page before this one can change its own address, but not once the answer for the new one is here.
@@ -1514,7 +1526,12 @@ async def _load(page, navigate: Callable[[], Awaitable], debugging: Callable[[],
                     complete = await page.evaluate("document.readyState") == "complete"
             seen = seen + 1 if complete else 0
 
-    listeners = {"download": on_download, "response": on_response, "framenavigated": on_navigated}
+    listeners = {
+        "download": on_download,
+        "response": on_response,
+        "requestfailed": on_request_failed,
+        "framenavigated": on_navigated,
+    }
     for event, listener in listeners.items():
         page.on(event, listener)
     navigation = asyncio.ensure_future(navigate())
@@ -1532,6 +1549,9 @@ async def _load(page, navigate: Callable[[], Awaitable], debugging: Callable[[],
             await asyncio.wait_for(downloading.wait(), DOWNLOAD_WAIT_SECONDS)
         except TimeoutError:
             raise exc from None
+    else:
+        if failure and page.url.startswith("chrome-error:"):
+            raise RuntimeError(failure)
     finally:
         navigation.cancel()
         stopped.cancel()

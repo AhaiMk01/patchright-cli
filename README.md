@@ -289,6 +289,8 @@ patchright-cli wait-for <ref>           # Wait until an element is visible
 patchright-cli wait-for <ref> --state=hidden
 ```
 
+A navigation that ends on Chrome's error page fails with the address and the reason, also when the page loaded first and its script then went there.
+
 ### Keyboard / Mouse
 ```bash
 patchright-cli press Enter
