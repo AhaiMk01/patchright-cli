@@ -18,6 +18,7 @@ import logging
 import os
 import re
 import secrets
+import shlex
 import signal
 import socket
 import struct
@@ -33,9 +34,18 @@ from urllib.parse import unquote, urlparse
 from patchright_cli import __version__, daemon_pid, protocol, snapshot_text, values
 from patchright_cli.background import browser_context_id, launch_background, new_background_page
 from patchright_cli.capture import drawn
+from patchright_cli.cli import COMMAND_SPECS, GLOBAL_FLAGS, RENAMED_FLAGS
 from patchright_cli.debugger import SessionDebugger
 from patchright_cli.link_click import LinkClick, LinkClicks, PlainClick, detach_soon, target_info
-from patchright_cli.protocol import DEFAULT_PICK_WAIT, DEFAULT_PORT, read_daemon_token, token_path
+from patchright_cli.output_files import output_file
+from patchright_cli.protocol import (
+    DEFAULT_CDP_TIMEOUT,
+    DEFAULT_PICK_WAIT,
+    DEFAULT_PORT,
+    SESSION_START_WAIT_SECONDS,
+    read_daemon_token,
+    token_path,
+)
 from patchright_cli.snapshot import EMPTY_SNAPSHOT, ai_snapshot, is_target_closed, probe_ref, save_snapshot
 from patchright_cli.snapshot_text import SnapshotIndex, has_ref, normalize_ref, render_hits
 
@@ -76,15 +86,12 @@ DEFAULT_TAB = "default"
 MAX_LOG_ENTRIES = 1000
 # How many closed pages a session remembers, for popups of theirs that have not loaded yet.
 MAX_CLOSED_OPENERS = 100
-# How long `detach` waits for new tabs whose owner is still being looked up.
+# How long a command waits for the lookup of a page or of its owner.
 PLACING_SECONDS = 2.0
 
 DOWNLOAD_WAIT_SECONDS = 5.0
 # How long a click that follows no link waits for the page of a window it opened.
 POPUP_WAIT_SECONDS = 5.0
-# How long a command waits for another one to open the session it needs. With a load of its own after that, it still
-# answers before the CLI stops listening (cli.DEFAULT_SOCKET_TIMEOUT).
-SESSION_START_WAIT_SECONDS = 60
 # How long after a document is complete its `load` event may still be on its way.
 LOAD_EVENT_SECONDS = 0.5
 _REDIRECTS = frozenset({301, 302, 303, 307, 308})
@@ -126,6 +133,13 @@ class Tab:
         # next command reports it as not open, so a command still running on it
         # never falls back to the default tab's page.
         self.gone = False
+
+
+@dataclass(frozen=True, eq=False)
+class _HostDownload:
+    """A file's URL opened in a Host Context: that Chrome saves the file and reports no download."""
+
+    page: object
 
 
 class Session:
@@ -218,6 +232,11 @@ class Session:
         self._unclaimed_requests: list[dict] = []
         self._known_pages: weakref.WeakSet = weakref.WeakSet()
         self.unreported_downloads: list = []
+        # Pages of `open --no-downloads` and their popups.
+        self._no_download_pages: weakref.WeakSet = weakref.WeakSet()
+        # The downloads to refuse, and per download the task that settles it.
+        self._refused: weakref.WeakSet = weakref.WeakSet()
+        self._settling: weakref.WeakKeyDictionary = weakref.WeakKeyDictionary()
         self._pending_dialog_action: tuple | None = None
         # Media features set by `set-color-scheme` and friends, as emulate_media
         # keyword arguments. emulate_media is per Page, so every Page this
@@ -341,13 +360,16 @@ class Session:
         Does nothing in a session where every page is the default caller's: no CDP session without a use for it.
         """
         shared = self.uses_host_context or self._had_named_tabs or self._named_tab_opening
-        if not (shared or self.link_clicks.expects_tabs):
+        # A popup inherits `--no-downloads`, also from an opener that has closed meanwhile.
+        if not (shared or self.link_clicks.expects_tabs or self._no_download_pages):
             return {}, None, None
         with contextlib.suppress(Exception):
             cdp = await self.context.new_cdp_session(page)
             try:
                 info = await target_info(cdp)
                 link, named = self.link_clicks.take_tab(info["targetId"])
+                # A Ctrl+click's tab has no opener, so only the click says where it came from.
+                self._inherit_refusal(page, self.link_clicks.opened_from.pop(info["targetId"], None))
                 with contextlib.suppress(Exception):
                     await self.link_clicks.forget_closed(cdp)
             finally:
@@ -363,6 +385,7 @@ class Session:
             await placing.wait()
         if self.uses_host_context and opener is not None and opener in self.own_pages:
             self.own_pages.add(page)
+        self._inherit_refusal(page, opener)
         tracked = page in self.pages
         if not tracked:
             # A link click already knows its tab, which has no opener after a Ctrl+click.
@@ -514,6 +537,54 @@ class Session:
     def _on_download(self, download) -> None:
         if not self._is_host_page(download.page):
             self.unreported_downloads.append(download)
+            # Refused now where that is known, so that a later `--no-downloads` leaves this download alone. A page
+            # that is still being placed may be a popup that has not inherited it yet.
+            placing = self._placing.get(download.page)
+            if placing is None:
+                self._refuse_if_marked(download)
+            self._settling[download] = asyncio.ensure_future(self._settle_download(download, placing))
+
+    async def refuse_downloads(self, page) -> None:
+        """Save no download of `page`, or of the popups it opens from now on."""
+        self._no_download_pages.add(page)
+        # Records its frame, by which a popup still knows it after it has closed. A busy page may not answer.
+        with contextlib.suppress(TimeoutError):
+            async with asyncio.timeout(PLACING_SECONDS):
+                await self._identify(page)
+
+    def _inherit_refusal(self, page, source) -> None:
+        """A popup takes no download if `source`, the page that opened it, takes none."""
+        if source in self._no_download_pages:
+            self._no_download_pages.add(page)
+
+    def _refuse_if_marked(self, download) -> None:
+        if download.page in self._no_download_pages:
+            self._refused.add(download)
+
+    async def _settle_download(self, download, placing: asyncio.Event | None) -> dict | None:
+        """Refuse `download` if asked to, else wait for its end. Returns its entry, or None for one to save."""
+        if placing is not None:
+            await placing.wait()
+            self._refuse_if_marked(download)
+        if download not in self._refused:
+            with contextlib.suppress(Exception):
+                await download.failure()
+            return None
+        name = download.suggested_filename
+        try:
+            await _discard(download)
+        except Exception as exc:
+            return {"state": "failed", "suggested_filename": name, "error": str(exc).partition("\n")[0]}
+        return {"state": "refused", "suggested_filename": name}
+
+    def settling(self, download) -> asyncio.Future | None:
+        return self._settling.get(download)
+
+    def file_left_to_host(self, page) -> Callable[[], None] | None:
+        """For `_load`: in a Host Context, list a file's URL for the next reply, since Chrome reports no download."""
+        if not self.uses_host_context:
+            return None
+        return lambda: self.unreported_downloads.append(_HostDownload(page))
 
     def take_downloads(self) -> list:
         tab = self.active_tab
@@ -1037,7 +1108,9 @@ class Session:
         call), so it holds for this navigation without changing the session's guard.
         `timeout` (ms) likewise: the page's default, which other commands share, stays.
         """
-        await _guarded_goto(self.network_guard, page, url, web_only, self.debugging, timeout)
+        await _guarded_goto(
+            self.network_guard, page, url, web_only, self.debugging, timeout, self.file_left_to_host(page)
+        )
 
     def push_history(self, url: str) -> None:
         """Record a URL in our navigation history. Chrome's error page is not one: there is nothing to go back to."""
@@ -1243,6 +1316,7 @@ def _is_stale(session: Session) -> bool:
 
 # `--background` only means "do not take desktop focus", which a browser with no window already honours.
 BACKGROUND_IGNORED_NOTE = "--background ignored: the browser is headless, so it has no window to take focus."
+NO_DOWNLOADS_IGNORED_NOTE = "--no-downloads ignored: with --context=host, that Chrome saves downloads itself."
 
 
 def _with_notices(session: Session, result: dict) -> dict:
@@ -1472,11 +1546,12 @@ async def _guarded_goto(
     web_only: bool = False,
     debugging: Callable[[], bool] = lambda: False,
     timeout: float | None = None,
+    host_file: Callable[[], None] | None = None,
 ) -> None:
     """Navigate `page` to `url` once `guard` (if any) and the request's `web_only` allow it."""
     await _check_navigation(guard, url, web_only)
     limit = {} if timeout is None else {"timeout": timeout}
-    await _load(page, lambda: page.goto(url, **limit), debugging)
+    await _load(page, lambda: page.goto(url, **limit), debugging, host_file)
 
 
 @contextlib.contextmanager
@@ -1510,7 +1585,12 @@ def _error_page_watch(source):
         source.remove_listener("requestfailed", on_request_failed)
 
 
-async def _load(page, navigate: Callable[[], Awaitable], debugging: Callable[[], bool]) -> None:
+async def _load(
+    page,
+    navigate: Callable[[], Awaitable],
+    debugging: Callable[[], bool],
+    host_file: Callable[[], None] | None = None,
+) -> None:
     """Run `navigate`, a navigation of `page`, until the page has loaded or turned out to be a file.
 
     Chrome stops loading a page that goes to a file meanwhile: the document is complete, but its `load` event, which
@@ -1566,9 +1646,14 @@ async def _load(page, navigate: Callable[[], Awaitable], debugging: Callable[[],
                 await navigation
         except Exception as exc:
             # The URL was a file: the page stays where it was and the reply names the file.
-            if "Download is starting" not in str(exc):
+            # The first line only: the call log quotes the URL.
+            if "Download is starting" not in str(exc).partition("\n")[0]:
                 raise
-            # goto can fail before Chrome reports the download. A Host Context never reports it.
+            # A Host Context never reports the download (`host_file` is given there). Elsewhere goto can fail before
+            # Chrome reports it.
+            if host_file is not None:
+                host_file()
+                return
             try:
                 await asyncio.wait_for(downloading.wait(), DOWNLOAD_WAIT_SECONDS)
             except TimeoutError:
@@ -1596,7 +1681,8 @@ async def _fetch_cdp_version(cdp_endpoint: str, headers: dict | None, timeout: f
 
     def fetch() -> dict:
         request = urllib.request.Request(cdp_endpoint.rstrip("/") + "/json/version", headers=headers or {})
-        with urllib.request.build_opener(_NoRedirect).open(request, timeout=timeout) as response:
+        # 0 is no limit, as for Playwright; to urlopen it would be a non-blocking socket.
+        with urllib.request.build_opener(_NoRedirect).open(request, timeout=timeout or None) as response:
             return json.loads(response.read().decode("utf-8"))
 
     return await asyncio.to_thread(fetch)
@@ -1746,7 +1832,7 @@ class DaemonState:
         grant_permissions: str | None = None,
         cdp_endpoint: str | None = None,
         cdp_headers: dict | None = None,
-        cdp_timeout: int = 30000,
+        cdp_timeout: int = DEFAULT_CDP_TIMEOUT,
         context_mode: str = "new",
         profile_base: str | None = None,
         block_networks: str | None = None,
@@ -2198,7 +2284,8 @@ def _claim_file(directory: Path, name: str) -> Path:
             return path
 
 
-async def _save_download(download, directory: Path) -> str:
+async def _save_download(download, directory: Path) -> dict:
+    """Save a finished download, and return its `downloads` entry."""
     name = download.suggested_filename
     path = None
     try:
@@ -2207,12 +2294,41 @@ async def _save_download(download, directory: Path) -> str:
             path = _claim_file(directory, name)
             await download.save_as(path)
             await download.delete()
-            return f"- Saved to {path}"
+            return {"state": "saved", "path": str(path), "suggested_filename": name}
     except Exception as exc:
         if path is not None:
             path.unlink(missing_ok=True)
         error = str(exc).splitlines()[0]
-    return f"- {name} failed: {error}"
+    return {"state": "failed", "suggested_filename": name, "error": error}
+
+
+async def _discard(download) -> None:
+    """Leave no file of `download`. Raises when that is not sure."""
+    with contextlib.suppress(Exception):
+        await download.cancel()
+    # Waits for its end: after a cancel that failed it is still running, and one that came too late left the file.
+    if await download.failure() is None:
+        path = Path(await download.path())
+        await download.delete()
+        # Playwright says nothing when it cannot delete the file.
+        if path.exists():
+            raise OSError(f"could not delete {path}")
+
+
+def _download_line(entry: dict) -> str:
+    """The text of one `downloads` entry."""
+    name = entry.get("suggested_filename")
+    match entry["state"]:
+        case "saved":
+            return f"- Saved to {entry['path']}"
+        case "failed":
+            return f"- {name} failed: {entry['error']}"
+        case "downloading":
+            return f"- {name} is still downloading; run `wait 5000` to check again"
+        case "refused":
+            return f"- {name} was refused (--no-downloads)"
+        case "left_to_host":
+            return "- The URL is a file: that Chrome saves it in its own download folder (--context=host)"
 
 
 async def _with_downloads(session: Session, cwd: str | None, reply: dict) -> dict:
@@ -2220,18 +2336,20 @@ async def _with_downloads(session: Session, cwd: str | None, reply: dict) -> dic
     if not downloads:
         return reply
     directory = Path(cwd or Path.cwd()) / ".patchright-cli"
-    lines = ["### Downloads"]
-    finished = {d: asyncio.ensure_future(d.failure()) for d in downloads}
-    await asyncio.wait(finished.values(), timeout=DOWNLOAD_WAIT_SECONDS)
-    for download, task in finished.items():
-        if task.done():
-            task.exception()
-            lines.append(await _save_download(download, directory))
+    # One wait for all, which leaves the tasks running: what is not settled by then is in a later reply.
+    if settling := [task for d in downloads if (task := session.settling(d)) is not None]:
+        await asyncio.wait(settling, timeout=DOWNLOAD_WAIT_SECONDS)
+    entries = []
+    for download in downloads:
+        if isinstance(download, _HostDownload):
+            entries.append({"state": "left_to_host"})
+        elif (task := session.settling(download)).done():
+            entries.append(task.result() or await _save_download(download, directory))
         else:
-            task.cancel()
             session.unreported_downloads.append(download)
-            lines.append(f"- {download.suggested_filename} is still downloading; run `wait 5000` to check again")
-    return {**reply, "output": "\n".join([reply["output"], *lines])}
+            entries.append({"state": "downloading", "suggested_filename": download.suggested_filename})
+    lines = ["### Downloads", *map(_download_line, entries)]
+    return {**reply, "output": "\n".join([reply["output"], *lines]), "downloads": entries}
 
 
 async def _page_info(session: Session, cwd: str | None = None, *, snapshot: bool = True) -> dict:
@@ -2373,12 +2491,13 @@ async def _refs_of(session: Session, page, locators: list) -> list[str | None]:
 
 async def _apply_timeouts(page, options: dict) -> None:
     """Apply per-command timeout overrides from CLI options."""
-    if options.get("timeout-action"):
+    # `is not None`: a config file or a client can send the number 0, which means no limit.
+    if options.get("timeout-action") is not None:
         try:
             page.set_default_timeout(float(options["timeout-action"]))
         except Exception:
             pass
-    if options.get("timeout-navigation"):
+    if options.get("timeout-navigation") is not None:
         try:
             page.set_default_navigation_timeout(float(options["timeout-navigation"]))
         except Exception:
@@ -2409,27 +2528,71 @@ async def _open_in_default_tab(session: Session, url: str, options: dict):
     # The Host's own page is someone else's browsing, which nobody asked to replace.
     if page is None or not session.may_close_page(page):
         async with session.opening_default_page() as page:
-            await _load_url(session, page, url, options)
+            await _open_in(session, page, url, options)
     else:
         with session.default_tab_command(page):
-            await _load_url(session, page, url, options)
+            await _open_in(session, page, url, options)
     return page
+
+
+async def _open_in(session: Session, page, url: str | None, options: dict) -> None:
+    """What `open` does to the page of its tab."""
+    # Before the load: the URL may be the file.
+    if options.get("no-downloads"):
+        await session.refuse_downloads(page)
+    if url:
+        await _load_url(session, page, url, options)
+
+
+# Left out of a script: where it runs is chosen at replay, and the last seven steer the CLI, not the command.
+_NOT_REPLAYED = frozenset(
+    {
+        "session",
+        "headless",
+        "persistent",
+        "profile",
+        "proxy",
+        "port",
+        "config",
+        "raw",
+        "json",
+        "toon",
+        "help",
+        "version",
+    }
+)
+
+
+def _script_line(cmd: str, args: list, options: dict) -> str:
+    """The bash line that runs this request again, every word quoted as it needs."""
+    words = ["patchright-cli"]
+    takes = {*COMMAND_SPECS[cmd].get("flags", {}), *GLOBAL_FLAGS} - _NOT_REPLAYED
+    for key, value in options.items():
+        # The CLI sends these two parsed, so write them back as their flags take them.
+        if key == "viewport" and isinstance(value, dict):
+            width, height = (int(float(value[side])) for side in ("width", "height"))
+            key, value = "viewport-size", f"{width}x{height}"
+        elif key == "geolocation" and isinstance(value, dict):
+            value = f"{value['lat']},{value['lon']}"
+        # A config file's keys arrive here too, and the CLI refuses a flag the command does not take.
+        if key not in takes or value is False or value is None:
+            continue
+        if value is True:
+            words.append(f"--{key}")
+        else:
+            words += [f"--{key}={item}" for item in (value if isinstance(value, list) else [value])]
+    words.append(cmd)
+    args = [str(a) for a in args]
+    # `--` keeps the CLI from reading a positional like `--force` as a flag.
+    if any(a.startswith("-") for a in args):
+        words.append("--")
+    return shlex.join(words + args)
 
 
 def _record_codegen(session: Session, cmd: str, args: list, options: dict) -> None:
     """Add a command that just succeeded to the tab's `codegen` recording, if one runs."""
-    if session._codegen is None:
-        return
-    args_quoted = [f'"{a}"' if " " in a else a for a in args]
-    opt_parts = []
-    for k, v in options.items():
-        if k in ("session", "headless", "persistent", "profile", "proxy"):
-            continue
-        if v is True:
-            opt_parts.append(f"--{k}")
-        elif isinstance(v, str):
-            opt_parts.append(f"--{k}={v}")
-    session._codegen.append(" ".join(["patchright-cli"] + opt_parts + [cmd] + args_quoted))
+    if session._codegen is not None:
+        session._codegen.append(_script_line(cmd, args, options))
 
 
 @register("goto")
@@ -2465,7 +2628,7 @@ async def cmd_go_forward(
 
 @register("reload")
 async def cmd_reload(session: Session, page, args: list, options: dict, cwd: str | None, state: DaemonState) -> dict:
-    await _load(page, page.reload, session.debugging)
+    await _load(page, page.reload, session.debugging, session.file_left_to_host(page))
     return await _page_info(session, cwd)
 
 
@@ -2559,6 +2722,8 @@ def _error_message(cmd: str, args: list, options: dict, exc: Exception) -> tuple
             )
         elif cmd in _NAVIGATION_COMMANDS:
             hint = "help: the page did not finish loading; check the URL, or raise --timeout-navigation=<ms>"
+        elif cmd == "attach":
+            hint = "help: check that the browser answers at that endpoint, or raise --cdp-timeout=<ms>"
         elif ref:
             hint = f"help: run `snapshot` to check {ref} is visible and enabled, or raise --timeout-action=<ms>"
         else:
@@ -3379,22 +3544,22 @@ async def cmd_screenshot(
     base = Path(cwd) if cwd else Path.cwd()
     snap_dir = base / ".patchright-cli"
     snap_dir.mkdir(parents=True, exist_ok=True)
-    ts = int(time.time() * 1000)
     fn = options.get("filename")
+    named = snap_dir / fn if fn else None
     # One image pixel per CSS pixel by default; --hires captures at the device
     # pixel ratio instead. They only differ under --mobile / --device, where a
     # dpr of 2-3 makes the default capture several times larger.
     scale = "device" if options.get("hires") else "css"
     if args and normalize_ref(args[0]):
         elem = await _resolve_ref(session, page, args[0])
-        filepath = snap_dir / (fn or f"element-{ts}.png")
-        async with drawn(page):
-            await elem.screenshot(path=str(filepath), scale=scale)
+        with output_file(snap_dir, "element", ".png", named) as filepath:
+            async with drawn(page):
+                await elem.screenshot(path=str(filepath), scale=scale)
     else:
-        filepath = snap_dir / (fn or f"page-{ts}.png")
         full_page = bool(options.get("full-page"))
-        async with drawn(page):
-            await page.screenshot(path=str(filepath), full_page=full_page, scale=scale)
+        with output_file(snap_dir, "page", ".png", named) as filepath:
+            async with drawn(page):
+                await page.screenshot(path=str(filepath), full_page=full_page, scale=scale)
     return {"success": True, "output": f"Screenshot saved to {filepath}"}
 
 
@@ -3756,11 +3921,10 @@ async def cmd_cookie_export(
     base = Path(cwd) if cwd else Path.cwd()
     snap_dir = base / ".patchright-cli"
     snap_dir.mkdir(parents=True, exist_ok=True)
-    ts = int(time.time() * 1000)
-    filepath = args[0] if args else str(snap_dir / f"cookies-{ts}.json")
     cookies = await session.context.cookies()
-    Path(filepath).parent.mkdir(parents=True, exist_ok=True)
-    Path(filepath).write_text(json.dumps(cookies, indent=2, default=str), encoding="utf-8")
+    with output_file(snap_dir, "cookies", ".json", args[0] if args else None) as filepath:
+        Path(filepath).parent.mkdir(parents=True, exist_ok=True)
+        Path(filepath).write_text(json.dumps(cookies, indent=2, default=str), encoding="utf-8")
     return {"success": True, "output": f"Exported {len(cookies)} cookie(s) to {filepath}"}
 
 
@@ -4276,13 +4440,11 @@ async def cmd_passkey_export(
 ) -> dict:
     installed = await _ensure_passkeys(session)
     creds = await session.context.credentials.get(rp_id=options.get("rp-id"))
-    if args:
-        filepath = _user_file(cwd, args[0])
-    else:
-        filepath = (Path(cwd) if cwd else Path.cwd()) / ".patchright-cli" / f"passkeys-{int(time.time() * 1000)}.json"
-    filepath.parent.mkdir(parents=True, exist_ok=True)
-    # The file holds private keys: owner-only, like the daemon token.
-    _write_owner_only(filepath, json.dumps([dict(c) for c in creds], indent=2))
+    snap_dir = (Path(cwd) if cwd else Path.cwd()) / ".patchright-cli"
+    with output_file(snap_dir, "passkeys", ".json", _user_file(cwd, args[0]) if args else None) as filepath:
+        filepath.parent.mkdir(parents=True, exist_ok=True)
+        # The file holds private keys: owner-only, like the daemon token.
+        _write_owner_only(filepath, json.dumps([dict(c) for c in creds], indent=2))
     return {
         "success": True,
         "output": _passkey_notice(installed)
@@ -4435,11 +4597,9 @@ async def cmd_tracing_stop(
         return {"success": True, "output": "No tracing in progress (no-op)"}
     base = Path(cwd) if cwd else Path.cwd()
     snap_dir = base / ".patchright-cli"
-    snap_dir.mkdir(parents=True, exist_ok=True)
-    ts = int(time.time() * 1000)
-    filepath = snap_dir / f"trace-{ts}.zip"
     session._tracing = False
-    await session.context.tracing.stop(path=str(filepath))
+    with output_file(snap_dir, "trace", ".zip") as filepath:
+        await session.context.tracing.stop(path=str(filepath))
     return {"success": True, "output": f"Tracing saved to {filepath}"}
 
 
@@ -4551,18 +4711,22 @@ async def cmd_video_stop(
 
     base = Path(cwd) if cwd else Path.cwd()
     snap_dir = base / ".patchright-cli"
-    snap_dir.mkdir(parents=True, exist_ok=True)
-    ts = int(time.time() * 1000)
+    # The chapters and frames are named after `own`, so claiming it claims them too.
+    with output_file(snap_dir, "video", ".webm", siblings=("-chapters.json", "-frames")) as own:
+        fn = options.get("filename")
+        video_path = snap_dir / fn if fn else own
+        if chapters:
+            own.with_name(f"{own.stem}-chapters.json").write_text(
+                json.dumps([{"frame": f, "title": t} for f, t in chapters], indent=2),
+                encoding="utf-8",
+            )
+        return await _save_video(frames, times, stopped_at, fps, video_path, own.with_name(f"{own.stem}-frames"))
 
-    if chapters:
-        chapters_path = snap_dir / f"video-{ts}-chapters.json"
-        chapters_path.write_text(
-            json.dumps([{"frame": f, "title": t} for f, t in chapters], indent=2),
-            encoding="utf-8",
-        )
 
-    fn = options.get("filename")
-    video_path = snap_dir / (fn or f"video-{ts}.webm")
+async def _save_video(
+    frames: list[bytes], times: list[float], stopped_at: float, fps: int, video_path: Path, frames_dir: Path
+) -> dict:
+    """Encode `frames` into `video_path`, or without a working ffmpeg keep them in `frames_dir`."""
     import shutil
     import tempfile
 
@@ -4595,7 +4759,6 @@ async def cmd_video_stop(
                     "(too fast or slow compared with the recording).",
                 }
 
-    frames_dir = snap_dir / f"video-{ts}-frames"
     frames_dir.mkdir(parents=True, exist_ok=True)
     for i, frame_data in enumerate(frames):
         (frames_dir / f"frame-{i:04d}.jpg").write_bytes(frame_data)
@@ -4785,9 +4948,8 @@ async def cmd_pdf(session: Session, page, args: list, options: dict, cwd: str | 
     snap_dir = base / ".patchright-cli"
     snap_dir.mkdir(parents=True, exist_ok=True)
     fn = options.get("filename")
-    ts = int(time.time() * 1000)
-    filepath = snap_dir / (fn or f"page-{ts}.pdf")
-    await page.pdf(path=str(filepath))
+    with output_file(snap_dir, "page", ".pdf", snap_dir / fn if fn else None) as filepath:
+        await page.pdf(path=str(filepath))
     return {"success": True, "output": f"PDF saved to {filepath}"}
 
 
@@ -4963,8 +5125,8 @@ async def cmd_show(session: Session, page, args: list, options: dict, cwd: str |
         base = Path(cwd) if cwd else Path.cwd()
         snap_dir = base / ".patchright-cli"
         snap_dir.mkdir(parents=True, exist_ok=True)
-        image_path = snap_dir / f"annotation-{int(time.time() * 1000)}.png"
-        image_path.write_bytes(image)
+        with output_file(snap_dir, "annotation", ".png") as image_path:
+            image_path.write_bytes(image)
         result["annotation_path"] = str(image_path)
         lines.append(f"- Annotated screenshot: {image_path}")
 
@@ -5035,8 +5197,7 @@ _CODEGEN_RECORDABLE = {
 async def cmd_codegen(session: Session, page, args: list, options: dict, cwd: str | None, state: DaemonState) -> dict:
     session._codegen = []
     if page:
-        url = page.url
-        session._codegen.append(f'patchright-cli open "{url}"')
+        session._codegen.append(_script_line("open", [page.url], {}))
     return {"success": True, "output": "Recording started. Run 'codegen-stop' to save the script."}
 
 
@@ -5046,18 +5207,23 @@ async def cmd_codegen_stop(
 ) -> dict:
     if session._codegen is None:
         return {"success": True, "output": "No codegen recording in progress (no-op)"}
-    lines = ["#!/usr/bin/env bash", "set -e", ""] + session._codegen
-    script = "\n".join(lines) + "\n"
-    session._codegen = None
+    commands, session._codegen = session._codegen, None
+    header = [
+        "#!/usr/bin/env bash",
+        "set -e",
+        # Else Git Bash hands patchright-cli C:/Program Files/Git/path for an argument like /path.
+        "export MSYS_NO_PATHCONV=1 MSYS2_ARG_CONV_EXCL='*'",
+        "",
+    ]
+    script = "\n".join(header + commands) + "\n"
 
     base = Path(cwd) if cwd else Path.cwd()
     snap_dir = base / ".patchright-cli"
-    snap_dir.mkdir(parents=True, exist_ok=True)
-    ts = int(time.time() * 1000)
-    filepath = args[0] if args else str(snap_dir / f"script-{ts}.sh")
-    Path(filepath).parent.mkdir(parents=True, exist_ok=True)
-    Path(filepath).write_text(script, encoding="utf-8")
-    return {"success": True, "output": f"Saved {len(lines) - 3} command(s) to {filepath}"}
+    with output_file(snap_dir, "script", ".sh", args[0] if args else None) as filepath:
+        Path(filepath).parent.mkdir(parents=True, exist_ok=True)
+        # bash reads a CR as part of the word before it, so no CRLF on Windows.
+        Path(filepath).write_text(script, encoding="utf-8", newline="\n")
+    return {"success": True, "output": f"Saved {len(commands)} command(s) to {filepath}"}
 
 
 # -- WebMCP ------------------------------------------------------------------
@@ -5448,28 +5614,33 @@ async def handle_command(state: DaemonState, msg: dict) -> dict:
     return await debugger.run(label, _dispatch_command(state, msg))
 
 
-def _background_ignored(state: DaemonState, msg: dict) -> bool:
-    """Whether `msg` is an `open --background` that meets a headless browser, judged before it runs."""
+def _ignored_open_flags(state: DaemonState, msg: dict) -> list[str]:
+    """Why flags of this `open` will do nothing, judged before it runs."""
     cmd = msg.get("command", "")
     options = msg.get("options") or {}
     if cmd not in ("open", "background-open") or not isinstance(options, dict):
-        return False
-    if cmd == "open" and not options.get("background"):
-        return False
+        return []
     name = options.get("session") or "default"
     if not isinstance(name, str):
-        return False
-    headless = False if options.get("headed") else options.get("headless")
-    return state.opens_headless(name, None if headless is None else bool(headless))
+        return []
+    notes = []
+    if cmd == "background-open" or options.get("background"):
+        headless = False if options.get("headed") else options.get("headless")
+        if state.opens_headless(name, None if headless is None else bool(headless)):
+            notes.append(BACKGROUND_IGNORED_NOTE)
+    session = state.sessions.get(name)
+    if options.get("no-downloads") and session is not None and session.uses_host_context and not _is_stale(session):
+        notes.append(NO_DOWNLOADS_IGNORED_NOTE)
+    return notes
 
 
 async def _dispatch_command(state: DaemonState, msg: dict) -> dict:
-    # The note is tied to this reply, success or failure, and is never stored on the Session,
+    # A note is tied to this reply, success or failure, and is never stored on the Session,
     # where a failed open would leave it for the next command to print.
-    ignored = _background_ignored(state, msg)
+    ignored = _ignored_open_flags(state, msg)
     reply = await _run_command(state, msg)
     if ignored and isinstance(reply.get("output", ""), str):
-        note = f"Note: {BACKGROUND_IGNORED_NOTE}"
+        note = "\n".join(f"Note: {n}" for n in ignored)
         output = reply.get("output", "")
         if reply.get("success", True):
             reply["output"] = f"{note}\n{output}"
@@ -5484,6 +5655,13 @@ async def _run_command(state: DaemonState, msg: dict) -> dict:
     args = msg.get("args", [])
     options = dict(msg.get("options", {}))
     cwd = msg.get("cwd")
+
+    # A config file or a raw client may spell these two in camel case. From here on they are the flags, which is
+    # also how a codegen script has to write them.
+    for alias in ("userAgent", "grantPermissions"):
+        if alias in options:
+            # The flag wins, an empty one too: that is how a caller clears what the config sets.
+            options.setdefault(RENAMED_FLAGS[alias], options.pop(alias))
 
     protected_background = cmd == "background-open"
     if protected_background:
@@ -5536,8 +5714,8 @@ async def _run_command(state: DaemonState, msg: dict) -> dict:
                     # The URL goes to a page of its own. Nobody asked for the default tab, so it
                     # must not keep the session alive once the named tabs are all closed.
                     new.default_in_use = False
-                elif url:
-                    await _load_url(new, page, url, options)
+                else:
+                    await _open_in(new, page, url, options)
 
             session = await state.get_or_create_session(
                 session_name,
@@ -5552,8 +5730,8 @@ async def _run_command(state: DaemonState, msg: dict) -> dict:
                 locale=options.get("locale"),
                 timezone=options.get("timezone"),
                 geolocation=options.get("geolocation"),
-                user_agent=options.get("user-agent") or options.get("userAgent"),
-                grant_permissions=options.get("grant-permissions") or options.get("grantPermissions"),
+                user_agent=options.get("user-agent"),
+                grant_permissions=options.get("grant-permissions"),
                 block_networks=options.get("block-networks"),
                 web_only=web_only,
                 webmcp=bool(options.get("webmcp")),
@@ -5561,6 +5739,9 @@ async def _run_command(state: DaemonState, msg: dict) -> dict:
                 promote_background=not named_tab,
                 first_load=first_load,
             )
+            # An `open` without a URL uses the default tab's page as it is.
+            if not url and not named_tab and session.page is not None:
+                await _open_in(session, session.page, None, options)
             if protected_background and session.background and existed and not named_tab and not url:
                 return {
                     "success": True,
@@ -5577,8 +5758,7 @@ async def _run_command(state: DaemonState, msg: dict) -> dict:
                 tab = await session.open_tab(tab_name, background=tab_background)
                 if tab_background:
                     session.background = True
-                if url:
-                    await _load_url(session, tab.page, url, options)
+                await _open_in(session, tab.page, url, options)
                 session.activate_tab(tab_name)
                 page = session.page
             else:
@@ -5608,7 +5788,7 @@ async def _run_command(state: DaemonState, msg: dict) -> dict:
                 headless=headless,
                 cdp_endpoint=cdp,
                 cdp_headers=options.get("cdp-headers"),
-                cdp_timeout=int(options.get("cdp-timeout", 30000)),
+                cdp_timeout=int(options.get("cdp-timeout", DEFAULT_CDP_TIMEOUT)),
                 context_mode=options.get("context", "new"),
                 device=options.get("device"),
                 mobile=bool(options.get("mobile", False)),
@@ -5616,14 +5796,15 @@ async def _run_command(state: DaemonState, msg: dict) -> dict:
                 locale=options.get("locale"),
                 timezone=options.get("timezone"),
                 geolocation=options.get("geolocation"),
-                user_agent=options.get("user-agent") or options.get("userAgent"),
-                grant_permissions=options.get("grant-permissions") or options.get("grantPermissions"),
+                user_agent=options.get("user-agent"),
+                grant_permissions=options.get("grant-permissions"),
                 block_networks=options.get("block-networks"),
                 web_only=_web_only(options),
             )
             if session.page:
                 session.push_history(session.page.url)
-            return _with_notices(session, await _page_info(session, cwd))
+            reply = await _page_info(session, cwd, snapshot=not options.get("no-snapshot"))
+            return _with_notices(session, reply)
 
         if cmd == "delete-data":
             target = state.sessions.get(session_name)

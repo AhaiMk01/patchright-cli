@@ -66,6 +66,18 @@ file. A missing file can indicate that the daemon has not started or has stopped
 
 `options.session` and `options.tab` select a session and named tab; both default
 to `default`. Command-specific arguments and options follow CLI help.
+`no-snapshot` on `open` and `attach` returns the page without taking or writing a
+snapshot.
+
+`timeout-action` and `timeout-navigation` are in milliseconds, and `0` means no
+limit. A command can spend one of them more than once, and `open` and `attach`
+may first wait up to 60 seconds for another command to open their session, so a
+client's own read timeout has to allow for both. `list` is answered while other
+commands run, which tells a busy daemon from a wedged one.
+
+A file the daemon names itself, such as `page-<milliseconds>.yml`, is never
+given to a second writer, also by another daemon using the same directory. The
+number is the time of writing, moved forward where that name is taken.
 
 ## Reply fields
 
@@ -146,6 +158,44 @@ fewer items than exist, `total` holds the full count.
 | `network` (alias `requests`) | `[{"id", "method", "status", "url"}]`, plus `total` when older requests are cut off |
 | `profile-list` | `[{"name", "size", "session"}]`, where `size` is bytes and `session` is the holding session or `null` |
 | `find` | `[{"ref", "role", "name"}]`, plus `total` when `--limit` cut the hits |
+
+### Downloads
+
+A reply whose `output` has a `### Downloads` section also has `downloads`, a
+list next to `output` (not inside `data`) with one entry per line of that
+section. Other replies have no `downloads`. A download is listed in replies to
+commands that print the page, and to `snapshot` and `wait`.
+
+| `state` | Other fields | Meaning |
+| --- | --- | --- |
+| `saved` | `path`, `suggested_filename` | The file is at `path`. |
+| `downloading` | `suggested_filename` | Not settled: still running, or still being refused. A later reply lists it again; send `wait` until it has another state. |
+| `failed` | `suggested_filename`, `error` | The download failed, and nothing was saved. Also a refused one whose file may still be on disk. |
+| `refused` | `suggested_filename` | The tab was opened with `no-downloads`: cancelled, and no file is left. |
+| `left_to_host` | none | Only with `attach` and `context=host`: the URL opened was a file, and the Host's Chrome saves it in its own download folder. |
+
+More states can be added later. `suggested_filename` is the name the site gives
+the file; `path` can differ, since a download never replaces a file. A reply
+waits up to 5 seconds for its downloads.
+
+A download is listed for the tab whose page started it, and for the default tab
+when no named tab's page did. So the default tab lists a popup's downloads,
+saved or refused, until the popup is adopted as a named tab.
+
+`open` and `background-open` with `"no-downloads": true` in `options` save no
+download of the tab they open or use, nor of its popups, until that tab closes.
+The open succeeds also when the URL is a file, and a `refused` entry says that it
+was one. With `context=host` the daemon does not handle downloads, so the option
+does nothing there and `output` has a `Note:` line saying so: first in a
+successful reply, after the error in a failed one. Downloads that a page starts
+itself are not listed there either.
+
+Known limits: a popup opened from inside an iframe, on a page that closes before
+the popup has arrived, does not inherit `no-downloads`, and its downloads are
+saved. A Ctrl+click straight to a file neither saves it here nor lists it, with
+or without the option; the browser keeps a temporary copy until it closes.
+
+### Other fields by command
 
 `console` opts the session into CDP Runtime capture on existing and future pages.
 Earlier messages are unavailable; the first response explains this and the CDP

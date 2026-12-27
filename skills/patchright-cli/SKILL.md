@@ -113,8 +113,9 @@ These go *after* the command instead:
 --timeout=1800          # Daemon idle timeout in seconds before it exits and
                         # takes the browser (and its login) with it. Default 1800.
                         # Also settable up front via $PATCHRIGHT_CLI_IDLE_TIMEOUT.
---timeout-action=10000  # Default action timeout (ms)
---timeout-navigation=30000 # Default navigation timeout (ms); on `open` and `tab-new` too
+--timeout-action=10000  # Default action timeout (ms); 0 means no limit
+--timeout-navigation=30000 # Default navigation timeout (ms); on `open` and `tab-new` too; 0 means no limit.
+                        # The CLI then waits past its usual 120 s while the daemon still answers.
 ```
 
 ---
@@ -129,10 +130,12 @@ open [url]                    # Launch browser and load the URL, if one is given
 open --profile=work           # Run on a named profile (cookies with an expiry and storage persist; one session at a time)
 open --headless               # Headless mode
 open --no-snapshot            # Do not write a snapshot file; `snapshot` takes one later
+open --no-downloads <url>     # This tab and its popups save no download (see Downloads)
 open --background             # Headed, but the window and its new tabs do not take desktop focus
                               # (also opens tabs in the background on an attached session); ignored with a note on launched headless sessions
 attach --cdp=<url>            # Attach to existing Chrome via CDP (fresh, isolated context)
 attach --cdp=<url> --context=host  # Use the Host Context: the browser's own logins, cookies, storage
+attach --cdp=<url> --no-snapshot   # As on `open`: no snapshot file
 close                         # Close the whole session: every tab, and the browser; refused on --context=host -- use detach
 --tab <name> close            # Close only that named tab; the session stays while other tabs are in use,
                               # and closes with it (the reply says so) when it was the last tab in use
@@ -152,6 +155,9 @@ title                         # Print page title
 `goto`, `go-back`, `go-forward`, `reload`, `open`, `tab-new` and `click` on a link fail (exit 1) when the page ends on Chrome's error page, also when the page itself loaded and its script then went to an address that fails. The error names that address and the reason. When a link opened a new tab for it, the error says so and the tab stays open. A `click` on anything else, such as a button that goes to a failing address, is not checked. A redirect that starts after the page has loaded (from `onload`, a meta refresh or a later timer) can come after the reply.
 
 ### Snapshots
+
+Files the CLI names itself (`page-<ms>.yml`, `page-<ms>.png`, `trace-<ms>.zip`, ... in `.patchright-cli/`) get a
+path of their own, also when several daemons share a directory. A name you pass is used as it is.
 
 ```bash
 snapshot                      # Full page snapshot
@@ -430,7 +436,11 @@ When a page downloads a file, the reply saves it in `.patchright-cli/` under the
 - Saved to /work/.patchright-cli/report.csv
 ```
 
-This works for `open` or `goto` with a file URL, and for `click` and other actions that start a download. A reply waits up to 5 seconds for the file. If it prints `still downloading`, run `wait 5000` until it prints the path: only `wait`, `snapshot` and commands that print the page save the file, and closing the session first loses it. In a session attached with `--context=host`, the browser saves downloads to its own folder, replies do not name them, and `goto` with a file URL fails with `download is starting`.
+This works for `open` or `goto` with a file URL, and for `click` and other actions that start a download. A reply waits up to 5 seconds for the file. If it prints `still downloading`, run `wait 5000` until it prints the path: only `wait`, `snapshot` and commands that print the page save the file, and closing the session first loses it. `--json` also lists the files in `downloads`, each with a `state`.
+
+`open --no-downloads` cancels the downloads of the tab it opens or uses, and of its popups, until that tab closes. The reply prints `- report.csv was refused (--no-downloads)`, so a file URL is still recognisable as one. One case is not covered: a popup opened from inside an iframe, on a page that closes before the popup has arrived, still saves its downloads. A Ctrl+click straight to a file neither saves it here nor lists it, with or without the flag; the browser keeps a temporary copy until it closes.
+
+In a session attached with `--context=host`, the browser saves downloads to its own folder and `--no-downloads` cannot work. Opening a file URL succeeds and says that the file went there; downloads that a page starts itself are not named.
 
 ### Network mocking
 
@@ -471,8 +481,8 @@ arguments shows whether the daemon is up and which sessions are open.
 <!-- BEGIN GENERATED: commands (scripts/gen_skill.py from COMMAND_SPECS; do not edit by hand) -->
 ```bash
 # Core
-open [url] [--block-networks] [--headed] [--background] [--no-snapshot] [--webmcp]  # Open browser, or use the open one, and load the URL (starts daemon if needed)
-attach --cdp=<url> [--cdp-headers] [--cdp-timeout] [--block-networks]  # Attach to running Chrome via CDP
+open [url] [--block-networks] [--headed] [--background] [--no-snapshot] [--no-downloads] [--webmcp]  # Open browser, or use the open one, and load the URL (starts daemon if needed)
+attach --cdp=<url> [--cdp-headers] [--cdp-timeout] [--block-networks] [--no-snapshot]  # Attach to running Chrome via CDP
 goto <url>                              # Navigate to URL
 click <ref> [button] [--modifiers] [--scroll]  # Click element
 dblclick <ref> [button] [--modifiers]   # Double-click element
@@ -634,7 +644,7 @@ profile-delete <name>                   # Delete a named profile
 show [--annotate] [--wait] [--no-open]  # Open session dashboard
 
 # Codegen
-codegen [file]                          # Start recording interactions
+codegen                                 # Start recording interactions
 codegen-stop [file]                     # Stop recording and save script
 
 # Setup

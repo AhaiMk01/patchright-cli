@@ -55,6 +55,8 @@ class LinkClicks:
         # By CDP target id. `late` holds the tabs of named tabs whose click gave up on them.
         self.tabs: dict[str, LinkClick] = {}
         self.late: set[str] = set()
+        # Also by target id, the page whose click opened the tab, kept after the click gave up.
+        self.opened_from: weakref.WeakValueDictionary[str, object] = weakref.WeakValueDictionary()
         # The task that sets up each page's discovery session. It stays once it has succeeded.
         self._discovering: weakref.WeakKeyDictionary[object, asyncio.Task] = weakref.WeakKeyDictionary()
 
@@ -94,7 +96,7 @@ class LinkClicks:
 
     @property
     def expects_tabs(self) -> bool:
-        return bool(self.tabs or self.late)
+        return bool(self.tabs or self.late or self.opened_from)
 
     def take_tab(self, target_id: str) -> tuple[LinkClick | None, bool | None]:
         """The click that waits for this tab, and whether a named tab opened it. None when no link did."""
@@ -107,10 +109,13 @@ class LinkClicks:
         return None, None
 
     async def forget_closed(self, cdp) -> None:
-        """Drop the late tabs that closed before their page arrived. Nothing reports those."""
-        if late := set(self.late):
+        """Drop what is kept for tabs that closed before their page arrived, after their click stopped listening."""
+        if kept := self.late | set(self.opened_from):
             targets = (await cdp.send("Target.getTargets"))["targetInfos"]
-            self.late -= late - {target["targetId"] for target in targets}
+            gone = kept - {target["targetId"] for target in targets}
+            self.late -= gone
+            for target_id in gone:
+                self.opened_from.pop(target_id, None)
 
 
 class LinkClick:
@@ -317,12 +322,14 @@ class LinkClick:
         else:
             return
         self._clicks.tabs[target["targetId"]] = self
+        self._clicks.opened_from[target["targetId"]] = self.page
         self._tabs_opening.add(target["targetId"])
         self._changed.set()
 
     def _on_target_destroyed(self, event: dict) -> None:
         if event["targetId"] in self._tabs_opening:
             self._clicks.tabs.pop(event["targetId"], None)
+            self._clicks.opened_from.pop(event["targetId"], None)
             self._tabs_opening.discard(event["targetId"])
             self._changed.set()
 

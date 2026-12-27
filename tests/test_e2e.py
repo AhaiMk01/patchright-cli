@@ -27,12 +27,12 @@ DETECT_FIXTURE_URL = (Path(__file__).parent / "detect_fixture.html").resolve().a
 TEST_PORT = int(os.environ.get("PATCHRIGHT_CLI_E2E_PORT", "19321"))
 
 
-def _send_tcp(port: int, cmd: str, args=None, options=None) -> dict:
+def _send_tcp(port: int, cmd: str, args=None, options=None, cwd=None) -> dict:
     if cmd in ("open", "attach"):
         # The daemon is started --headless, so this only restates its default;
         # kept so a regression can't open a focus-stealing headed window.
         options = {"headless": True, **(options or {})}
-    msg = {"command": cmd, "args": args or [], "options": options or {}, "token": read_daemon_token(port)}
+    msg = {"command": cmd, "args": args or [], "options": options or {}, "cwd": cwd, "token": read_daemon_token(port)}
     data = json.dumps(msg).encode("utf-8")
     sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
     sock.settimeout(30)
@@ -974,6 +974,10 @@ def running_chrome(tmp_path):
     if not (chrome := _chrome()):
         pytest.skip("Google Chrome not found")
     profile = tmp_path / "chrome"
+    # What it downloads by itself must not land in the person's own Downloads folder.
+    (profile / "Default").mkdir(parents=True)
+    preferences = {"download": {"default_directory": str(tmp_path / "host-downloads"), "prompt_for_download": False}}
+    (profile / "Default" / "Preferences").write_text(json.dumps(preferences))
     flags = ["--headless=new", "--remote-debugging-port=0", f"--user-data-dir={profile}", "--no-first-run"]
     process = subprocess.Popen([chrome, *flags, "about:blank"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
     try:
@@ -1010,6 +1014,51 @@ class TestAttachedChrome:
                     assert (tmp_path / name).read_bytes().startswith(b"\x89PNG")
         finally:
             run("close")
+
+    def test_attach_no_snapshot_writes_no_file(self, daemon, running_chrome, tmp_path):
+        options = {"session": "attached-quiet-e2e", "cdp": running_chrome, "no-snapshot": True}
+        attached = _send_tcp(daemon, "attach", options=options, cwd=str(tmp_path))
+        try:
+            assert attached["success"] is True, attached
+            assert "### Page" in attached["output"] and "### Snapshot" not in attached["output"]
+            assert not (tmp_path / ".patchright-cli").exists()
+        finally:
+            _cmd(daemon, "close", options={"session": "attached-quiet-e2e"})
+
+
+@pytest.mark.e2e
+class TestGeneratedFiles:
+    """Playwright writes into a name the daemon has already claimed (output_files.py)."""
+
+    def test_captures_fill_files_of_their_own_and_a_failed_one_leaves_none(self, daemon, tmp_path):
+        options = {"session": f"files-e2e-{TEST_PORT}"}
+
+        def run(action, args=None, **extra):
+            return _send_tcp(daemon, action, args, {**options, **extra}, cwd=str(tmp_path))
+
+        def files(pattern):
+            return sorted((tmp_path / ".patchright-cli").glob(pattern))
+
+        opened = run("open", ["data:text/html,<button>Go</button>"])
+        assert opened["success"] is True, opened
+        try:
+            run("tracing-start")
+            for command in ("screenshot", "screenshot", "pdf", "tracing-stop"):
+                reply = run(command)
+                assert reply["success"] is True, reply
+            shots, (pdf,), (trace,) = files("page-*.png"), files("page-*.pdf"), files("trace-*.zip")
+            assert len(shots) == 2
+            assert all(shot.read_bytes().startswith(b"\x89PNG") for shot in shots)
+            assert pdf.read_bytes().startswith(b"%PDF")
+            assert trace.read_bytes().startswith(b"PK")
+
+            ref = _find_ref(Path(run("snapshot")["snapshot_path"]).read_text(encoding="utf-8"), "button")
+            run("eval", ["document.querySelector('button').style.visibility = 'hidden'"])
+            failed = run("screenshot", [ref], **{"timeout-action": "1000"})
+            assert failed["success"] is False, failed
+            assert files("element-*") == []
+        finally:
+            run("delete-data")
 
 
 @pytest.mark.e2e
@@ -1406,6 +1455,179 @@ def test_open_and_click_save_a_downloaded_file(daemon, http_origin):
             Path(path[1]).unlink()
     finally:
         _cmd(daemon, "close", options=session)
+
+
+FILE_PAGES = {
+    "/": """<title>files</title><a href="/timer" target="_blank">popup</a>
+        <button onclick="window.open('/chain')">chain</button>""",
+    "/timer": "<title>timer</title><p>x</p><script>setTimeout(() => location.href = '/f.zip', 300)</script>",
+    # Its opener is gone by the time the next popup goes to the file.
+    "/chain": """<title>chain</title><button onclick="window.open('/late'); window.close()">go</button>""",
+    "/late": "<title>late</title><p>x</p><script>setTimeout(() => location.href = '/f.zip', 1500)</script>",
+    "/links": """<title>links</title><a href="/slow">slow</a>
+        <button onclick="window.open('/timer')">window</button>""",
+    # Answers after the click on it has given up.
+    "/slow": "<title>slow</title><p>x</p><script>setTimeout(() => location.href = '/f.zip', 300)</script>",
+}
+
+
+@pytest.fixture
+def files_site():
+    """Pages that lead to `/f.zip`, which is a file."""
+
+    class Site(SimpleHTTPRequestHandler):
+        def log_message(self, *_args) -> None:
+            pass
+
+        def do_GET(self) -> None:
+            file = self.path == "/f.zip"
+            if self.path == "/slow":
+                time.sleep(1.2)
+            body = FILE_PAGES.get(self.path, "zip").encode()
+            self.send_response(200)
+            self.send_header("Content-Type", "application/zip" if file else "text/html")
+            if file:
+                self.send_header("Content-Disposition", "attachment; filename=f.zip")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+    with ThreadingHTTPServer(("127.0.0.1", 0), Site) as server:
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+        yield f"http://127.0.0.1:{server.server_port}"
+        server.shutdown()
+
+
+REFUSED = [{"state": "refused", "suggested_filename": "f.zip"}]
+
+
+def _driver(port, session):
+    """Run commands in `session`, click by role and name, and wait for a reply that lists downloads."""
+
+    def run(command, *args, **options):
+        reply = _cmd(port, command, list(args), {**session, **options})
+        assert reply["success"] is True, reply
+        return reply
+
+    def press(role, name, *, closes_its_page=False, **options):
+        # By text, which also looks into frames; a popup may still be loading.
+        deadline = time.monotonic() + 5
+        while True:
+            hits = run("find", name, **options)["data"]
+            ref = next((h["ref"] for h in hits if (h["role"], h["name"]) == (role, name)), None)
+            if ref or time.monotonic() > deadline:
+                reply = _cmd(port, "click", [ref], {**session, **options})
+                # Such a click succeeds, or now and then reports that the page is gone.
+                assert reply["success"] or (closes_its_page and reply["code"] == "target_closed"), reply
+                return reply
+            time.sleep(0.1)
+
+    def downloads_within(seconds, **options):
+        deadline = time.monotonic() + seconds
+        while time.monotonic() < deadline:
+            if found := run("wait", "200", **options).get("downloads"):
+                return found
+
+    return run, press, downloads_within
+
+
+@pytest.mark.e2e
+class TestNoDownloads:
+    @pytest.mark.parametrize("context", ["launched", "attached"])
+    def test_the_tab_and_its_popups_save_nothing(self, daemon, files_site, running_chrome, context):
+        run, press, downloads_within = _driver(daemon, {"session": f"no-downloads-{context}"})
+
+        flag = {"no-downloads": True}
+        if context == "attached":
+            run("attach", cdp=running_chrome)
+            assert run("open", f"{files_site}/f.zip", **flag)["downloads"] == REFUSED
+        else:
+            profile = f"e2e-nodl-{daemon}"
+            assert run("open", f"{files_site}/f.zip", profile=profile, **flag)["downloads"] == REFUSED
+        try:
+            run("goto", f"{files_site}/")
+            press("link", "popup")
+            assert downloads_within(5) == REFUSED
+            run("tab-select", "0")
+            press("button", "chain")
+            press("button", "go", closes_its_page=True)
+            run("tab-select", "0")
+            assert downloads_within(5) == REFUSED
+
+            saved = run("open", f"{files_site}/f.zip", tab="plain")["downloads"]
+            assert [d["state"] for d in saved] == ["saved"]
+            Path(saved[0]["path"]).unlink()
+        finally:
+            run("close")
+
+    def test_an_opener_that_closes_at_once_passes_it_on(self, daemon, files_site):
+        """That opener is a popup itself, open before any tab refused downloads."""
+        run, press, downloads_within = _driver(daemon, {"session": "no-downloads-opener"})
+        run("open", f"{files_site}/", profile=f"e2e-nodl-opener-{daemon}")
+        try:
+            press("button", "chain")
+            run("open", **{"no-downloads": True})
+            press("button", "go", closes_its_page=True)
+            run("tab-select", "0")
+            assert downloads_within(6) == REFUSED
+        finally:
+            run("close")
+
+    def test_popups_and_late_tabs_save_nothing(self, daemon, files_site):
+        """A named tab's popup, and a Ctrl+click tab that came after the click gave up. Neither is that tab's page."""
+        run, press, downloads_within = _driver(daemon, {"session": "no-downloads-tab"})
+        run("open", "about:blank", profile=f"e2e-nodl-tab-{daemon}")
+        tab = {"tab": "work"}
+        try:
+            run("open", f"{files_site}/links", **tab, **{"no-downloads": True})
+
+            press("button", "window", **tab)
+            assert downloads_within(5) == REFUSED
+            # The popup keeps the flag under the name it is adopted by.
+            run("adopt", "2", tab="popup")
+            assert run("goto", f"{files_site}/f.zip", tab="popup")["downloads"] == REFUSED
+
+            found = run("find", role="link", name="slow", exact=True, **tab)["data"]
+            clicked = _cmd(
+                daemon,
+                "click",
+                [found[0]["ref"]],
+                {"session": "no-downloads-tab", **tab, "modifiers": "Control", "timeout-navigation": "200"},
+            )
+            assert clicked["success"] is False, clicked
+            assert downloads_within(6) == REFUSED
+        finally:
+            run("close")
+
+    def test_a_file_url_in_a_host_context(self, daemon, files_site, running_chrome, tmp_path):
+        """That Chrome keeps the file, and the reply says so at once (#94)."""
+
+        def run(command, *args, **options):
+            return _cmd(daemon, command, list(args), {"session": "host-file", **options})
+
+        attached = run("attach", cdp=running_chrome, context="host")
+        assert attached["success"] is True, attached
+        try:
+
+            def timed(command, **options):
+                started = time.monotonic()
+                reply = run(command, f"{files_site}/f.zip", **options)
+                # It does not sit out the 5 s wait for a download that Chrome will not report.
+                assert time.monotonic() - started < 5, reply
+                return reply
+
+            replies = [timed("goto"), timed("open", tab="own", **{"no-downloads": True})]
+            for reply in replies:
+                assert reply["success"] is True, reply
+                assert reply["downloads"] == [{"state": "left_to_host"}]
+            assert replies[1]["output"].startswith("Note: --no-downloads ignored")
+
+            deadline = time.monotonic() + 5
+            while len(list((tmp_path / "host-downloads").glob("*.zip"))) < 2 and time.monotonic() < deadline:
+                time.sleep(0.1)
+            assert len(list((tmp_path / "host-downloads").glob("*.zip"))) == 2
+        finally:
+            run("detach")
 
 
 LINKS_PAGE = """<title>links</title>
