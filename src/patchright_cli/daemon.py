@@ -181,6 +181,8 @@ class Session:
         # Such a page is in `pages`, but no command holds it yet.
         self._opening: list[str] = []
         self._arriving_pages: weakref.WeakSet = weakref.WeakSet()
+        # Commands that want the same new tab name take its lock in turn, so it gets one page.
+        self._tab_locks: weakref.WeakValueDictionary[str, asyncio.Lock] = weakref.WeakValueDictionary()
         # The pages that a `tab-new` still loads, and the popups of those, by the
         # page that `tab-new` opened. The default tab goes to none of them on its own.
         self._loading_pages: weakref.WeakKeyDictionary = weakref.WeakKeyDictionary()
@@ -718,20 +720,21 @@ class Session:
 
     async def open_tab(self, name: str, *, background: bool | None = None) -> Tab:
         """Return the named tab, giving it a fresh page on first use."""
-        existing = self.tabs.get(name)
-        if existing is not None and not existing.gone:
-            return existing
-        # Leaves the default tab's page alone: whatever it does meanwhile (a
-        # close outside, a tab-select) stands.
-        async with self._opening_page(name, background=background) as page:
-            self._had_named_tabs = True
-            tab = Tab(name, page)
-            if self._is_dead(page):
-                tab.gone = True
-            elif page not in self.pages:
-                self.pages.append(page)
-            self.tabs[name] = tab
-            self._named_callers_pages.add(page)
+        async with self._tab_locks.setdefault(name, asyncio.Lock()):
+            existing = self.tabs.get(name)
+            if existing is not None and not existing.gone:
+                return existing
+            # Leaves the default tab's page alone: whatever it does meanwhile (a
+            # close outside, a tab-select) stands.
+            async with self._opening_page(name, background=background) as page:
+                self._had_named_tabs = True
+                tab = Tab(name, page)
+                if self._is_dead(page):
+                    tab.gone = True
+                elif page not in self.pages:
+                    self.pages.append(page)
+                self.tabs[name] = tab
+                self._named_callers_pages.add(page)
         return tab
 
     @contextlib.asynccontextmanager

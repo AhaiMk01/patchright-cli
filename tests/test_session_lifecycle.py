@@ -289,3 +289,63 @@ async def test_an_ended_attached_session_names_attach():
 
     assert reply["code"] == "no_page"
     assert "help: run `attach --cdp=http://127.0.0.1:9222`" in reply["output"]
+
+
+# -- tabs that are still opening ----------------------------------------------
+
+
+def _holds_new_pages(context: _Context) -> asyncio.Event:
+    """`new_page` shows Chrome's page at once, and returns when the test lets it."""
+    release = asyncio.Event()
+
+    async def new_page():
+        page = _Page()
+        context.opened.append(page)
+        context.fire("page", page)
+        await release.wait()
+        return page
+
+    context.new_page.side_effect = new_page
+    return release
+
+
+async def _settle() -> None:
+    for _ in range(20):
+        await asyncio.sleep(0)
+
+
+@pytest.mark.asyncio
+async def test_two_opens_of_one_new_tab_share_its_page(launching):
+    state, launched = launching
+    await _run(state, "open")
+    release = _holds_new_pages(launched[0])
+
+    opens = [asyncio.ensure_future(_run(state, "open", URL, tab="mail")) for _ in range(2)]
+    await _settle()
+    release.set()
+    replies = await asyncio.gather(*opens)
+
+    assert [reply["success"] for reply in replies] == [True, True], replies
+    assert len(launched[0].opened) == 1
+    listed = (await _run(state, "tab-list"))["data"]
+    assert [tab["url"] for tab in listed] == ["about:blank", URL]
+
+
+@pytest.mark.asyncio
+async def test_an_open_behind_one_that_could_not_open_the_tab_opens_it(launching):
+    state, launched = launching
+    await _run(state, "open")
+    new_page = launched[0].new_page.side_effect
+    failures = [RuntimeError("Chrome could not open a page")]
+
+    async def fails_once():
+        await asyncio.sleep(0)
+        if failures:
+            raise failures.pop()
+        return await new_page()
+
+    launched[0].new_page.side_effect = fails_once
+
+    first, second = await asyncio.gather(_run(state, "open", tab="mail"), _run(state, "open", tab="mail"))
+
+    assert (first["success"], second["success"]) == (False, True), (first, second)
