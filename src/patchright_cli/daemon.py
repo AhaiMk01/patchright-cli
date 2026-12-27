@@ -1025,13 +1025,14 @@ class Session:
         """Raise when this Session's guard, or a request's `--web-only`, refuses navigating to `url`."""
         await _check_navigation(self.network_guard, url, web_only)
 
-    async def goto(self, page, url: str, web_only: bool = False) -> None:
+    async def goto(self, page, url: str, web_only: bool = False, timeout: float | None = None) -> None:
         """Navigate `page` to `url`. Every navigation the daemon starts goes through here.
 
         `web_only` comes from the request (the MCP server sends `--web-only` on every
         call), so it holds for this navigation without changing the session's guard.
+        `timeout` (ms) likewise: the page's default, which other commands share, stays.
         """
-        await _guarded_goto(self.network_guard, page, url, web_only, self.debugging)
+        await _guarded_goto(self.network_guard, page, url, web_only, self.debugging, timeout)
 
     def push_history(self, url: str) -> None:
         """Record a URL in our navigation history."""
@@ -1465,10 +1466,12 @@ async def _guarded_goto(
     url: str,
     web_only: bool = False,
     debugging: Callable[[], bool] = lambda: False,
+    timeout: float | None = None,
 ) -> None:
     """Navigate `page` to `url` once `guard` (if any) and the request's `web_only` allow it."""
     await _check_navigation(guard, url, web_only)
-    await _load(page, lambda: page.goto(url), debugging)
+    limit = {} if timeout is None else {"timeout": timeout}
+    await _load(page, lambda: page.goto(url, **limit), debugging)
 
 
 async def _load(page, navigate: Callable[[], Awaitable], debugging: Callable[[], bool]) -> None:
@@ -2309,23 +2312,23 @@ def _web_only(options: dict) -> bool:
     return bool(options.get("web-only", False))
 
 
-async def _start_page(session: Session, page, url: str | None, options: dict) -> None:
-    """Give `page` this request's timeouts, then load `url` there, if there is one."""
-    await _apply_timeouts(page, options)
-    if url:
-        await session.goto(page, url, _web_only(options))
+async def _load_url(session: Session, page, url: str, options: dict) -> None:
+    """Load `url` in `page`, under this request's own `--web-only` and `--timeout-navigation`."""
+    timeout = options.get("timeout-navigation")
+    await session.goto(page, url, _web_only(options), None if timeout is None else float(timeout))
 
 
-async def _open_in_default_tab(session: Session, url: str | None, options: dict) -> None:
-    """What `open` does in the default tab of a Session that is already running."""
+async def _open_in_default_tab(session: Session, url: str, options: dict):
+    """Load `url` in the default tab of a Session that is already running, and return the page it is in."""
     page = session.page
     # The Host's own page is someone else's browsing, which nobody asked to replace.
-    if url and (page is None or not session.may_close_page(page)):
-        async with session.opening_default_page() as new_page:
-            await _start_page(session, new_page, url, options)
-    elif page is not None:
+    if page is None or not session.may_close_page(page):
+        async with session.opening_default_page() as page:
+            await _load_url(session, page, url, options)
+    else:
         with session.default_tab_command(page):
-            await _start_page(session, page, url, options)
+            await _load_url(session, page, url, options)
+    return page
 
 
 def _record_codegen(session: Session, cmd: str, args: list, options: dict) -> None:
@@ -2346,7 +2349,7 @@ def _record_codegen(session: Session, cmd: str, args: list, options: dict) -> No
 
 @register("goto")
 async def cmd_goto(session: Session, page, args: list, options: dict, cwd: str | None, state: DaemonState) -> dict:
-    await session.goto(page, args[0], _web_only(options))
+    await _load_url(session, page, args[0], options)
     session.push_history(page.url)
     return await _page_info(session, cwd)
 
@@ -3376,7 +3379,8 @@ async def cmd_tab_new(session: Session, page, args: list, options: dict, cwd: st
     url = args[0] if args else "about:blank"
     await session.check_navigation(url, _web_only(options))
     async with session.opening_default_page() as new_page:
-        await _start_page(session, new_page, None if url == "about:blank" else url, options)
+        if url and url != "about:blank":
+            await _load_url(session, new_page, url, options)
     with session.default_tab_command(new_page):
         return await _page_info(session, cwd)
 
@@ -5154,7 +5158,7 @@ def _no_page_reply() -> dict:
     """The session is open but has no pages left."""
     return {
         "success": False,
-        "output": "No page open. Run 'tab-new' to create one, or 'close' and 'open' again.",
+        "output": "No page open. Run 'tab-new' or 'open <url>' to create one.",
         "code": NO_PAGE,
     }
 
@@ -5428,9 +5432,12 @@ async def _run_command(state: DaemonState, msg: dict) -> dict:
             async def first_load(new: Session, page) -> None:
                 nonlocal existed
                 existed = False
-                # A named tab loads the URL in a page of its own instead.
-                if not named_tab:
-                    await _start_page(new, page, url, options)
+                if named_tab:
+                    # The URL goes to a page of its own. Nobody asked for the default tab, so it
+                    # must not keep the session alive once the named tabs are all closed.
+                    new.default_in_use = False
+                elif url:
+                    await _load_url(new, page, url, options)
 
             session = await state.get_or_create_session(
                 session_name,
@@ -5464,34 +5471,32 @@ async def _run_command(state: DaemonState, msg: dict) -> dict:
                 # The session's own guard can be stricter than this request.
                 await session.check_navigation(url, web_only)
             if named_tab:
-                if not existed:
-                    # Nobody asked for the default tab, so it must not keep the
-                    # session alive once the named tabs are all closed.
-                    session.default_in_use = False
                 tab_background = True if (want_background and not session.headless) else None
                 if tab_background:
                     await session.ensure_background_context_id()
                 tab = await session.open_tab(tab_name, background=tab_background)
                 if tab_background:
                     session.background = True
-                await _start_page(session, tab.page, url, options)
+                if url:
+                    await _load_url(session, tab.page, url, options)
                 session.activate_tab(tab_name)
+                page = session.page
             else:
                 session.default_in_use = True
                 session._ensure_default_tab()
                 session.activate_tab(tab_name)
-                if existed:
-                    await _open_in_default_tab(session, url, options)
+                # A tab-select can move the tab while the URL loads, so keep hold of the page that has it.
+                page = await _open_in_default_tab(session, url, options) if existed and url else session.page
             if session.page is None and session.pages and not url:
                 # Without a URL, `open` asks for a running session, and this is one.
                 running = f"Session '{session_name}' is open. Its default tab has no page.\n{_GET_A_PAGE}"
                 return _with_notices(session, {"success": True, "output": running})
-            if session.page:
-                session.push_history(session.page.url)
+            if page:
+                session.push_history(page.url)
+            reply = await _page_info(session, cwd, snapshot=not options.get("no-snapshot"))
             if url:
                 _record_codegen(session, cmd, args, options)
-            snapshot = not options.get("no-snapshot")
-            return _with_notices(session, await _page_info(session, cwd, snapshot=snapshot))
+            return _with_notices(session, reply)
 
         if cmd == "attach":
             cdp = options.get("cdp")

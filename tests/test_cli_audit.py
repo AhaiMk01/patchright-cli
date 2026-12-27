@@ -200,8 +200,8 @@ def test_measured_bad_values(argv, monkeypatch, capsys):
             ["error: session 'w' is not open", "help: run 'open' first"],
         ),
         (
-            "No page open. Run 'tab-new' to create one, or 'close' and 'open' again.",
-            ["error: no page open", "help: run 'tab-new' to create one, or 'close' and 'open' again"],
+            "No page open. Run 'tab-new' or 'open <url>' to create one.",
+            ["error: no page open", "help: run 'tab-new' or 'open <url>' to create one"],
         ),
         (
             "Usage: network-state-set <online|offline>",

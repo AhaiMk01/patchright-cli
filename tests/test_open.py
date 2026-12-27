@@ -1,5 +1,6 @@
 """`open`: one path for a new session, an open one and a named tab (issues #89 and #91)."""
 
+import asyncio
 from unittest.mock import AsyncMock, MagicMock
 
 import pytest
@@ -16,8 +17,7 @@ def _page(url="about:blank"):
     page.title = AsyncMock(return_value="Site")
     page.aria_snapshot = AsyncMock(return_value='- heading "Site" [ref=e1]')
 
-    async def goto(target):
-        page.timeout_at_goto = page.set_default_navigation_timeout.call_args
+    async def goto(target, **_options):
         page.url = target
 
     page.goto = AsyncMock(side_effect=goto)
@@ -191,12 +191,11 @@ async def test_the_page_that_loads_the_url_has_the_requests_timeout(command, opt
     if not has_page:
         session._forget_page(page)
 
-    reply = await _run(state, command, URL, timeout_navigation="3000", timeout_action="400", **options)
+    reply = await _run(state, command, URL, timeout_navigation="3000", **options)
 
     assert reply["success"] is True, reply
     [loaded] = [p for p in (page, fresh) if p.goto.await_count]
-    assert loaded.timeout_at_goto.args == (3000.0,)
-    loaded.set_default_timeout.assert_called_with(400.0)
+    loaded.goto.assert_awaited_once_with(URL, timeout=3000.0)
 
 
 @pytest.mark.asyncio
@@ -206,8 +205,54 @@ async def test_a_sessions_first_load_has_the_requests_timeout(launching):
     reply = await _run(state, "open", URL, timeout_navigation="3000")
 
     assert reply["success"] is True, reply
-    page.goto.assert_awaited_once_with(URL)
-    assert page.timeout_at_goto.args == (3000.0,)
+    page.goto.assert_awaited_once_with(URL, timeout=3000.0)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("args", [[], [URL]])
+async def test_the_timeout_of_an_open_stays_out_of_later_commands(args):
+    page = _page()
+    state, _, _ = _running(page)
+
+    await _run(state, "open", *args, timeout_navigation="50")
+
+    page.set_default_navigation_timeout.assert_not_called()
+
+
+@pytest.mark.asyncio
+async def test_a_tab_select_while_the_url_loads_does_not_change_the_history():
+    page, other = _page(), _page("https://other.example/")
+    state, session, _ = _running(page, other)
+
+    async def goto(target):
+        await _run(state, "tab-select", "1")
+        page.url = target
+
+    page.goto.side_effect = goto
+
+    await _run(state, "open", URL)
+
+    assert session.page is other
+    assert URL in session._history and "https://other.example/" not in session._history
+
+
+@pytest.mark.asyncio
+async def test_a_plain_open_beside_a_named_first_one_keeps_the_default_tab_in_use(launching, monkeypatch):
+    state, _, context = launching
+    context.new_page = AsyncMock(side_effect=_page)
+
+    async def slow_lookup(_session, url, _web_only=False):
+        await asyncio.sleep(0.05 if "slow" in url else 0)
+
+    monkeypatch.setattr(Session, "check_navigation", slow_lookup)
+
+    named = asyncio.create_task(_run(state, "open", "https://slow.example/", tab="agent"))
+    while "default" not in state.sessions:
+        await asyncio.sleep(0)
+    await _run(state, "open", URL)
+    await named
+
+    assert state.sessions["default"].default_in_use is True
 
 
 @pytest.mark.asyncio
