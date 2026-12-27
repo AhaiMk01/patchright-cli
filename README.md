@@ -231,6 +231,7 @@ patchright-cli open --profile=work     # Named profile any session can use (logi
 patchright-cli open --headless         # Run headless (later opens on this daemon stay headless)
 patchright-cli open --headed           # Headed window even on a headless daemon
 patchright-cli open --no-snapshot      # Do not write a snapshot file for this open
+patchright-cli open --no-downloads <url>  # This tab and its popups save no download
 patchright-cli open --background       # Headed Chrome whose windows and tabs don't take desktop focus; works on attached sessions too (ignored with a note on launched headless sessions)
 patchright-cli open --profile=./dir    # A value with / or \ is a profile directory
 patchright-cli --tab <name> open <url> # Named tab: shared browser, own page/refs
@@ -416,7 +417,7 @@ patchright-cli pdf --filename=page.pdf
 
 ### Downloads
 
-A file that a page downloads is saved in `.patchright-cli/`, and the reply prints its path; with `--json` it also lists each file in `downloads`. For a large file, run `patchright-cli wait 5000` until the path appears.
+A file that a page downloads is saved in `.patchright-cli/`, and the reply prints its path; with `--json` it also lists each file in `downloads`. For a large file, run `patchright-cli wait 5000` until the path appears. `open --no-downloads` cancels the downloads of its tab and that tab's popups instead, and the reply says which were refused. With `attach --context=host`, that Chrome saves downloads to its own folder, so the flag cannot work there.
 
 ### Network
 ```bash

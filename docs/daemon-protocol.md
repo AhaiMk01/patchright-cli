@@ -159,10 +159,18 @@ commands that print the page, and to `snapshot` and `wait`.
 | `saved` | `path`, `suggested_filename` | The file is at `path`. |
 | `downloading` | `suggested_filename` | Not finished. A later reply lists it again; send `wait` until it is `saved` or `failed`. |
 | `failed` | `suggested_filename`, `error` | No file. |
+| `refused` | `suggested_filename` | The tab was opened with `no-downloads`: cancelled, no file. |
 | `left_to_host` | none | Only with `attach` and `context=host`: the URL opened was a file, and the Host's Chrome saves it in its own download folder. |
 
 More states can be added later. `suggested_filename` is the name the site gives
 the file; `path` can differ, since a download never replaces a file.
+
+`open` and `background-open` with `"no-downloads": true` in `options` save no
+download of the tab they open or use, nor of its popups, until that tab closes.
+The open succeeds also when the URL is a file, and a `refused` entry says that it
+was one. With `context=host` the daemon does not handle downloads, so the option
+does nothing there and `output` starts with a `Note:` saying so; downloads that a
+page starts itself are not listed either.
 
 ### Other fields by command
 

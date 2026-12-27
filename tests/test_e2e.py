@@ -1213,7 +1213,14 @@ def test_open_and_click_save_a_downloaded_file(daemon, http_origin):
         _cmd(daemon, "close", options=session)
 
 
-FILE_PAGES = {"/": "<title>files</title>"}
+FILE_PAGES = {
+    "/": """<title>files</title><a href="/timer" target="_blank">popup</a>
+        <button onclick="window.open('/chain')">chain</button>""",
+    "/timer": "<title>timer</title><p>x</p><script>setTimeout(() => location.href = '/f.zip', 300)</script>",
+    # Its opener is gone by the time the next popup goes to the file.
+    "/chain": """<title>chain</title><button onclick="window.open('/late'); window.close()">go</button>""",
+    "/late": "<title>late</title><p>x</p><script>setTimeout(() => location.href = '/f.zip', 1500)</script>",
+}
 
 
 @pytest.fixture
@@ -1241,8 +1248,52 @@ def files_site():
         server.shutdown()
 
 
+REFUSED = [{"state": "refused", "suggested_filename": "f.zip"}]
+
+
 @pytest.mark.e2e
-class TestHostFile:
+class TestNoDownloads:
+    @pytest.mark.parametrize("context", ["launched", "attached"])
+    def test_the_tab_and_its_popups_save_nothing(self, daemon, files_site, running_chrome, context):
+        session = {"session": f"no-downloads-{context}"}
+
+        def run(command, *args, **options):
+            reply = _cmd(daemon, command, list(args), {**session, **options})
+            assert reply["success"] is True, reply
+            return reply
+
+        def press(role, name):
+            return run("click", run("find", role=role, name=name, exact=True)["data"][0]["ref"])
+
+        def downloads_within(seconds):
+            deadline = time.monotonic() + seconds
+            while time.monotonic() < deadline:
+                if found := run("wait", "200").get("downloads"):
+                    return found
+
+        flag = {"no-downloads": True}
+        if context == "attached":
+            run("attach", cdp=running_chrome)
+            assert run("open", f"{files_site}/f.zip", **flag)["downloads"] == REFUSED
+        else:
+            profile = f"e2e-nodl-{daemon}"
+            assert run("open", f"{files_site}/f.zip", profile=profile, **flag)["downloads"] == REFUSED
+        try:
+            run("goto", f"{files_site}/")
+            press("link", "popup")
+            assert downloads_within(5) == REFUSED
+            run("tab-select", "0")
+            press("button", "chain")
+            press("button", "go")
+            run("tab-select", "0")
+            assert downloads_within(5) == REFUSED
+
+            saved = run("open", f"{files_site}/f.zip", tab="plain")["downloads"]
+            assert [d["state"] for d in saved] == ["saved"]
+            Path(saved[0]["path"]).unlink()
+        finally:
+            run("close")
+
     def test_a_file_url_in_a_host_context(self, daemon, files_site, running_chrome, tmp_path):
         """That Chrome keeps the file, and the reply says so at once (#94)."""
 
@@ -1255,12 +1306,13 @@ class TestHostFile:
             started = time.monotonic()
             replies = [
                 run("goto", f"{files_site}/f.zip"),
-                run("open", f"{files_site}/f.zip", tab="own"),
+                run("open", f"{files_site}/f.zip", tab="own", **{"no-downloads": True}),
             ]
             assert time.monotonic() - started < 4
             for reply in replies:
                 assert reply["success"] is True, reply
                 assert reply["downloads"] == [{"state": "left_to_host"}]
+            assert replies[1]["output"].startswith("Note: --no-downloads ignored")
 
             deadline = time.monotonic() + 5
             while len(list((tmp_path / "host-downloads").glob("*.zip"))) < 2 and time.monotonic() < deadline:

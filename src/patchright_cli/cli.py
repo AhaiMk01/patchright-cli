@@ -739,6 +739,8 @@ COMMAND_SPECS: dict[str, dict] = {
             "(also opens tabs in the background on an attached session); "
             "ignored with a note on a launched headless session (default: off)",
             "no-snapshot": "Do not take a snapshot or write its file (default: off)",
+            "no-downloads": "Save no download of this tab or its popups, until the tab closes; "
+            "cannot work with attach --context=host (default: off)",
             "webmcp": "Launch Chrome with WebMCP on, for webmcp-list/webmcp-call; exposes "
             "document.modelContext, which stock Chrome lacks (default: off)",
         },
