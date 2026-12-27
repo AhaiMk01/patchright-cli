@@ -41,8 +41,11 @@ class Named:
     name: str
 
 
+@dataclass(frozen=True, eq=False)
 class Loading:
-    """`tab-new` still loads this page, or the page that opened it. One object per `tab-new`."""
+    """`tab-new` still loads this page, or the page that opened it. One object per `tab-new`, with its page's slot."""
+
+    slot: TabSlot
 
 
 Owner = Kind | Named | Loading
@@ -209,19 +212,21 @@ class TabRegistry:
             self._default = self._nearest(slot)
         return slot
 
-    def start_loading(self, page) -> TabSlot:
+    def start_loading(self, page) -> Loading:
         """`tab-new` loads `page`. Neither it nor a popup of it gets the default tab until that has ended."""
         slot = self._slots.setdefault(page, TabSlot(page))
-        self._assign(slot, Loading())
-        return slot
+        loading = Loading(slot)
+        self._assign(slot, loading)
+        return loading
 
-    def finish_loading(self, slot: TabSlot, move: int) -> None:
+    def finish_loading(self, loading: Loading, move: int) -> None:
         """The load has ended, well or not: the default tab goes to that page. `move` is from before it began."""
-        loading = slot.owner
-        for other in self._slots.values():
-            if other.owner is loading:
-                other.owner = Kind.DEFAULT
-        self._move_default(slot, move)
+        for slot in self._slots.values():
+            if slot.owner is loading:
+                slot.owner = Kind.DEFAULT
+        # Unless another caller has taken the page meanwhile.
+        if loading.slot.owner is Kind.DEFAULT:
+            self._move_default(loading.slot, move)
 
     def _assign(self, slot: TabSlot, owner: Owner) -> None:
         if slot.owner is Kind.PENDING:

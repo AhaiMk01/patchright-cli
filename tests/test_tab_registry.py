@@ -285,6 +285,19 @@ def test_a_page_that_closed_while_it_loaded_does_not_get_the_default_tab():
     assert registry.default == "mine" and registry.pages == ["mine"]
 
 
+def test_a_page_that_a_named_tab_took_while_it_loaded_stays_with_that_tab():
+    """The daemon refuses that `adopt`. The registry stays right without its help."""
+    registry = TabRegistry(["mine"])
+    loaded = _tab_new(registry, "new")
+    _arrive(registry, "popup", "new")
+    registry.adopt("new", "work")
+    loaded()
+    assert registry.name_of("new") == "work" and registry.default == "mine"
+    assert not registry.is_loading
+    registry.release("mine")
+    assert registry.default == "popup"
+
+
 # -- named tabs (#79) ---------------------------------------------------------
 
 
