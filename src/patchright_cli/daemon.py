@@ -34,7 +34,7 @@ from patchright_cli import __version__, daemon_pid, protocol, snapshot_text, val
 from patchright_cli.background import browser_context_id, launch_background, new_background_page
 from patchright_cli.capture import drawn
 from patchright_cli.debugger import SessionDebugger
-from patchright_cli.link_click import LinkClick, LinkClicks, detach_soon, target_info
+from patchright_cli.link_click import LinkClick, LinkClicks, PlainClick, detach_soon, target_info
 from patchright_cli.protocol import DEFAULT_PICK_WAIT, DEFAULT_PORT, read_daemon_token, token_path
 from patchright_cli.snapshot import EMPTY_SNAPSHOT, ai_snapshot, is_target_closed, probe_ref, save_snapshot
 from patchright_cli.snapshot_text import SnapshotIndex, has_ref, normalize_ref, render_hits
@@ -80,6 +80,8 @@ MAX_CLOSED_OPENERS = 100
 PLACING_SECONDS = 2.0
 
 DOWNLOAD_WAIT_SECONDS = 5.0
+# How long a click that follows no link waits for the page of a window it opened.
+POPUP_WAIT_SECONDS = 5.0
 # How long a command waits for another one to open the session it needs. With a load of its own after that, it still
 # answers before the CLI stops listening (cli.DEFAULT_SOCKET_TIMEOUT).
 SESSION_START_WAIT_SECONDS = 60
@@ -2580,15 +2582,21 @@ async def cmd_click(session: Session, page, args: list, options: dict, cwd: str 
     click = functools.partial(elem.click, button=button, modifiers=modifiers or None, scroll=scroll)
 
     opened = None
+    unloaded = []
+    # As in Playwright, 0 is no limit.
+    timeout = float(options.get("timeout-navigation", 30_000)) / 1000 or None
     href = await elem.evaluate(_LINK_HREF_JS)
     if href is None or button == "right":
-        await click()
+        watch = PlainClick(page, session.link_clicks)
+        try:
+            # A window may never arrive (a 204), and the click itself is done: do not wait long for it.
+            opened = await watch.run(None, click, min(timeout or POPUP_WAIT_SECONDS, POPUP_WAIT_SECONDS))
+        except TimeoutError:
+            unloaded = ["### New tab", "- A new window has not loaded yet; run `tab-list`"]
     else:
         if _url_scheme(href) != "javascript":
             await session.check_navigation(href, _web_only(options))
         frame = await (await elem.element_handle()).owner_frame()
-        # As in Playwright, 0 is no limit.
-        timeout = float(options.get("timeout-navigation", 30_000)) / 1000 or None
         named = session.active_tab.name != DEFAULT_TAB
         new_tab = bool(modifiers) or button == "middle"
         link = LinkClick(page, session.link_clicks, named=named, new_tab=new_tab)
@@ -2602,8 +2610,9 @@ async def cmd_click(session: Session, page, args: list, options: dict, cwd: str 
             ) from None
         session.push_history((opened if link.followed else page).url)
     reply = await _page_info(session, cwd)
-    if opened is not None:
-        reply["output"] = "\n".join([reply["output"], *_new_tab_lines(session, page, opened)])
+    new_tab = unloaded if opened is None else _new_tab_lines(session, page, opened)
+    if new_tab:
+        reply["output"] = "\n".join([reply["output"], *new_tab])
     return reply
 
 

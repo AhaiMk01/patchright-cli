@@ -1507,12 +1507,48 @@ class TestLinkClicks:
             self.wait_for_tabs(self.press_button(name, **tab) + 1)
             assert self.title() == title
 
-    def press_button(self, name, **tab):
+    def button(self, name, **options):
+        tab = {"tab": options["tab"]} if "tab" in options else {}
+        ref = self.run("find", role="button", name=name, exact=True, **tab)["data"][0]["ref"]
+        reply = self.run("click", ref, **options)
+        assert reply["success"] is True, reply
+        return reply["output"]
+
+    def press_button(self, name, **options):
         """Click a button that opens a window. Returns how many tabs there were before."""
         before = len(self.tabs())
-        ref = self.run("find", role="button", name=name, exact=True, **tab)["data"][0]["ref"]
-        assert self.run("click", ref, **tab)["success"] is True
+        self.button(name, **options)
         return before
+
+    @pytest.mark.parametrize(("name", "path"), [("window", "popup"), ("detached", "popup"), ("lazy", "blank")])
+    def test_the_reply_names_a_window_that_a_button_opens(self, name, path):
+        """Only a link's new tab was listed (#86)."""
+        output = self.button(name)
+        assert f"### New tab\n- [1] {self.site}/{path}\n- You are now on it; run `tab-select 0`" in output
+        assert self.title() == path
+
+    def test_a_named_tabs_button_lists_its_window_and_stays(self):
+        self.run("open", self.site, tab="inbox")
+        output = self.button("window", tab="inbox")
+        assert f"- [2] {self.site}/popup\n- This tab stays on its page" in output
+        assert [self.title(), self.title(tab="inbox")] == ["links", "links"]
+        assert self.run("adopt", "2", tab="report")["success"] is True
+        assert self.title(tab="report") == "popup"
+        self.run("close", tab="report")
+
+    def test_a_button_still_lists_its_window_after_the_page_moved_to_another_site(self):
+        self.run("goto", self.site.replace("127.0.0.1", "localhost"))
+        assert "### New tab" in self.button("window")
+        self.run("tab-select", "0")
+        self.run("goto", self.site)
+        assert f"- [2] {self.site}/popup" in self.button("window")
+
+    def test_a_button_does_not_wait_long_for_a_window_that_never_arrives(self):
+        self.run("eval", "document.querySelector('button').onclick = () => window.open('/204')")
+        started = time.monotonic()
+        output = self.button("push")
+        assert "- A new window has not loaded yet; run `tab-list`" in output
+        assert 4 < time.monotonic() - started < 9
 
     def wait_for_tabs(self, count):
         deadline = time.monotonic() + 5
@@ -1522,7 +1558,8 @@ class TestLinkClicks:
 
     def test_a_window_that_loads_after_its_named_tab_closed_does_not_move_the_default_tab(self, links_requests):
         self.run("open", self.site, tab="inbox")
-        self.press_button("lazy", tab="inbox")
+        # The click gives up before the window has answered.
+        self.press_button("lazy", tab="inbox", **{"timeout-navigation": 200})
         assert links_requests.wait_for("/blank")
         assert self.run("close", tab="inbox")["success"] is True
         assert self.tabs() == ["/"]  # the window has not answered yet
@@ -1540,7 +1577,7 @@ class TestLinkClicks:
     def test_a_window_that_loads_after_the_default_page_closed_is_the_default_callers(self, links_requests):
         self.run("open", self.site, tab="inbox")
         self.run("tab-new", self.site)
-        self.press_button("lazy")
+        self.press_button("lazy", **{"timeout-navigation": 200})
         assert links_requests.wait_for("/blank")
         assert self.run("tab-close")["success"] is True
         self.wait_for_tabs(3)

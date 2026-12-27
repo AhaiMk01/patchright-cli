@@ -6,7 +6,7 @@ from unittest.mock import AsyncMock, MagicMock
 import pytest
 
 from patchright_cli import link_click
-from patchright_cli.link_click import LinkClick, LinkClicks
+from patchright_cli.link_click import LinkClick, LinkClicks, PlainClick
 from tests.ref_helpers import use_link
 
 MAIN = "main-frame"
@@ -247,3 +247,86 @@ async def test_a_click_that_gives_up_on_a_tab_leaves_only_a_named_tabs_id(named,
     assert click.clicks.late == late
     assert click.clicks.take_tab("links") == (None, True if named else None)
     assert not click.clicks.expects_tabs
+
+
+class Plain(Click):
+    """A click that follows no link."""
+
+    def __init__(self, clicks=None, page=None):
+        super().__init__(clicks, page)
+        self.link = PlainClick(self.page, self.clicks)
+
+    def window(self, target_id="window", opener="opener"):
+        self.target(target_id, openerId=opener)
+
+
+async def pressed(click, *windows, timeout=5):
+    """Run the click, with `windows` opening while the mouse button goes down."""
+
+    def press():
+        for window in windows:
+            click.window(window)
+
+    task = asyncio.create_task(click.run(AsyncMock(side_effect=press), timeout))
+    await click.settle()
+    return task
+
+
+async def test_a_plain_click_that_opens_nothing_waits_for_nothing_and_listens_on_one_session():
+    clicks, page = LinkClicks(), MagicMock()
+    first, second = Plain(clicks, page), Plain(clicks, page)
+    assert await first.run() is None
+    sent = first.cdp.send.await_count
+    assert await second.link.run(None, AsyncMock(), 5) is None
+    assert first.cdp.send.await_count == sent
+    assert first.cdp.handlers == {}
+    first.cdp.detach.assert_not_awaited()
+
+
+async def test_a_plain_click_waits_for_its_window_and_claims_no_ownership():
+    click = Plain()
+    task = await pressed(click, "window")
+    assert not task.done()
+    # None: the Session goes by the opener, as for a window nobody waits for.
+    assert click.clicks.take_tab("window") == (click.link, None)
+    page = MagicMock(wait_for_load_state=AsyncMock())
+    click.link.tab_ready(page)
+    assert await task is page
+
+
+async def test_a_plain_click_takes_no_window_that_opens_after_it_or_from_another_page():
+    click = Plain()
+    pressing = asyncio.Event()
+    task = asyncio.create_task(click.run(pressing.wait))
+    await click.settle()
+    click.window("another pages", opener="another page")
+    click.target("the daemons", url="about:blank")
+    pressing.set()
+    assert await task is None
+    assert click.clicks.tabs == {}
+
+    other = Plain()
+    task = await pressed(other, "its own")
+    other.window("a later one")
+    assert list(other.clicks.tabs) == ["its own"]
+    task.cancel()
+
+
+async def test_a_plain_clicks_window_that_never_arrives_leaves_nothing_behind():
+    click = Plain()
+    task = await pressed(click, "window", timeout=0.01)
+    with pytest.raises(TimeoutError):
+        await task
+    assert click.clicks.tabs == {} and click.clicks.late == set()
+
+
+async def test_a_waiting_link_click_does_not_take_a_plain_clicks_window():
+    clicks, page = LinkClicks(), MagicMock()
+    link, plain = Click(clicks, page), Plain(clicks, page)
+    waiting = await start(link, "currentTab")
+    handlers = dict(link.cdp.handlers)
+    task = await pressed(plain, "window")
+    handlers["Target.targetCreated"]({"targetInfo": {"targetId": "window", "type": "page", "openerId": "opener"}})
+    assert clicks.tabs == {"window": plain.link}
+    waiting.cancel()
+    task.cancel()
