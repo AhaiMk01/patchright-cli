@@ -685,6 +685,53 @@ async def test_an_open_that_gets_no_page_ends_the_session_it_alone_kept(launchin
 
 
 @pytest.mark.asyncio
+async def test_a_default_open_whose_page_never_loads_does_not_keep_the_session(launching):
+    state, launched = launching
+    await _run(state, "open", tab="a")
+    give_up = asyncio.Event()
+
+    async def never_loads(_url, **_options):
+        await give_up.wait()
+        raise RuntimeError("Timeout 2000ms exceeded.")
+
+    launched[0].pages[0].goto.side_effect = never_loads
+    opening = asyncio.ensure_future(_run(state, "open", URL))
+    await _settle()
+    closed = await _run(state, "close", tab="a")
+    give_up.set()
+
+    assert "1 tab(s) still in use" in closed["output"], closed
+    assert (await opening)["success"] is False and not state.sessions and not state.profile_owners
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "command, options, slow_step",
+    [("tab-new", {}, "_page_info"), ("open", {"no_downloads": True}, "refuse_downloads")],
+    ids=["tab-new-still-replying", "open-without-a-url"],
+)
+async def test_a_default_tab_is_in_use_until_its_command_ends(launching, monkeypatch, command, options, slow_step):
+    state, _ = launching
+    await _run(state, "open", tab="a")
+    go_on = asyncio.Event()
+    owner = daemon if slow_step == "_page_info" else state.sessions["default"]
+    step = getattr(owner, slow_step)
+
+    async def slow(*args, **kwargs):
+        await go_on.wait()
+        return await step(*args, **kwargs)
+
+    monkeypatch.setattr(owner, slow_step, slow)
+    running = asyncio.ensure_future(_run(state, command, **options))
+    await _settle()
+    closed = await _run(state, "close", tab="a")
+    go_on.set()
+
+    assert "still in use" in closed["output"], closed
+    assert (await running)["success"] is True and "default" in state.sessions
+
+
+@pytest.mark.asyncio
 async def test_a_failed_open_leaves_a_session_that_nobody_closed_a_tab_of(launching, monkeypatch):
     state, _ = launching
     await _run(state, "open", tab="a")

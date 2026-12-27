@@ -2224,6 +2224,9 @@ async def _opening_tab(state: DaemonState, session: Session, name: str):
             session.close_waits_for_opens = session.has_pending_opens
             await state.close_session(session.name, unused=session)
         raise
+    if name == DEFAULT_TAB:
+        # Only now: an open that failed leaves the default tab as unused as it was.
+        session.default_in_use = True
     session.close_waits_for_opens = False
 
 
@@ -5818,10 +5821,9 @@ async def _run_command(state: DaemonState, msg: dict) -> dict:
                 promote_background=not named_tab,
                 first_load=first_load,
             )
-            # An `open` without a URL uses the default tab's page as it is.
-            if not url and not named_tab and session.page is not None:
-                await _open_in(session, session.page, None, options)
             if protected_background and session.background and existed and not named_tab and not url:
+                if session.page is not None:
+                    await _open_in(session, session.page, None, options)
                 return {
                     "success": True,
                     "output": f"Session '{session_name}' uses background page creation.",
@@ -5838,12 +5840,14 @@ async def _run_command(state: DaemonState, msg: dict) -> dict:
                         await session.ensure_background_context_id()
                     tab = await session.open_tab(tab_name, background=tab_background)
                 else:
-                    session.default_in_use = True
                     session._ensure_default_tab()
                     session.activate_tab(tab_name)
                     # A tab-select or a popup can move the tab while the URL loads, so keep hold of the page that has it.
                     if existed and url:
                         loaded = await _open_in_default_tab(session, url, options)
+                    elif not url and session.page is not None:
+                        # Without a URL it uses the page as it is.
+                        await _open_in(session, session.page, None, options)
             if named_tab:
                 if tab_background:
                     session.background = True
