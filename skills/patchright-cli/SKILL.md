@@ -429,7 +429,7 @@ When a page downloads a file, the reply saves it in `.patchright-cli/` under the
 
 This works for `open` or `goto` with a file URL, and for `click` and other actions that start a download. A reply waits up to 5 seconds for the file. If it prints `still downloading`, run `wait 5000` until it prints the path: only `wait`, `snapshot` and commands that print the page save the file, and closing the session first loses it. `--json` also lists the files in `downloads`, each with a `state`.
 
-`open --no-downloads` cancels the downloads of the tab it opens or uses, and of its popups, until that tab closes. The reply prints `- report.csv was refused (--no-downloads)`, so a file URL is still recognisable as one. One case is not covered: a popup opened from inside an iframe, on a page that closes before the popup has arrived, still saves its downloads. A Ctrl+click straight to a file neither saves nor lists it, with or without the flag.
+`open --no-downloads` cancels the downloads of the tab it opens or uses, and of its popups, until that tab closes. The reply prints `- report.csv was refused (--no-downloads)`, so a file URL is still recognisable as one. One case is not covered: a popup opened from inside an iframe, on a page that closes before the popup has arrived, still saves its downloads. A Ctrl+click straight to a file neither saves it here nor lists it, with or without the flag; the browser keeps a temporary copy until it closes.
 
 In a session attached with `--context=host`, the browser saves downloads to its own folder and `--no-downloads` cannot work. Opening a file URL succeeds and says that the file went there; downloads that a page starts itself are not named.
 

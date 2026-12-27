@@ -63,7 +63,7 @@ class LinkClicks:
 
     @property
     def expects_tabs(self) -> bool:
-        return bool(self.tabs or self.late)
+        return bool(self.tabs or self.late or self.opened_from)
 
     def take_tab(self, target_id: str) -> tuple[LinkClick | None, bool | None]:
         """The click that waits for this tab, and whether a named tab opened it. None when no link did."""

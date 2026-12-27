@@ -180,8 +180,8 @@ itself are not listed there either.
 
 Known limits: a popup opened from inside an iframe, on a page that closes before
 the popup has arrived, does not inherit `no-downloads`, and its downloads are
-saved. A Ctrl+click straight to a file neither saves nor lists it, with or
-without the option.
+saved. A Ctrl+click straight to a file neither saves it here nor lists it, with
+or without the option; the browser keeps a temporary copy until it closes.
 
 ### Other fields by command
 
