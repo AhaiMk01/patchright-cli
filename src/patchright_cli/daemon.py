@@ -35,6 +35,7 @@ from patchright_cli.background import browser_context_id, launch_background, new
 from patchright_cli.capture import drawn
 from patchright_cli.debugger import SessionDebugger
 from patchright_cli.link_click import LinkClick, LinkClicks, detach_soon, target_info
+from patchright_cli.output_files import output_file
 from patchright_cli.protocol import DEFAULT_PICK_WAIT, DEFAULT_PORT, read_daemon_token, token_path
 from patchright_cli.snapshot import EMPTY_SNAPSHOT, ai_snapshot, is_target_closed, probe_ref, save_snapshot
 from patchright_cli.snapshot_text import SnapshotIndex, has_ref, normalize_ref, render_hits
@@ -3304,22 +3305,22 @@ async def cmd_screenshot(
     base = Path(cwd) if cwd else Path.cwd()
     snap_dir = base / ".patchright-cli"
     snap_dir.mkdir(parents=True, exist_ok=True)
-    ts = int(time.time() * 1000)
     fn = options.get("filename")
+    named = snap_dir / fn if fn else None
     # One image pixel per CSS pixel by default; --hires captures at the device
     # pixel ratio instead. They only differ under --mobile / --device, where a
     # dpr of 2-3 makes the default capture several times larger.
     scale = "device" if options.get("hires") else "css"
     if args and normalize_ref(args[0]):
         elem = await _resolve_ref(session, page, args[0])
-        filepath = snap_dir / (fn or f"element-{ts}.png")
-        async with drawn(page):
-            await elem.screenshot(path=str(filepath), scale=scale)
+        with output_file(snap_dir, "element", ".png", named) as filepath:
+            async with drawn(page):
+                await elem.screenshot(path=str(filepath), scale=scale)
     else:
-        filepath = snap_dir / (fn or f"page-{ts}.png")
         full_page = bool(options.get("full-page"))
-        async with drawn(page):
-            await page.screenshot(path=str(filepath), full_page=full_page, scale=scale)
+        with output_file(snap_dir, "page", ".png", named) as filepath:
+            async with drawn(page):
+                await page.screenshot(path=str(filepath), full_page=full_page, scale=scale)
     return {"success": True, "output": f"Screenshot saved to {filepath}"}
 
 
@@ -3681,11 +3682,10 @@ async def cmd_cookie_export(
     base = Path(cwd) if cwd else Path.cwd()
     snap_dir = base / ".patchright-cli"
     snap_dir.mkdir(parents=True, exist_ok=True)
-    ts = int(time.time() * 1000)
-    filepath = args[0] if args else str(snap_dir / f"cookies-{ts}.json")
     cookies = await session.context.cookies()
-    Path(filepath).parent.mkdir(parents=True, exist_ok=True)
-    Path(filepath).write_text(json.dumps(cookies, indent=2, default=str), encoding="utf-8")
+    with output_file(snap_dir, "cookies", ".json", args[0] if args else None) as filepath:
+        Path(filepath).parent.mkdir(parents=True, exist_ok=True)
+        Path(filepath).write_text(json.dumps(cookies, indent=2, default=str), encoding="utf-8")
     return {"success": True, "output": f"Exported {len(cookies)} cookie(s) to {filepath}"}
 
 
@@ -4201,13 +4201,11 @@ async def cmd_passkey_export(
 ) -> dict:
     installed = await _ensure_passkeys(session)
     creds = await session.context.credentials.get(rp_id=options.get("rp-id"))
-    if args:
-        filepath = _user_file(cwd, args[0])
-    else:
-        filepath = (Path(cwd) if cwd else Path.cwd()) / ".patchright-cli" / f"passkeys-{int(time.time() * 1000)}.json"
-    filepath.parent.mkdir(parents=True, exist_ok=True)
-    # The file holds private keys: owner-only, like the daemon token.
-    _write_owner_only(filepath, json.dumps([dict(c) for c in creds], indent=2))
+    snap_dir = (Path(cwd) if cwd else Path.cwd()) / ".patchright-cli"
+    with output_file(snap_dir, "passkeys", ".json", _user_file(cwd, args[0]) if args else None) as filepath:
+        filepath.parent.mkdir(parents=True, exist_ok=True)
+        # The file holds private keys: owner-only, like the daemon token.
+        _write_owner_only(filepath, json.dumps([dict(c) for c in creds], indent=2))
     return {
         "success": True,
         "output": _passkey_notice(installed)
@@ -4360,11 +4358,9 @@ async def cmd_tracing_stop(
         return {"success": True, "output": "No tracing in progress (no-op)"}
     base = Path(cwd) if cwd else Path.cwd()
     snap_dir = base / ".patchright-cli"
-    snap_dir.mkdir(parents=True, exist_ok=True)
-    ts = int(time.time() * 1000)
-    filepath = snap_dir / f"trace-{ts}.zip"
     session._tracing = False
-    await session.context.tracing.stop(path=str(filepath))
+    with output_file(snap_dir, "trace", ".zip") as filepath:
+        await session.context.tracing.stop(path=str(filepath))
     return {"success": True, "output": f"Tracing saved to {filepath}"}
 
 
@@ -4476,18 +4472,22 @@ async def cmd_video_stop(
 
     base = Path(cwd) if cwd else Path.cwd()
     snap_dir = base / ".patchright-cli"
-    snap_dir.mkdir(parents=True, exist_ok=True)
-    ts = int(time.time() * 1000)
+    # The chapters and frames are named after `own`, so claiming it claims them too.
+    with output_file(snap_dir, "video", ".webm", siblings=("-chapters.json", "-frames")) as own:
+        fn = options.get("filename")
+        video_path = snap_dir / fn if fn else own
+        if chapters:
+            own.with_name(f"{own.stem}-chapters.json").write_text(
+                json.dumps([{"frame": f, "title": t} for f, t in chapters], indent=2),
+                encoding="utf-8",
+            )
+        return await _save_video(frames, times, stopped_at, fps, video_path, own.with_name(f"{own.stem}-frames"))
 
-    if chapters:
-        chapters_path = snap_dir / f"video-{ts}-chapters.json"
-        chapters_path.write_text(
-            json.dumps([{"frame": f, "title": t} for f, t in chapters], indent=2),
-            encoding="utf-8",
-        )
 
-    fn = options.get("filename")
-    video_path = snap_dir / (fn or f"video-{ts}.webm")
+async def _save_video(
+    frames: list[bytes], times: list[float], stopped_at: float, fps: int, video_path: Path, frames_dir: Path
+) -> dict:
+    """Encode `frames` into `video_path`, or without a working ffmpeg keep them in `frames_dir`."""
     import shutil
     import tempfile
 
@@ -4520,7 +4520,6 @@ async def cmd_video_stop(
                     "(too fast or slow compared with the recording).",
                 }
 
-    frames_dir = snap_dir / f"video-{ts}-frames"
     frames_dir.mkdir(parents=True, exist_ok=True)
     for i, frame_data in enumerate(frames):
         (frames_dir / f"frame-{i:04d}.jpg").write_bytes(frame_data)
@@ -4710,9 +4709,8 @@ async def cmd_pdf(session: Session, page, args: list, options: dict, cwd: str | 
     snap_dir = base / ".patchright-cli"
     snap_dir.mkdir(parents=True, exist_ok=True)
     fn = options.get("filename")
-    ts = int(time.time() * 1000)
-    filepath = snap_dir / (fn or f"page-{ts}.pdf")
-    await page.pdf(path=str(filepath))
+    with output_file(snap_dir, "page", ".pdf", snap_dir / fn if fn else None) as filepath:
+        await page.pdf(path=str(filepath))
     return {"success": True, "output": f"PDF saved to {filepath}"}
 
 
@@ -4888,8 +4886,8 @@ async def cmd_show(session: Session, page, args: list, options: dict, cwd: str |
         base = Path(cwd) if cwd else Path.cwd()
         snap_dir = base / ".patchright-cli"
         snap_dir.mkdir(parents=True, exist_ok=True)
-        image_path = snap_dir / f"annotation-{int(time.time() * 1000)}.png"
-        image_path.write_bytes(image)
+        with output_file(snap_dir, "annotation", ".png") as image_path:
+            image_path.write_bytes(image)
         result["annotation_path"] = str(image_path)
         lines.append(f"- Annotated screenshot: {image_path}")
 
@@ -4977,11 +4975,9 @@ async def cmd_codegen_stop(
 
     base = Path(cwd) if cwd else Path.cwd()
     snap_dir = base / ".patchright-cli"
-    snap_dir.mkdir(parents=True, exist_ok=True)
-    ts = int(time.time() * 1000)
-    filepath = args[0] if args else str(snap_dir / f"script-{ts}.sh")
-    Path(filepath).parent.mkdir(parents=True, exist_ok=True)
-    Path(filepath).write_text(script, encoding="utf-8")
+    with output_file(snap_dir, "script", ".sh", args[0] if args else None) as filepath:
+        Path(filepath).parent.mkdir(parents=True, exist_ok=True)
+        Path(filepath).write_text(script, encoding="utf-8")
     return {"success": True, "output": f"Saved {len(lines) - 3} command(s) to {filepath}"}
 
 

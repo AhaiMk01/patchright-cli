@@ -151,6 +151,9 @@ title                         # Print page title
 
 ### Snapshots
 
+Files the CLI names itself (`page-<ms>.yml`, `page-<ms>.png`, `trace-<ms>.zip`, ... in `.patchright-cli/`) get a
+path of their own, also when several daemons share a directory. A name you pass is used as it is.
+
 ```bash
 snapshot                      # Full page snapshot
 snapshot <ref>                # Subtree of a specific element
