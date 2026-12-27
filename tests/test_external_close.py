@@ -946,7 +946,7 @@ async def test_the_default_tab_follows_its_ctrl_click_while_another_tab_opens():
     state, session, _ = await _state("https://mine.test")
     linked = _Page("https://linked.test")
     _frames(session, {linked: ("F1", None)})
-    session.link_clicks.tabs["F1"] = MagicMock(named=False)
+    session.interactions.tabs["F1"] = MagicMock(named=False)
 
     async def arrives():
         await _popup_page(session, linked)

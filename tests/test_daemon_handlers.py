@@ -8,7 +8,7 @@ from unittest.mock import AsyncMock, MagicMock, patch
 import pytest
 
 from patchright_cli.daemon import DaemonState, Launched, Session, handle_command
-from patchright_cli.link_click import LinkClicks
+from patchright_cli.interaction import Interactions
 from tests.ref_helpers import use_link, use_refs
 from tests.session_helpers import attached, report_page
 
@@ -25,9 +25,9 @@ def mock_state():
 @pytest.fixture
 def mock_session():
     session = MagicMock(spec=Session)
-    session.link_clicks = LinkClicks()
+    session.interactions = Interactions()
     # No click here opens a window.
-    session.link_clicks.discovery = AsyncMock(return_value=(MagicMock(), "opener"))
+    session.interactions.discovery = AsyncMock(return_value=(MagicMock(), "opener"))
     session.take_downloads = MagicMock(return_value=[])
     session.name = "default"
     session.browser_ended = False
@@ -226,7 +226,7 @@ async def test_a_links_new_tab_enters_the_history_of_the_tab_that_moved_to_it(mo
         return opened
 
     link = MagicMock(run=run)
-    with patch("patchright_cli.daemon.LinkClick", return_value=link):
+    with patch("patchright_cli.daemon.Interaction", return_value=link):
         await _run_action(mock_state, "click", ["e1"], {})
     mock_session.push_history.assert_called_once_with(url)
 
@@ -1704,7 +1704,7 @@ async def test_new_pages_and_named_tabs_are_clean_until_console_then_captured_be
 async def test_a_default_tabs_click_that_gave_up_is_forgotten_at_the_next_new_page():
     page, _ = _console_page()
     session = Session("default", page.context, [page])
-    session.link_clicks.opened_from["closed"] = page
+    session.interactions.opened_from["closed"] = page
     popup, cdp = _console_page()
     page.context.new_cdp_session = AsyncMock(return_value=cdp)
     cdp.send.side_effect = lambda method: {
@@ -1714,16 +1714,16 @@ async def test_a_default_tabs_click_that_gave_up_is_forgotten_at_the_next_new_pa
 
     await report_page(session, popup)
 
-    assert not session.link_clicks.opened_from
+    assert not session.interactions.opened_from
 
 
 @pytest.mark.asyncio
 async def test_a_late_link_tab_that_closed_costs_only_the_next_new_page_a_look():
     page, _ = _console_page()
     session = Session("default", page.context, [page])
-    session.link_clicks.late = {"closed", "still loading"}
+    session.interactions.late = {"closed", "still loading"}
     # A default tab's click that gave up leaves its tab here only.
-    session.link_clicks.opened_from["closed too"] = page
+    session.interactions.opened_from["closed too"] = page
 
     def new_page(target_id):
         popup, cdp = _console_page()
@@ -1736,14 +1736,14 @@ async def test_a_late_link_tab_that_closed_costs_only_the_next_new_page_a_look()
 
     still_loading = [{"targetId": "still loading"}]
     await report_page(session, new_page("other"))
-    assert session.link_clicks.late == {"still loading"}
-    assert not session.link_clicks.opened_from
+    assert session.interactions.late == {"still loading"}
+    assert not session.interactions.opened_from
 
     still_loading = []
     late = new_page("still loading")
     await report_page(session, late)
     assert session.page is not late
-    assert not session.link_clicks.expects_tabs
+    assert not session.interactions.expects_tabs
 
 
 @pytest.mark.asyncio

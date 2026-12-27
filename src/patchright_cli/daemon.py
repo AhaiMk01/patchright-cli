@@ -36,7 +36,7 @@ from patchright_cli.background import browser_context_id, launch_background, new
 from patchright_cli.capture import drawn
 from patchright_cli.cli import COMMAND_SPECS, GLOBAL_FLAGS, RENAMED_FLAGS
 from patchright_cli.debugger import SessionDebugger
-from patchright_cli.link_click import LinkClick, LinkClicks, PlainClick, detach_soon, target_info
+from patchright_cli.interaction import Interaction, Interactions, PlainClick, detach_soon, target_info
 from patchright_cli.output_files import output_file
 from patchright_cli.protocol import (
     DEFAULT_CDP_TIMEOUT,
@@ -230,7 +230,7 @@ class Session:
         # The page of each command running in the default tab right now. The
         # default tab can move on to a popup before the command ends.
         self._default_command_pages: list = []
-        self.link_clicks = LinkClicks()
+        self.interactions = Interactions()
         self.tabs: dict[str, Tab] = {DEFAULT_TAB: Tab(DEFAULT_TAB)}
         # Whether anyone actually works in the implicit default tab. A session
         # opened only through `--tab` never touches it, and an untouched default
@@ -390,8 +390,8 @@ class Session:
         if (placing := self._placing.pop(page, None)) is not None:
             placing.set()
 
-    async def _origin_of(self, page) -> tuple[object | None, LinkClick | None, bool | None]:
-        """The page that opened `page`, and the link click that did (see LinkClicks.take_tab)."""
+    async def _origin_of(self, page) -> tuple[object | None, Interaction | None, bool | None]:
+        """The page that opened `page`, and the link click that did (see Interactions.take_tab)."""
         info, link, named = await self._identify(page)
         try:
             opener = await page.opener()
@@ -402,7 +402,7 @@ class Session:
             opener = self.registry.opener_with_frame(info.get("openerFrameId"))
         return opener, link, named
 
-    async def _identify(self, page) -> tuple[dict, LinkClick | None, bool | None]:
+    async def _identify(self, page) -> tuple[dict, Interaction | None, bool | None]:
         """Remember `page` by its main frame. Returns its CDP target info, and the click that waits for it.
 
         Does nothing in a session where every page is the default caller's: no CDP session without a use for it.
@@ -410,17 +410,17 @@ class Session:
         opening_named = any(name != DEFAULT_TAB for name in self.registry.opening_names)
         shared = self.uses_host_context or self.registry.shared or opening_named
         # A popup inherits `--no-downloads`, also from an opener that has closed meanwhile.
-        if not (shared or self.link_clicks.expects_tabs or self._no_download_pages):
+        if not (shared or self.interactions.expects_tabs or self._no_download_pages):
             return {}, None, None
         with contextlib.suppress(Exception):
             cdp = await self.context.new_cdp_session(page)
             try:
                 info = await target_info(cdp)
-                link, named = self.link_clicks.take_tab(info["targetId"])
+                link, named = self.interactions.take_tab(info["targetId"])
                 # A Ctrl+click's tab has no opener, so only the click says where it came from.
-                self._inherit_refusal(page, self.link_clicks.opened_from.pop(info["targetId"], None))
+                self._inherit_refusal(page, self.interactions.opened_from.pop(info["targetId"], None))
                 with contextlib.suppress(Exception):
-                    await self.link_clicks.forget_closed(cdp)
+                    await self.interactions.forget_closed(cdp)
             finally:
                 detach_soon(cdp)
             # A page's target has the id of its main frame, also after it went to another site.
@@ -2841,10 +2841,10 @@ def _navigation_seconds(options: dict) -> float | None:
 async def _follow(session: Session, page, frame, act, options: dict, check_error_page, *, new_tab: bool, silent: str):
     """Do `act` in `frame`, a click on a link or key presses, and wait for the page it leads to, if any.
 
-    Returns the LinkClick, the tab it opened, and the lines that explain a tab that is already gone. `silent` says
+    Returns the Interaction, the tab it opened, and the lines that explain a tab that is already gone. `silent` says
     in the error that no page answered.
     """
-    link = LinkClick(page, session.link_clicks, named=session.active_tab.name != DEFAULT_TAB, new_tab=new_tab)
+    link = Interaction(page, session.interactions, named=session.active_tab.name != DEFAULT_TAB, new_tab=new_tab)
     timeout = _navigation_seconds(options)
     try:
         opened = await link.run(frame, act, timeout)
@@ -2890,7 +2890,7 @@ async def cmd_click(session: Session, page, args: list, options: dict, cwd: str 
     # The context, because the click may open a tab.
     with _error_page_watch(page.context) as check_error_page:
         if href is None or button == "right":
-            watch = PlainClick(page, session.link_clicks)
+            watch = PlainClick(page, session.interactions)
             timeout = _navigation_seconds(options)
             try:
                 # A window may never arrive (a 204), and the click itself is done: do not wait long for it.
@@ -2956,7 +2956,7 @@ async def _press_keys(session: Session, page, press, options: dict, cwd: str | N
     frame = await _focused_frame(session, page)
     if session.is_leaving(frame):
         # Setting up the wait would hold the keys back until the next page is there, and they are not meant for that.
-        async with session.link_clicks.unwatched(page):
+        async with session.interactions.unwatched(page):
             await press()
         return await _page_info(session, cwd)
     with _error_page_watch(page.context) as check_error_page:

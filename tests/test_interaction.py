@@ -1,4 +1,4 @@
-"""How LinkClick reads Chrome's events. tests/test_e2e.py::TestLinkClicks checks the same against a real Chrome."""
+"""How Interaction reads Chrome's events. tests/test_e2e.py::TestLinkClicks checks the same against a real Chrome."""
 
 import asyncio
 import time
@@ -6,8 +6,8 @@ from unittest.mock import AsyncMock, MagicMock
 
 import pytest
 
-from patchright_cli import link_click
-from patchright_cli.link_click import LinkClick, LinkClicks, PlainClick
+from patchright_cli import interaction
+from patchright_cli.interaction import Interaction, Interactions, PlainClick
 from tests.ref_helpers import use_link
 
 MAIN = "main-frame"
@@ -17,10 +17,10 @@ class Click:
     """A click on a link in the main frame. `emit` sends Chrome's events."""
 
     def __init__(self, clicks=None, page=None, **options):
-        self.clicks = clicks or LinkClicks()
+        self.clicks = clicks or Interactions()
         self.page = page or MagicMock()
         self.cdp = use_link(self.page, MagicMock(), "http://a.test/")
-        self.link = LinkClick(self.page, self.clicks, **{"named": False, "new_tab": True, **options})
+        self.link = Interaction(self.page, self.clicks, **{"named": False, "new_tab": True, **options})
         self.emit = self.cdp.emit
 
     def run(self, click=None, timeout=5):
@@ -91,7 +91,7 @@ async def test_staying_on_a_page_that_asks_ends_the_wait(click):
 
 @pytest.mark.parametrize("other", [None, "a click", "keys nothing waits after"])
 async def test_a_click_knows_whether_another_one_sent_the_page_elsewhere(other):
-    clicks, page = LinkClicks(), MagicMock()
+    clicks, page = Interactions(), MagicMock()
     first = Click(clicks, page)
     task = await start(first, "newTab")
     leaves = {"frameId": "opener", "disposition": "currentTab"}
@@ -111,7 +111,7 @@ async def test_a_click_knows_whether_another_one_sent_the_page_elsewhere(other):
 
 @pytest.mark.parametrize("arrived", [True, False])
 async def test_a_page_that_goes_on_by_itself_stays_the_clicks_that_led_there(arrived):
-    clicks, page = LinkClicks(), MagicMock()
+    clicks, page = Interactions(), MagicMock()
     first = Click(clicks, page)
     leaves = {"frameId": "opener", "disposition": "currentTab"}
     leave = AsyncMock(side_effect=lambda: first.emit("Page.frameRequestedNavigation", **leaves))
@@ -139,7 +139,7 @@ async def test_a_tab_someone_else_opens_is_not_the_links(click):
 
 
 async def test_modifier_clicks_get_their_tabs_one_after_the_other():
-    clicks = LinkClicks()
+    clicks = Interactions()
     first, second = Click(clicks), Click(clicks)
     tasks = [await start(first, "newTab"), await start(second, "newTab")]
     for tab in ("one", "two"):
@@ -152,7 +152,7 @@ async def test_modifier_clicks_get_their_tabs_one_after_the_other():
 
 
 async def test_a_waiting_click_does_not_hear_the_one_before_it():
-    clicks, page = LinkClicks(), MagicMock()
+    clicks, page = Interactions(), MagicMock()
     first, second = Click(clicks, page), Click(clicks, page)
     held = await start(first, "currentTab", settles=False)
     waiting = asyncio.create_task(second.run())
@@ -164,8 +164,8 @@ async def test_a_waiting_click_does_not_hear_the_one_before_it():
 
 
 async def test_a_click_that_never_ends_holds_up_the_next_one_only_for_a_while(monkeypatch):
-    monkeypatch.setattr(link_click, "TURN_SECONDS", 0.05)
-    clicks, page = LinkClicks(), MagicMock()
+    monkeypatch.setattr(interaction, "TURN_SECONDS", 0.05)
+    clicks, page = Interactions(), MagicMock()
     forever = asyncio.Event()
     first, second = Click(clicks, page), Click(clicks, page)
     held = asyncio.create_task(first.run(forever.wait))
@@ -175,8 +175,8 @@ async def test_a_click_that_never_ends_holds_up_the_next_one_only_for_a_while(mo
 
 
 async def test_a_click_that_had_to_wait_still_gets_its_tab(monkeypatch):
-    monkeypatch.setattr(link_click, "TURN_SECONDS", 0.05)
-    clicks, page = LinkClicks(), MagicMock()
+    monkeypatch.setattr(interaction, "TURN_SECONDS", 0.05)
+    clicks, page = Interactions(), MagicMock()
     uncovered = asyncio.Event()
     first, second = Click(clicks, page), Click(clicks, page)
     waiting = asyncio.create_task(first.run(uncovered.wait))
@@ -191,8 +191,8 @@ async def test_a_click_that_had_to_wait_still_gets_its_tab(monkeypatch):
 
 
 async def test_a_click_that_had_to_wait_is_then_the_last_one(monkeypatch):
-    monkeypatch.setattr(link_click, "TURN_SECONDS", 0.05)
-    clicks, page = LinkClicks(), MagicMock()
+    monkeypatch.setattr(interaction, "TURN_SECONDS", 0.05)
+    clicks, page = Interactions(), MagicMock()
     uncovered = asyncio.Event()
     first, second = Click(clicks, page), Click(clicks, page)
     waiting = asyncio.create_task(first.run(uncovered.wait))
@@ -207,8 +207,8 @@ async def test_a_click_that_had_to_wait_is_then_the_last_one(monkeypatch):
 
 
 async def test_two_turns_held_by_one_click_cost_the_next_one_no_more_than_one(monkeypatch):
-    monkeypatch.setattr(link_click, "TURN_SECONDS", 0.3)
-    clicks, page = LinkClicks(), MagicMock()
+    monkeypatch.setattr(interaction, "TURN_SECONDS", 0.3)
+    clicks, page = Interactions(), MagicMock()
     first, second = Click(clicks, page), Click(clicks, page)
     held = asyncio.create_task(first.run(asyncio.Event().wait))
     await first.settle()
@@ -217,7 +217,7 @@ async def test_two_turns_held_by_one_click_cost_the_next_one_no_more_than_one(mo
 
 
 async def test_a_popup_after_the_later_click_ended_is_not_the_earlier_ones():
-    clicks, page = LinkClicks(), MagicMock()
+    clicks, page = Interactions(), MagicMock()
     first, second = Click(clicks, page), Click(clicks, page)
     waiting = await start(first, "currentTab")
     await second.run()
@@ -279,7 +279,7 @@ async def test_another_frames_page_is_no_answer(click):
 
 
 async def test_a_popup_belongs_to_the_last_click_on_its_page():
-    clicks, page = LinkClicks(), MagicMock()
+    clicks, page = Interactions(), MagicMock()
     first, second = Click(clicks, page), Click(clicks, page)
     tasks = [await start(first, "currentTab")]
     first.target("early", openerId="opener")
@@ -341,7 +341,7 @@ async def pressed(click, *windows, timeout=5):
 
 
 async def test_a_plain_click_that_opens_nothing_waits_for_nothing_and_listens_on_one_session():
-    clicks, page = LinkClicks(), MagicMock()
+    clicks, page = Interactions(), MagicMock()
     first, second = Plain(clicks, page), Plain(clicks, page)
     assert await first.run() is None
     sent = first.cdp.send.await_count
@@ -387,7 +387,7 @@ class Failing(Plain):
 @pytest.fixture
 def no_hurry(monkeypatch):
     """A wait for the error page that ends only because something came."""
-    monkeypatch.setattr(link_click, "ERROR_PAGE_SECONDS", 3600)
+    monkeypatch.setattr(interaction, "ERROR_PAGE_SECONDS", 3600)
 
 
 # The limit for a window does not cut the wait short.
@@ -429,7 +429,7 @@ async def test_a_plain_click_on_the_error_page_that_fails_again_fails(no_hurry):
 
 async def test_a_failure_long_before_the_click_ends_costs_no_wait(monkeypatch):
     """Chrome tried the error page's address again while the click waited for its button."""
-    monkeypatch.setattr(link_click, "ERROR_PAGE_SECONDS", 0.2)
+    monkeypatch.setattr(interaction, "ERROR_PAGE_SECONDS", 0.2)
     click = Failing(page_url=ERROR_PAGE)
 
     async def press_late():
@@ -452,7 +452,7 @@ async def test_a_plain_click_that_waits_for_its_window_is_not_blamed_for_what_th
 
 
 async def test_a_plain_click_gives_up_on_an_error_page_that_does_not_come(monkeypatch):
-    monkeypatch.setattr(link_click, "ERROR_PAGE_SECONDS", 0.01)
+    monkeypatch.setattr(interaction, "ERROR_PAGE_SECONDS", 0.01)
     assert await asyncio.wait_for(await Failing().press(), 1) is None
 
 
@@ -494,7 +494,7 @@ async def test_a_plain_clicks_window_that_never_arrives_leaves_nothing_behind():
 
 
 async def test_a_waiting_link_click_does_not_take_a_plain_clicks_window():
-    clicks, page = LinkClicks(), MagicMock()
+    clicks, page = Interactions(), MagicMock()
     link, plain = Click(clicks, page), Plain(clicks, page)
     waiting = await start(link, "currentTab")
     handlers = dict(link.cdp.handlers)
@@ -531,7 +531,7 @@ async def test_a_plain_click_goes_ahead_when_its_window_cannot_be_watched(step):
 
 
 async def test_two_first_clicks_at_once_make_one_discovery_session():
-    clicks, page = LinkClicks(), MagicMock()
+    clicks, page = Interactions(), MagicMock()
     cdp = use_link(page, MagicMock(), "http://a.test/")
 
     async def attach(_target):
@@ -545,7 +545,7 @@ async def test_two_first_clicks_at_once_make_one_discovery_session():
 
 
 async def test_a_discovery_session_that_ended_is_made_again():
-    clicks, page = LinkClicks(), MagicMock()
+    clicks, page = Interactions(), MagicMock()
     ended = use_link(page, MagicMock(), "http://a.test/")
     await clicks.discovery(page)
     ended.emit("close")

@@ -2,7 +2,7 @@
 
 Chrome says over CDP what a click does before any server answers: `frameRequestedNavigation` when a frame or
 a new tab goes somewhere, `targetCreated` when a tab opens, and nothing when the page cancelled the click.
-Its events do not name the click, so `LinkClicks` keeps track of whose they are.
+Its events do not name the click, so `Interactions` keeps track of whose they are.
 """
 
 from __future__ import annotations
@@ -38,7 +38,7 @@ class _Turn:
         self._free.clear()
         self.owner = click
 
-    def pass_on(self, click: LinkClick) -> None:
+    def pass_on(self, click: Interaction) -> None:
         if self.owner is click:
             self._free.set()
 
@@ -48,7 +48,7 @@ class _Turn:
             self.owner = None
 
 
-class LinkClicks:
+class Interactions:
     """A Session's clicks on links, and the tabs they opened whose pages have not arrived yet."""
 
     def __init__(self) -> None:
@@ -56,7 +56,7 @@ class LinkClicks:
         # For clicks with a modifier key or the middle button: their tabs do not even name the page.
         self.new_tab_turn = _Turn()
         # By CDP target id. `late` holds the tabs of named tabs whose click gave up on them.
-        self.tabs: dict[str, LinkClick] = {}
+        self.tabs: dict[str, Interaction] = {}
         self.late: set[str] = set()
         # Also by target id, the page whose click opened the tab, kept after the click gave up.
         self.opened_from: weakref.WeakValueDictionary[str, object] = weakref.WeakValueDictionary()
@@ -111,7 +111,7 @@ class LinkClicks:
     def expects_tabs(self) -> bool:
         return bool(self.tabs or self.late or self.opened_from)
 
-    def take_tab(self, target_id: str) -> tuple[LinkClick | None, bool | None]:
+    def take_tab(self, target_id: str) -> tuple[Interaction | None, bool | None]:
         """The click that waits for this tab, and whether a named tab opened it. None when no link did."""
         click = self.tabs.pop(target_id, None)
         if click is not None:
@@ -131,10 +131,10 @@ class LinkClicks:
                 self.opened_from.pop(target_id, None)
 
 
-class LinkClick:
+class Interaction:
     """One click on a link in `page`, or a key press there, which may lead to another page as well."""
 
-    def __init__(self, page, clicks: LinkClicks, *, named: bool | None, new_tab: bool = False) -> None:
+    def __init__(self, page, clicks: Interactions, *, named: bool | None, new_tab: bool = False) -> None:
         self.page = page
         # Whether a named tab clicked. The default tab does not follow such a click. None leaves that to the opener.
         self.named = named
@@ -385,7 +385,7 @@ class LinkClick:
         self._changed.set()
 
 
-class PlainClick(LinkClick):
+class PlainClick(Interaction):
     """One click that follows no link. It waits only for a window opened during it, such as with `window.open`.
 
     Navigations are left to Playwright's own wait, and whose tab the window is stays with its opener. That wait ends
@@ -393,7 +393,7 @@ class PlainClick(LinkClick):
     raises when it comes. What the page does while the click waits for its window is no longer the click's.
     """
 
-    def __init__(self, page, clicks: LinkClicks) -> None:
+    def __init__(self, page, clicks: Interactions) -> None:
         super().__init__(page, clicks, named=None)
         self._listening: list = []
         self._failed = None  # the page's navigation that failed, until another page than the error page arrives
