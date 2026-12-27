@@ -5729,7 +5729,9 @@ async def _run_command(state: DaemonState, msg: dict) -> dict:
         in_default_tab = tab_name == DEFAULT_TAB and cmd in _PAGE_COMMANDS
         with session.default_tab_command(page) if in_default_tab else contextlib.nullcontext():
             if page is not None:
-                await _apply_timeouts(page, options)
+                # A page-less command works on another page, or none: this one keeps its defaults.
+                if cmd not in _PAGELESS:
+                    await _apply_timeouts(page, options)
                 await _draw_action_callout(session, page, cmd, args)
             succeeded = False
             try:

@@ -99,3 +99,21 @@ async def test_the_help_of_a_default_tab_without_a_page_names_open(command):
     reply = await _run(state, command)
 
     assert "has no page" in reply["output"] and "help: run `open <url>`" in reply["output"]
+
+
+# -- a command's timeouts stay on its own page --------------------------------
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "command, args", [("tab-new", [URL]), ("tab-new", []), ("tab-select", ["1"]), ("tab-list", [])]
+)
+async def test_a_command_that_works_elsewhere_leaves_the_current_pages_timeouts(command, args):
+    page, other = _Page("https://a.test"), _Page("https://b.test")
+    state, _ = await _state(page, other)
+
+    reply = await _run(state, command, *args, timeout_navigation="50", timeout_action="60")
+
+    assert reply["success"] is True, reply
+    page.set_default_navigation_timeout.assert_not_called()
+    page.set_default_timeout.assert_not_called()
